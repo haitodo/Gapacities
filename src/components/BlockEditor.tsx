@@ -10,8 +10,6 @@ import React, {
 import { createPortal } from "react-dom";
 import {
   AlertTriangle,
-  ArrowDown,
-  ArrowUp,
   Bold,
   Check,
   CheckSquare,
@@ -23,7 +21,6 @@ import {
   ExternalLink,
   FileText,
   Globe,
-  GripVertical,
   Hash,
   Heading1,
   Heading2,
@@ -38,11 +35,9 @@ import {
   ListOrdered,
   Loader2,
   Minus,
-  Plus,
   Quote,
   Sparkles,
   Strikethrough,
-  Trash2,
 } from "lucide-react";
 import { api, extractErrorCode, extractErrorMessage } from "../api/client";
 import { loadLanguage, translate, useI18n, type TranslationKey } from "../i18n";
@@ -57,8 +52,23 @@ import type {
   SearchHit,
   Tag,
 } from "../types/models";
+import { BlockContextMenu, type BlockWidthMode } from "./BlockContextMenu";
+import {
+  BlockHandleTooltip,
+  CapacitiesPlusIcon,
+  CapacitiesSixDotsIcon,
+  type HandleTooltipData,
+} from "./BlockHandleIcons";
+import { BlockSelectionBar } from "./BlockSelectionBar";
 import { CURATED_COLORS, StudioIcon } from "./Icon";
 import { MediaImage } from "./MediaImage";
+import {
+  computeBlockDropTarget,
+  reorderBlocksByIds,
+  serializeBlocksMarkdown,
+  serializeBlocksPlainText,
+  type BlockRectEntry,
+} from "../utils/blockDnd";
 import {
   enqueueObjectSave,
   notifyObjectUpdated,
@@ -133,6 +143,22 @@ interface LocalBlock {
   content: string;
   props: Record<string, unknown>;
 }
+
+interface BlockDragState {
+  draggingIds: Set<string>;
+  anchorBlockId: string;
+  pointerX: number;
+  pointerY: number;
+  insertIndex: number;
+  indicatorY: number;
+  indicatorLeft: number;
+  indicatorWidth: number;
+  isNoOp: boolean;
+  previewLabel: string;
+  count: number;
+}
+
+const NON_TEXT_BLOCK_TYPES: Set<BlockType> = new Set(["image", "object_ref", "divider"]);
 
 const SLASH_OPTION_DEFS: {
   type: BlockType | "insert_image" | "insert_object_ref";
@@ -768,10 +794,10 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       end: number;
     }>(null);
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-    const [dragArmedId, setDragArmedId] = useState<string | null>(null);
-    const [dragBlockId, setDragBlockId] = useState<string | null>(null);
-    const [dragOverId, setDragOverId] = useState<string | null>(null);
-    const [blockMenuId, setBlockMenuId] = useState<string | null>(null);
+    const [blockMenu, setBlockMenu] = useState<null | { blockId: string; anchorEl: HTMLElement }>(null);
+    const [dragState, setDragState] = useState<BlockDragState | null>(null);
+    const [hoveredHandle, setHoveredHandle] = useState<HandleTooltipData | null>(null);
+    const [isTypingInEditor, setIsTypingInEditor] = useState<boolean>(false);
 
     // Smart URL paste banner (Capacities signature!)
     const [urlPastePrompt, setUrlPastePrompt] = useState<null | {
@@ -798,10 +824,19 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     const [mentionHits, setMentionHits] = useState<SearchHit[]>([]);
     const [copiedBlockId, setCopiedBlockId] = useState<string | null>(null);
 
+    const editorRootRef = useRef<HTMLDivElement | null>(null);
     const refsMap = useRef<Map<string, HTMLTextAreaElement>>(new Map());
+    const blockRowRefsMap = useRef<Map<string, HTMLDivElement>>(new Map());
+    const gripBtnRefsMap = useRef<Map<string, HTMLButtonElement>>(new Map());
     const saveTimerRef = useRef<number | null>(null);
     const latestBlocksRef = useRef<LocalBlock[]>(blocks);
     const focusedBlockIdRef = useRef<string | null>(focusedBlockId);
+    const selectedIdsRef = useRef<Set<string>>(selectedIds);
+    const blockMenuRef = useRef<null | { blockId: string; anchorEl: HTMLElement }>(blockMenu);
+    const dragStateRef = useRef<BlockDragState | null>(dragState);
+    const lastSelectionAnchorIdRef = useRef<string | null>(null);
+    const lastMousePosRef = useRef<{ x: number; y: number } | null>(null);
+    const dragCleanupRef = useRef<(() => void) | null>(null);
     const objectIdRef = useRef<string>(objectId);
     const revisionRef = useRef<number | undefined>(revision);
     const dirtyTargetRef = useRef<{ objectId: string; blocks: LocalBlock[]; revision?: number } | null>(
@@ -853,10 +888,15 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
 
     latestBlocksRef.current = blocks;
     focusedBlockIdRef.current = focusedBlockId;
+    selectedIdsRef.current = selectedIds;
+    blockMenuRef.current = blockMenu;
+    dragStateRef.current = dragState;
 
     const focusBlock = useCallback((id: string, caretOffset?: number | "end") => {
       focusedBlockIdRef.current = id;
       setFocusedBlockId(id);
+      setBlockMenu(null);
+      setSelectedIds((cur) => (cur.size > 0 ? new Set() : cur));
       requestAnimationFrame(() => {
         const el = refsMap.current.get(id);
         if (el) {
@@ -969,6 +1009,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       if (!nextStack) return;
       historyRef.current = nextStack;
       setTextSelection(null);
+      setBlockMenu(null);
       applyHistoryBlocks(nextStack.present);
     }, [applyHistoryBlocks]);
 
@@ -977,6 +1018,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       if (!nextStack) return;
       historyRef.current = nextStack;
       setTextSelection(null);
+      setBlockMenu(null);
       applyHistoryBlocks(nextStack.present);
     }, [applyHistoryBlocks]);
 
@@ -999,20 +1041,38 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       return registerFlushHandler(editorInstanceKeyRef.current, flushPending);
     }, [flushPending]);
 
-    // Flush any pending unsaved blocks on actual unmount ONLY (flushPending is now 100% stable!)
+    // Flush any pending unsaved blocks and tear down any active drag session on actual unmount ONLY
     useEffect(() => {
       return () => {
+        dragCleanupRef.current?.();
         void flushPending();
       };
     }, [flushPending]);
 
-    // Clear dragArmedId even if user releases mouse outside the grip handle
+    // Dismiss handle hover tooltip on scroll so it never lingers detached
     useEffect(() => {
-      if (!dragArmedId) return;
-      const onUp = () => setDragArmedId(null);
-      window.addEventListener("mouseup", onUp);
-      return () => window.removeEventListener("mouseup", onUp);
-    }, [dragArmedId]);
+      if (!hoveredHandle) return;
+      const clearTip = () => setHoveredHandle(null);
+      window.addEventListener("scroll", clearTip, true);
+      return () => window.removeEventListener("scroll", clearTip, true);
+    }, [hoveredHandle]);
+
+    // Clear block selection when clicking outside blocks, handles, menu, and bottom action bar
+    useEffect(() => {
+      if (selectedIds.size === 0) return;
+      const onPointerDown = (e: PointerEvent) => {
+        const target = e.target as HTMLElement | null;
+        if (!target) return;
+        if (target.closest(".cap-block-menu")) return;
+        if (target.closest(".block-selection-rail")) return;
+        if (target.closest(".block-handle-btn")) return;
+        if ((e.ctrlKey || e.metaKey) && e.shiftKey && target.closest(".block-row")) return;
+        setBlockMenu(null);
+        setSelectedIds(new Set());
+      };
+      document.addEventListener("pointerdown", onPointerDown, true);
+      return () => document.removeEventListener("pointerdown", onPointerDown, true);
+    }, [selectedIds.size]);
 
     // Reset blocks when switching object — skipping redundant double-reset on initial mount!
     useEffect(() => {
@@ -1020,11 +1080,14 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         return;
       }
       mountedObjectIdRef.current = objectId;
+      dragCleanupRef.current?.();
       void flushPending();
       objectIdRef.current = objectId;
       revisionRef.current = revision;
       ownSavedRevisionsRef.current.clear();
       refCallbacksMapRef.current.clear();
+      blockRowRefsMap.current.clear();
+      gripBtnRefsMap.current.clear();
       const fresh = toLocalBlocks(initialBlocks);
       latestBlocksRef.current = fresh;
       historyRef.current = createHistory(fresh);
@@ -1033,7 +1096,10 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       setTextSelection(null);
       setSelectedIds(new Set());
       setPopover(null);
-      setBlockMenuId(null);
+      setBlockMenu(null);
+      setDragState(null);
+      setHoveredHandle(null);
+      setIsTypingInEditor(false);
       setUrlPastePrompt(null);
     }, [objectId]);
 
@@ -1306,6 +1372,8 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     };
 
     const handleContentChange = (blockId: string, val: string, fromCompositionEnd = false) => {
+      setIsTypingInEditor(true);
+      setHoveredHandle(null);
       setTextSelection((cur) => (cur?.blockId === blockId ? null : cur));
       if (urlPastePrompt && urlPastePrompt.blockId === blockId && !val.includes(urlPastePrompt.url)) {
         setUrlPastePrompt(null);
@@ -1736,26 +1804,620 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       focusBlock(blockId);
     };
 
+    const insertAdjacentBlock = useCallback(
+      (blockId: string, position: "above" | "below") => {
+        const nid = makeClientId();
+        setHoveredHandle(null);
+        setBlockMenu(null);
+        setSelectedIds(new Set());
+        commitBlocks((prev) => {
+          const idx = prev.findIndex((b) => b.id === blockId);
+          if (idx < 0) return prev;
+          const copy = [...prev];
+          const insertAt = position === "above" ? idx : idx + 1;
+          copy.splice(insertAt, 0, {
+            id: nid,
+            blockType: "paragraph",
+            content: "",
+            props: {},
+          });
+          return copy;
+        }, true);
+        focusBlock(nid, 0);
+      },
+      [commitBlocks, focusBlock],
+    );
+
+    const buildConvertedBlock = (b: LocalBlock, targetType: BlockType): LocalBlock => {
+      if (NON_TEXT_BLOCK_TYPES.has(b.blockType) && targetType !== "divider") {
+        return b;
+      }
+      if (b.blockType === targetType) return b;
+
+      const preservedWidth = b.props.width ? { width: b.props.width } : {};
+      const preservedDetails =
+        b.blockType === "toggle" &&
+        targetType !== "toggle" &&
+        typeof b.props.details === "string" &&
+        b.props.details.trim()
+          ? `${b.content ? "\n" : ""}${b.props.details}`
+          : "";
+      const nextContent =
+        targetType === "divider" ? "" : `${b.content}${preservedDetails}`;
+
+      let nextProps: Record<string, unknown> = { ...preservedWidth };
+      if (targetType === "todo") {
+        nextProps = {
+          ...nextProps,
+          checked: Boolean(b.props.checked),
+          priority: b.props.priority || "medium",
+          ...(b.props.indent ? { indent: b.props.indent } : {}),
+        };
+      } else if (targetType === "bullet" || targetType === "numbered") {
+        if (b.props.indent) nextProps.indent = b.props.indent;
+      } else if (targetType === "callout") {
+        nextProps.tone = b.props.tone || "info";
+      } else if (targetType === "code") {
+        nextProps.language = b.props.language || "plaintext";
+      } else if (targetType === "toggle") {
+        nextProps.collapsed = Boolean(b.props.collapsed);
+        nextProps.details = typeof b.props.details === "string" ? b.props.details : "";
+      } else if (targetType === "group") {
+        nextProps.label = b.props.label || translate(langRef.current, "editor.blockGroupDefault");
+      }
+
+      return {
+        ...b,
+        blockType: targetType,
+        content: nextContent,
+        props: nextProps,
+      };
+    };
+
+    const applyTurnBlocksInto = useCallback(
+      (targetIds: ReadonlySet<string>, nextType: BlockType) => {
+        if (targetIds.size === 0) return;
+        commitBlocks((prev) => {
+          let changed = false;
+          const next = prev.map((b) => {
+            if (!targetIds.has(b.id)) return b;
+            const converted = buildConvertedBlock(b, nextType);
+            if (converted !== b) changed = true;
+            return converted;
+          });
+          return changed ? next : prev;
+        }, true);
+      },
+      [commitBlocks],
+    );
+
+    const applyToggleBlockType = useCallback(
+      (targetIds: ReadonlySet<string>, kind: "todo" | "quote" | "toggle") => {
+        if (targetIds.size === 0) return;
+        const targets = latestBlocksRef.current.filter(
+          (b) => targetIds.has(b.id) && !NON_TEXT_BLOCK_TYPES.has(b.blockType),
+        );
+        if (targets.length === 0) return;
+        const allAlreadyKind = targets.every((b) => b.blockType === kind);
+        applyTurnBlocksInto(targetIds, allAlreadyKind ? "paragraph" : kind);
+      },
+      [applyTurnBlocksInto],
+    );
+
+    const applySetBlocksWidth = useCallback(
+      (targetIds: ReadonlySet<string>, width: BlockWidthMode) => {
+        if (targetIds.size === 0) return;
+        commitBlocks(
+          (prev) =>
+            prev.map((b) =>
+              targetIds.has(b.id) ? { ...b, props: { ...b.props, width } } : b,
+            ),
+          true,
+        );
+      },
+      [commitBlocks],
+    );
+
+    const applyMoveBlocks = useCallback(
+      (targetIds: ReadonlySet<string>, delta: -1 | 1) => {
+        if (targetIds.size === 0) return;
+        commitBlocks((prev) => {
+          let firstIdx = -1;
+          let lastIdx = -1;
+          for (let i = 0; i < prev.length; i++) {
+            if (targetIds.has(prev[i].id)) {
+              if (firstIdx === -1) firstIdx = i;
+              lastIdx = i;
+            }
+          }
+          if (firstIdx < 0) return prev;
+          if (delta < 0 && firstIdx === 0) return prev;
+          if (delta > 0 && lastIdx >= prev.length - 1) return prev;
+          const insertIndex = delta < 0 ? firstIdx - 1 : Math.min(prev.length, lastIdx + 2);
+          return reorderBlocksByIds(prev, targetIds, insertIndex);
+        }, true);
+      },
+      [commitBlocks],
+    );
+
+    const applyIndentBlocks = useCallback(
+      (targetIds: ReadonlySet<string>, delta: -1 | 1) => {
+        if (targetIds.size === 0) return;
+        commitBlocks((prev) => {
+          let changed = false;
+          const next = prev.map((b) => {
+            if (
+              !targetIds.has(b.id) ||
+              (b.blockType !== "bullet" && b.blockType !== "numbered" && b.blockType !== "todo")
+            ) {
+              return b;
+            }
+            const cur = Number(b.props.indent || 0);
+            const nextIndent = Math.max(0, Math.min(3, cur + delta));
+            if (nextIndent === cur) return b;
+            changed = true;
+            return { ...b, props: { ...b.props, indent: nextIndent } };
+          });
+          return changed ? next : prev;
+        }, true);
+      },
+      [commitBlocks],
+    );
+
+    const applyDuplicateBlocks = useCallback(
+      (targetIds: ReadonlySet<string>) => {
+        if (targetIds.size === 0) return;
+        const clonedIds: string[] = [];
+        commitBlocks((prev) => {
+          const targets = prev.filter((b) => targetIds.has(b.id));
+          if (targets.length === 0) return prev;
+          let lastIdx = -1;
+          for (let i = prev.length - 1; i >= 0; i--) {
+            if (targetIds.has(prev[i].id)) {
+              lastIdx = i;
+              break;
+            }
+          }
+          const clones: LocalBlock[] = targets.map((b) => {
+            const cid = makeClientId();
+            clonedIds.push(cid);
+            return { ...b, id: cid, props: { ...b.props } };
+          });
+          const copy = [...prev];
+          copy.splice(lastIdx + 1, 0, ...clones);
+          return copy;
+        }, true);
+        if (clonedIds.length > 0) {
+          setSelectedIds(new Set(clonedIds));
+          lastSelectionAnchorIdRef.current = clonedIds[0];
+        }
+      },
+      [commitBlocks],
+    );
+
+    const applyDeleteBlocks = useCallback(
+      (targetIds: ReadonlySet<string>) => {
+        if (targetIds.size === 0) return;
+        setBlockMenu(null);
+        setSelectedIds(new Set());
+        commitBlocks((prev) => {
+          const remaining = prev.filter((b) => !targetIds.has(b.id));
+          if (remaining.length === 0) {
+            return [{ id: makeClientId(), blockType: "paragraph", content: "", props: {} }];
+          }
+          return remaining;
+        }, true);
+      },
+      [commitBlocks],
+    );
+
+    const applyGroupBlocks = useCallback(
+      (targetIds: ReadonlySet<string>) => {
+        if (targetIds.size === 0) return;
+        let createdGroupId: string | null = null;
+        commitBlocks((prev) => {
+          const selected = prev.filter((b) => targetIds.has(b.id));
+          const firstIdx = prev.findIndex((b) => targetIds.has(b.id));
+          if (firstIdx < 0 || selected.length === 0) return prev;
+          const mergedText = selected
+            .map((b) => {
+              if (b.blockType === "toggle" && typeof b.props.details === "string" && b.props.details.trim()) {
+                return [b.content, b.props.details].filter(Boolean).join("\n");
+              }
+              return b.content;
+            })
+            .filter(Boolean)
+            .join("\n");
+          createdGroupId = makeClientId();
+          const groupBlock: LocalBlock = {
+            id: createdGroupId,
+            blockType: "group",
+            content: mergedText,
+            props: {
+              label:
+                selected.length === 1
+                  ? t("editor.blockGroupDefault")
+                  : t("editor.groupedLabel", { count: selected.length }),
+            },
+          };
+          const remaining = prev.filter((b) => !targetIds.has(b.id));
+          remaining.splice(firstIdx, 0, groupBlock);
+          return remaining;
+        }, true);
+        setBlockMenu(null);
+        setSelectedIds(createdGroupId ? new Set([createdGroupId]) : new Set());
+        onToastRef.current(t("editor.toast.grouped"), "info");
+      },
+      [commitBlocks, t],
+    );
+
+    const applyCopyBlocks = useCallback(
+      (targetIds: ReadonlySet<string>, format: "plain" | "markdown") => {
+        const targets = latestBlocksRef.current.filter((b) => targetIds.has(b.id));
+        if (targets.length === 0) return;
+        const text =
+          format === "markdown"
+            ? serializeBlocksMarkdown(targets)
+            : serializeBlocksPlainText(targets);
+        navigator.clipboard
+          ?.writeText(text)
+          .then(() => {
+            onToastRef.current(
+              format === "markdown" ? t("editor.toast.copiedMarkdown") : t("editor.toast.copiedText"),
+              "success",
+            );
+          })
+          .catch(() => {
+            onToastRef.current(t("object.toast.clipboardCopyFailed"), "error");
+          });
+      },
+      [t],
+    );
+
     const groupSelectedBlocks = () => {
       if (selectedIds.size < 2) return;
-      commitBlocks((prev) => {
-        const selected = prev.filter((b) => selectedIds.has(b.id));
-        const firstIdx = prev.findIndex((b) => selectedIds.has(b.id));
-        if (firstIdx < 0) return prev;
-        const mergedText = selected.map((b) => b.content).filter(Boolean).join("\n");
-        const groupBlock: LocalBlock = {
-          id: makeClientId(),
-          blockType: "group",
-          content: mergedText,
-          props: { label: t("editor.groupedLabel", { count: selected.length }) },
-        };
-        const remaining = prev.filter((b) => !selectedIds.has(b.id));
-        remaining.splice(firstIdx, 0, groupBlock);
-        return remaining;
-      }, true);
-      setSelectedIds(new Set());
-      onToast(t("editor.toast.grouped"), "info");
+      applyGroupBlocks(selectedIds);
     };
+
+    const openMenuForBlockHandle = useCallback(
+      (blockId: string, anchorEl: HTMLElement, opts?: { shiftKey?: boolean; ctrlKey?: boolean }) => {
+        setHoveredHandle(null);
+        setPopover(null);
+        setTextSelection(null);
+
+        // Blur active textarea cleanly so block-level shortcuts & selection bar take focus cleanly
+        const activeEl = document.activeElement;
+        if (activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement) {
+          activeEl.blur();
+        }
+
+        const currentSelected = selectedIdsRef.current;
+
+        // Shift+Click: contiguous range selection from last anchor block
+        if (opts?.shiftKey && lastSelectionAnchorIdRef.current) {
+          const list = latestBlocksRef.current;
+          const a = list.findIndex((b) => b.id === lastSelectionAnchorIdRef.current);
+          const b = list.findIndex((item) => item.id === blockId);
+          if (a >= 0 && b >= 0) {
+            const lo = Math.min(a, b);
+            const hi = Math.max(a, b);
+            const nextSel = new Set(list.slice(lo, hi + 1).map((item) => item.id));
+            setSelectedIds(nextSel);
+            setBlockMenu(null);
+            return;
+          }
+        }
+
+        // Ctrl/Cmd+Click: toggle individual block in multi-selection
+        if (opts?.ctrlKey) {
+          const nextSel = new Set(currentSelected);
+          if (nextSel.has(blockId)) {
+            nextSel.delete(blockId);
+          } else {
+            nextSel.add(blockId);
+          }
+          lastSelectionAnchorIdRef.current = blockId;
+          setSelectedIds(nextSel);
+          setBlockMenu(null);
+          return;
+        }
+
+        // Toggle closed if clicking the already-open block menu handle
+        if (blockMenuRef.current?.blockId === blockId) {
+          setBlockMenu(null);
+          return;
+        }
+
+        // Keep multi-selection intact if clicking a handle belonging to an active multi-selection
+        if (currentSelected.size > 1 && currentSelected.has(blockId)) {
+          setBlockMenu({ blockId, anchorEl });
+          return;
+        }
+
+        lastSelectionAnchorIdRef.current = blockId;
+        setSelectedIds(new Set([blockId]));
+        setBlockMenu({ blockId, anchorEl });
+      },
+      [],
+    );
+
+    /**
+     * Pointer-Events custom block drag-and-drop engine (100% reliable in Tauri WebView2 & browsers).
+     * Cleanly separates short clicks (< 4px movement -> open Capacities block menu & select block)
+     * from drags (>= 4px -> live drop indicator, floating ghost preview, smooth auto-scroll, undoable commit).
+     */
+    const handleGripPointerDown = useCallback(
+      (blockId: string, e: React.PointerEvent<HTMLButtonElement>) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+
+        // Tear down any stray prior session defensively
+        dragCleanupRef.current?.();
+        setHoveredHandle(null);
+
+        const anchorEl = e.currentTarget;
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const shiftKey = e.shiftKey;
+        const ctrlKey = e.ctrlKey || e.metaKey;
+        const scrollContainer = findScrollContainer(editorRootRef.current);
+
+        let isDragging = false;
+        let draggingIds: Set<string> = new Set([blockId]);
+        let previewLabel = "";
+        let lastClientX = startX;
+        let lastClientY = startY;
+        let autoScrollRaf: number | null = null;
+
+        const measureAndUpdateDrag = (clientX: number, clientY: number) => {
+          const list = latestBlocksRef.current;
+          const rects: BlockRectEntry[] = [];
+          for (const b of list) {
+            const rowEl = blockRowRefsMap.current.get(b.id);
+            if (!rowEl) continue;
+            const r = rowEl.getBoundingClientRect();
+            rects.push({
+              id: b.id,
+              top: r.top,
+              bottom: r.bottom,
+              left: r.left,
+              right: r.right,
+            });
+          }
+          const target = computeBlockDropTarget(clientY, rects, draggingIds);
+          if (!target) return;
+          const nextDrag: BlockDragState = {
+            draggingIds,
+            anchorBlockId: blockId,
+            pointerX: clientX,
+            pointerY: clientY,
+            insertIndex: target.insertIndex,
+            indicatorY: target.indicatorY,
+            indicatorLeft: target.indicatorLeft,
+            indicatorWidth: target.indicatorWidth,
+            isNoOp: target.isNoOp,
+            previewLabel,
+            count: draggingIds.size,
+          };
+          dragStateRef.current = nextDrag;
+          setDragState(nextDrag);
+        };
+
+        const runAutoScrollStep = () => {
+          autoScrollRaf = null;
+          if (!isDragging) return;
+          if (scrollContainer) {
+            const rect = scrollContainer.getBoundingClientRect();
+            const edge = 56;
+            let deltaY = 0;
+            if (lastClientY < rect.top + edge) {
+              const ratio = Math.min(1, (rect.top + edge - lastClientY) / edge);
+              deltaY = -Math.max(2, Math.round(ratio * 14));
+            } else if (lastClientY > rect.bottom - edge) {
+              const ratio = Math.min(1, (lastClientY - (rect.bottom - edge)) / edge);
+              deltaY = Math.max(2, Math.round(ratio * 14));
+            }
+            if (deltaY !== 0) {
+              const before = scrollContainer.scrollTop;
+              scrollContainer.scrollTop += deltaY;
+              if (scrollContainer.scrollTop !== before) {
+                measureAndUpdateDrag(lastClientX, lastClientY);
+              }
+            }
+          }
+          autoScrollRaf = requestAnimationFrame(runAutoScrollStep);
+        };
+
+        const cleanup = () => {
+          if (autoScrollRaf !== null) {
+            cancelAnimationFrame(autoScrollRaf);
+            autoScrollRaf = null;
+          }
+          window.removeEventListener("pointermove", onPointerMove, true);
+          window.removeEventListener("pointerup", onPointerUp, true);
+          window.removeEventListener("pointercancel", onCancel, true);
+          window.removeEventListener("blur", onCancel);
+          window.removeEventListener("keydown", onKeyDown, true);
+          document.body.classList.remove("is-dragging-blocks");
+          if (dragCleanupRef.current === cleanup) {
+            dragCleanupRef.current = null;
+          }
+        };
+
+        const cancelDrag = () => {
+          cleanup();
+          dragStateRef.current = null;
+          setDragState(null);
+        };
+
+        const onKeyDown = (ke: KeyboardEvent) => {
+          if (ke.key === "Escape") {
+            ke.preventDefault();
+            ke.stopPropagation();
+            cancelDrag();
+          }
+        };
+
+        const onPointerMove = (me: PointerEvent) => {
+          lastClientX = me.clientX;
+          lastClientY = me.clientY;
+          if (!isDragging) {
+            if (Math.hypot(me.clientX - startX, me.clientY - startY) < 4) {
+              return;
+            }
+            isDragging = true;
+            const currentSel = selectedIdsRef.current;
+            draggingIds =
+              currentSel.size > 1 && currentSel.has(blockId)
+                ? new Set(currentSel)
+                : new Set([blockId]);
+
+            if (draggingIds.size > 1) {
+              previewLabel = translate(langRef.current, "editor.drag.movingMultiple", {
+                count: draggingIds.size,
+              });
+            } else {
+              const blk = latestBlocksRef.current.find((b) => b.id === blockId);
+              const rawText = blk
+                ? blk.content.replace(/@\[\[[^|\]]+\|([^\]]+)\]\]/g, "$1").trim()
+                : "";
+              previewLabel =
+                rawText.length > 48
+                  ? `${rawText.slice(0, 48)}…`
+                  : rawText || translate(langRef.current, "editor.drag.emptyBlock");
+            }
+
+            isPointerSelectingRef.current = false;
+            setTextSelection(null);
+            setPopover(null);
+            setBlockMenu(null);
+            setHoveredHandle(null);
+            const activeEl = document.activeElement;
+            if (activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement) {
+              activeEl.blur();
+            }
+            document.body.classList.add("is-dragging-blocks");
+            autoScrollRaf = requestAnimationFrame(runAutoScrollStep);
+          }
+
+          measureAndUpdateDrag(me.clientX, me.clientY);
+        };
+
+        const onPointerUp = (ue: PointerEvent) => {
+          cleanup();
+          if (isDragging) {
+            const finalDrag = dragStateRef.current;
+            dragStateRef.current = null;
+            setDragState(null);
+            if (finalDrag && !finalDrag.isNoOp) {
+              commitBlocks(
+                (prev) => reorderBlocksByIds(prev, finalDrag.draggingIds, finalDrag.insertIndex),
+                true,
+              );
+            }
+            return;
+          }
+
+          // Short click (< 4px movement): open block menu / adjust selection
+          openMenuForBlockHandle(blockId, anchorEl, {
+            shiftKey: ue.shiftKey || shiftKey,
+            ctrlKey: ue.ctrlKey || ue.metaKey || ctrlKey,
+          });
+        };
+
+        const onCancel = () => {
+          cancelDrag();
+        };
+
+        dragCleanupRef.current = cleanup;
+        window.addEventListener("pointermove", onPointerMove, true);
+        window.addEventListener("pointerup", onPointerUp, true);
+        window.addEventListener("pointercancel", onCancel, true);
+        window.addEventListener("blur", onCancel);
+        window.addEventListener("keydown", onKeyDown, true);
+      },
+      [commitBlocks, openMenuForBlockHandle],
+    );
+
+    // Keyboard shortcuts while one or more blocks are selected (only when no text field or modal is active)
+    useEffect(() => {
+      if (selectedIds.size === 0 && !blockMenu) return;
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (dragStateRef.current) return;
+
+        // Ignore if a modal or command palette overlay is open above the editor
+        if (document.querySelector(".modal-backdrop")) return;
+
+        const active = document.activeElement;
+        const isEditingField =
+          active instanceof HTMLInputElement ||
+          active instanceof HTMLTextAreaElement ||
+          active instanceof HTMLSelectElement ||
+          (active instanceof HTMLElement && active.isContentEditable);
+
+        if (e.key === "Escape") {
+          e.preventDefault();
+          if (blockMenuRef.current) {
+            setBlockMenu(null);
+          } else {
+            setSelectedIds(new Set());
+          }
+          return;
+        }
+
+        if (isEditingField) return;
+        const targetIds = selectedIdsRef.current;
+        if (targetIds.size === 0) return;
+
+        const ctrl = e.ctrlKey || e.metaKey;
+        const k = e.key.toLowerCase();
+
+        if (e.key === "Backspace" || e.key === "Delete") {
+          e.preventDefault();
+          applyDeleteBlocks(targetIds);
+        } else if (ctrl && !e.shiftKey && !e.altKey && k === "d") {
+          e.preventDefault();
+          applyDuplicateBlocks(targetIds);
+        } else if (ctrl && !e.shiftKey && !e.altKey && k === "g") {
+          e.preventDefault();
+          applyGroupBlocks(targetIds);
+        } else if (ctrl && !e.shiftKey && !e.altKey && k === "c") {
+          e.preventDefault();
+          applyCopyBlocks(targetIds, "plain");
+        } else if (e.altKey && e.key === "ArrowUp") {
+          e.preventDefault();
+          applyMoveBlocks(targetIds, -1);
+        } else if (e.altKey && e.key === "ArrowDown") {
+          e.preventDefault();
+          applyMoveBlocks(targetIds, 1);
+        } else if (ctrl && !e.altKey && k === "z" && !e.shiftKey && historyRef.current.past.length > 0) {
+          e.preventDefault();
+          handleUndo();
+        } else if (
+          ctrl &&
+          !e.altKey &&
+          ((k === "z" && e.shiftKey) || k === "y") &&
+          historyRef.current.future.length > 0
+        ) {
+          e.preventDefault();
+          handleRedo();
+        }
+      };
+      window.addEventListener("keydown", onKeyDown);
+      return () => window.removeEventListener("keydown", onKeyDown);
+    }, [
+      selectedIds.size,
+      blockMenu,
+      applyDeleteBlocks,
+      applyDuplicateBlocks,
+      applyGroupBlocks,
+      applyCopyBlocks,
+      applyMoveBlocks,
+      handleUndo,
+      handleRedo,
+    ]);
 
     const slashOptions = SLASH_OPTION_DEFS.map((o) => ({
       type: o.type,
@@ -1930,6 +2592,10 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     };
 
     const handleTextareaMouseDown = (blockId: string, e: React.MouseEvent<HTMLTextAreaElement>) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey) {
+        e.preventDefault();
+        return;
+      }
       if (e.button === 0) {
         isPointerSelectingRef.current = true;
         pointerSelectBlockIdRef.current = blockId;
@@ -1949,6 +2615,8 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     const handleTextareaFocus = (blockId: string) => {
       focusedBlockIdRef.current = blockId;
       setFocusedBlockId(blockId);
+      if (blockMenuRef.current) setBlockMenu(null);
+      if (selectedIdsRef.current.size > 0) setSelectedIds(new Set());
     };
 
     const handleTextareaBlur = (blockId: string) => {
@@ -2407,13 +3075,70 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     const allowSpellCheck = !editorPrefs?.disableSpellcheck;
     const showInlineIcons = editorPrefs?.showInlineTypeIcons ?? true;
 
+    // Resolve live selected blocks & context menu targets safely against current `blocks`
+    const selectedBlocksList =
+      selectedIds.size > 0 ? blocks.filter((b) => selectedIds.has(b.id)) : [];
+    const activeMenuPrimaryBlock = blockMenu
+      ? blocks.find((b) => b.id === blockMenu.blockId) ?? null
+      : null;
+    const menuTargetIds: Set<string> = blockMenu
+      ? selectedIds.size > 1 && selectedIds.has(blockMenu.blockId)
+        ? selectedIds
+        : new Set([blockMenu.blockId])
+      : selectedIds;
+    const menuTargetBlocks =
+      menuTargetIds.size > 0 ? blocks.filter((b) => menuTargetIds.has(b.id)) : [];
+
+    const computeMoveAndIndentFlags = (ids: ReadonlySet<string>) => {
+      let firstIdx = -1;
+      let lastIdx = -1;
+      let canIndent = false;
+      let canOutdent = false;
+      for (let i = 0; i < blocks.length; i++) {
+        const b = blocks[i];
+        if (!ids.has(b.id)) continue;
+        if (firstIdx === -1) firstIdx = i;
+        lastIdx = i;
+        if (b.blockType === "bullet" || b.blockType === "numbered" || b.blockType === "todo") {
+          const ind = Number(b.props.indent || 0);
+          if (ind < 3) canIndent = true;
+          if (ind > 0) canOutdent = true;
+        }
+      }
+      return {
+        canMoveUp: firstIdx > 0,
+        canMoveDown: lastIdx >= 0 && lastIdx < blocks.length - 1,
+        canIndent,
+        canOutdent,
+      };
+    };
+
+    const menuFlags = activeMenuPrimaryBlock
+      ? computeMoveAndIndentFlags(menuTargetIds)
+      : { canMoveUp: false, canMoveDown: false, canIndent: false, canOutdent: false };
+    const selectionFlags =
+      selectedBlocksList.length > 0
+        ? computeMoveAndIndentFlags(selectedIds)
+        : { canMoveUp: false, canMoveDown: false, canIndent: false, canOutdent: false };
+
+    const scrollContainerEl = findScrollContainer(editorRootRef.current);
+
     // Compute numbered list ordinal per block
     let listOrdinal = 0;
 
     return (
       <div
-        className="block-editor"
-        onClick={() => setBlockMenuId(null)}
+        ref={editorRootRef}
+        className={`block-editor ${
+          isTypingInEditor && !blockMenu && !dragState ? "is-typing" : ""
+        } ${dragState ? "is-dragging" : ""}`}
+        onMouseMove={(e) => {
+          const prev = lastMousePosRef.current;
+          if (!prev || Math.abs(e.clientX - prev.x) > 2 || Math.abs(e.clientY - prev.y) > 2) {
+            lastMousePosRef.current = { x: e.clientX, y: e.clientY };
+            if (isTypingInEditor) setIsTypingInEditor(false);
+          }
+        }}
         onDragOver={(e) => {
           if (e.dataTransfer.types.includes("Files")) {
             e.preventDefault();
@@ -2502,32 +3227,92 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             document.body,
           )}
 
-        {selectedIds.size >= 2 && (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              padding: "6px 12px",
-              marginBottom: 8,
-              borderRadius: 8,
-              background: "var(--bg-el-subtle)",
-              border: "1px solid var(--border-el)",
-              color: "var(--text-primary)",
-              fontSize: 12.5,
-            }}
-          >
-            <span>{t("editor.selectedBlocks", { count: selectedIds.size })}</span>
-            <div style={{ display: "flex", gap: 6 }}>
-              <button className="btn btn-sm btn-primary" onClick={groupSelectedBlocks}>
-                <Layers size={12} /> {t("editor.groupBtn")}
-              </button>
-              <button className="btn btn-sm btn-ghost" onClick={() => setSelectedIds(new Set())}>
-                {t("editor.clearSelection")}
-              </button>
-            </div>
-          </div>
+        {/* Authentic Capacities Left-Handle Hover Tooltip */}
+        <BlockHandleTooltip data={dragState || blockMenu ? null : hoveredHandle} />
+
+        {/* Authentic Capacities Block Context Menu (viewport-fixed portal with flyout submenus) */}
+        {blockMenu && activeMenuPrimaryBlock && menuTargetBlocks.length > 0 && (
+          <BlockContextMenu
+            anchorEl={gripBtnRefsMap.current.get(blockMenu.blockId) ?? blockMenu.anchorEl}
+            containerEl={scrollContainerEl}
+            primaryBlock={activeMenuPrimaryBlock}
+            targetBlocks={menuTargetBlocks}
+            canMoveUp={menuFlags.canMoveUp}
+            canMoveDown={menuFlags.canMoveDown}
+            canIndent={menuFlags.canIndent}
+            canOutdent={menuFlags.canOutdent}
+            onClose={() => setBlockMenu(null)}
+            onSetBlockType={(bt) => applyTurnBlocksInto(menuTargetIds, bt)}
+            onToggleBlockType={(kind) => applyToggleBlockType(menuTargetIds, kind)}
+            onSetWidth={(w) => applySetBlocksWidth(menuTargetIds, w)}
+            onMoveUp={() => applyMoveBlocks(menuTargetIds, -1)}
+            onMoveDown={() => applyMoveBlocks(menuTargetIds, 1)}
+            onIndent={() => applyIndentBlocks(menuTargetIds, 1)}
+            onOutdent={() => applyIndentBlocks(menuTargetIds, -1)}
+            onGroup={() => applyGroupBlocks(menuTargetIds)}
+            onCopyPlain={() => applyCopyBlocks(menuTargetIds, "plain")}
+            onCopyMarkdown={() => applyCopyBlocks(menuTargetIds, "markdown")}
+            onDuplicate={() => applyDuplicateBlocks(menuTargetIds)}
+            onDelete={() => applyDeleteBlocks(menuTargetIds)}
+          />
         )}
+
+        {/* Authentic Capacities Bottom Floating Block Selection Rail */}
+        {!dragState && selectedBlocksList.length > 0 && (
+          <BlockSelectionBar
+            containerEl={scrollContainerEl}
+            selectedBlocks={selectedBlocksList}
+            canMoveUp={selectionFlags.canMoveUp}
+            canMoveDown={selectionFlags.canMoveDown}
+            onSetBlockType={(bt) => applyTurnBlocksInto(selectedIds, bt)}
+            onToggleBlockType={(kind) => applyToggleBlockType(selectedIds, kind)}
+            onSetWidth={(w) => applySetBlocksWidth(selectedIds, w)}
+            onMoveUp={() => applyMoveBlocks(selectedIds, -1)}
+            onMoveDown={() => applyMoveBlocks(selectedIds, 1)}
+            onGroup={() => applyGroupBlocks(selectedIds)}
+            onCopyPlain={() => applyCopyBlocks(selectedIds, "plain")}
+            onDuplicate={() => applyDuplicateBlocks(selectedIds)}
+            onDelete={() => applyDeleteBlocks(selectedIds)}
+            onClearSelection={() => {
+              setBlockMenu(null);
+              setSelectedIds(new Set());
+            }}
+          />
+        )}
+
+        {/* Pointer-Events Drag Drop Indicator & Floating Ghost Preview */}
+        {dragState &&
+          typeof document !== "undefined" &&
+          createPortal(
+            <>
+              {!dragState.isNoOp && (
+                <div
+                  className="block-drop-indicator"
+                  aria-hidden="true"
+                  style={{
+                    left: dragState.indicatorLeft,
+                    top: dragState.indicatorY,
+                    width: dragState.indicatorWidth,
+                  }}
+                />
+              )}
+              <div
+                className="block-drag-ghost"
+                aria-hidden="true"
+                style={{
+                  left: dragState.pointerX + 14,
+                  top: dragState.pointerY + 12,
+                }}
+              >
+                <CapacitiesSixDotsIcon size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                <span className="block-drag-ghost-text">{dragState.previewLabel}</span>
+                {dragState.count > 1 && (
+                  <span className="block-drag-ghost-badge">{dragState.count}</span>
+                )}
+              </div>
+            </>,
+            document.body,
+          )}
 
         {blocks.map((block, idx) => {
           if (block.blockType === "numbered") {
@@ -2539,57 +3324,29 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           const widthMode = (block.props.width as string) || "standard";
           const indentLevel = Math.min(3, Math.max(0, Number(block.props.indent || 0)));
           const isFocused = focusedBlockId === block.id;
+          const isSelected = selectedIds.has(block.id);
+          const isMenuOpen = blockMenu?.blockId === block.id;
+          const isDraggingSource = Boolean(dragState?.draggingIds.has(block.id));
           const showRich = !isFocused && hasRichMarkup(block.content);
 
           return (
             <div
               key={block.id}
+              ref={(el) => {
+                if (el) blockRowRefsMap.current.set(block.id, el);
+                else blockRowRefsMap.current.delete(block.id);
+              }}
               data-block-id={block.id}
-              className={`block-row ${isFocused ? "focused" : ""} ${
-                selectedIds.has(block.id) ? "selected" : ""
-              } ${dragOverId === block.id ? "drag-over" : ""} ${
+              className={`block-row block-type-${block.blockType} ${isFocused ? "focused" : ""} ${
+                isSelected ? "selected" : ""
+              } ${isMenuOpen ? "menu-open" : ""} ${isDraggingSource ? "is-dragging-source" : ""} ${
                 widthMode === "wide" ? "width-wide" : widthMode === "full" ? "width-full" : ""
               } ${indentLevel > 0 ? `indent-${indentLevel}` : ""}`}
-              draggable={dragArmedId === block.id}
-              onDragStart={(e) => {
-                if (dragArmedId !== block.id) {
-                  e.preventDefault();
-                  return;
-                }
-                setDragBlockId(block.id);
-                e.dataTransfer.effectAllowed = "move";
-              }}
-              onDragEnd={() => {
-                setDragArmedId(null);
-                setDragBlockId(null);
-                setDragOverId(null);
-              }}
-              onDragOver={(e) => {
-                e.preventDefault();
-                if (dragBlockId && dragBlockId !== block.id) setDragOverId(block.id);
-              }}
-              onDragLeave={() => {
-                if (dragOverId === block.id) setDragOverId(null);
-              }}
-              onDrop={(e) => {
-                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) return;
-                e.preventDefault();
-                setDragOverId(null);
-                if (!dragBlockId || dragBlockId === block.id) return;
-                commitBlocks((prev) => {
-                  const from = prev.findIndex((b) => b.id === dragBlockId);
-                  const to = prev.findIndex((b) => b.id === block.id);
-                  if (from < 0 || to < 0) return prev;
-                  const copy = [...prev];
-                  const [moved] = copy.splice(from, 1);
-                  copy.splice(to, 0, moved);
-                  return copy;
-                }, true);
-                setDragBlockId(null);
-              }}
               onClick={(e) => {
                 if ((e.ctrlKey || e.metaKey) && e.shiftKey) {
                   e.preventDefault();
+                  setBlockMenu(null);
+                  lastSelectionAnchorIdRef.current = block.id;
                   setSelectedIds((prev) => {
                     const next = new Set(prev);
                     if (next.has(block.id)) next.delete(block.id);
@@ -2599,161 +3356,68 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
                 }
               }}
             >
-              {/* Left hover handles (+ add block, 6-dot drag/menu) */}
+              {/* Authentic Capacities Left Hover Handles (+ insert above/below, 6-dot drag/options) */}
               <div className="block-controls">
                 <button
-                  className="block-handle-btn"
-                  title={t("editor.addBlockBelow")}
+                  type="button"
+                  className="block-handle-btn block-handle-plus"
+                  aria-label={t("editor.addBlockBelow")}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }}
+                  onMouseEnter={(e) => {
+                    if (dragState || blockMenu) return;
+                    setHoveredHandle({
+                      anchorRect: e.currentTarget.getBoundingClientRect(),
+                      line1Strong: t("editor.tooltip.plusClickAction"),
+                      line1Rest: t("editor.tooltip.plusClickRest"),
+                      line2Strong: t("editor.tooltip.plusShiftAction"),
+                      line2Rest: t("editor.tooltip.plusShiftRest"),
+                    });
+                  }}
+                  onMouseLeave={() => setHoveredHandle(null)}
                   onClick={(e) => {
                     e.stopPropagation();
-                    const nid = makeClientId();
-                    commitBlocks((prev) => {
-                      const copy = [...prev];
-                      copy.splice(idx + 1, 0, {
-                        id: nid,
-                        blockType: "paragraph",
-                        content: "",
-                        props: {},
-                      });
-                      return copy;
-                    }, true);
-                    focusBlock(nid, 0);
+                    insertAdjacentBlock(block.id, e.shiftKey ? "above" : "below");
                   }}
                 >
-                  <Plus size={13} />
+                  <CapacitiesPlusIcon size={15} />
                 </button>
                 <button
-                  className="block-handle-btn"
-                  title={t("editor.dragOrMenu")}
-                  onMouseDown={() => setDragArmedId(block.id)}
-                  onMouseUp={() => setDragArmedId(null)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setBlockMenuId((cur) => (cur === block.id ? null : block.id));
+                  ref={(el) => {
+                    if (el) gripBtnRefsMap.current.set(block.id, el);
+                    else gripBtnRefsMap.current.delete(block.id);
+                  }}
+                  type="button"
+                  className={`block-handle-btn block-handle-grip ${isMenuOpen ? "active" : ""}`}
+                  aria-label={t("editor.dragOrMenu")}
+                  aria-haspopup="menu"
+                  aria-expanded={isMenuOpen}
+                  onMouseEnter={(e) => {
+                    if (dragState || blockMenu) return;
+                    setHoveredHandle({
+                      anchorRect: e.currentTarget.getBoundingClientRect(),
+                      line1Strong: t("editor.tooltip.gripDragAction"),
+                      line1Rest: t("editor.tooltip.gripDragRest"),
+                      line2Strong: t("editor.tooltip.gripClickAction"),
+                      line2Rest: t("editor.tooltip.gripClickRest"),
+                    });
+                  }}
+                  onMouseLeave={() => setHoveredHandle(null)}
+                  onPointerDown={(e) => handleGripPointerDown(block.id, e)}
+                  onClick={(e) => e.stopPropagation()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      openMenuForBlockHandle(block.id, e.currentTarget);
+                    }
                   }}
                 >
-                  <GripVertical size={13} />
+                  <CapacitiesSixDotsIcon size={15} />
                 </button>
               </div>
-
-              {/* Block Menu Popover */}
-              {blockMenuId === block.id && (
-                <div
-                  className="floating-popover"
-                  style={{ left: 36, top: 28, minWidth: 220 }}
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  <div className="popover-heading">{t("editor.menu.actions")}</div>
-                  <button
-                    className="popover-item"
-                    onClick={() => {
-                      setBlockMenuId(null);
-                      const dupId = makeClientId();
-                      commitBlocks((prev) => {
-                        const copy = [...prev];
-                        copy.splice(idx + 1, 0, { ...block, id: dupId, props: { ...block.props } });
-                        return copy;
-                      }, true);
-                    }}
-                  >
-                    <Copy size={13} /> {t("editor.menu.duplicate")}
-                  </button>
-                  <button
-                    className="popover-item"
-                    onClick={() => {
-                      setBlockMenuId(null);
-                      moveBlock(block.id, -1);
-                    }}
-                  >
-                    <ArrowUp size={13} /> {t("editor.menu.moveUp")}
-                  </button>
-                  <button
-                    className="popover-item"
-                    onClick={() => {
-                      setBlockMenuId(null);
-                      moveBlock(block.id, 1);
-                    }}
-                  >
-                    <ArrowDown size={13} /> {t("editor.menu.moveDown")}
-                  </button>
-
-                  <div className="popover-heading" style={{ marginTop: 4 }}>
-                    {t("editor.menu.layoutWidth")}
-                  </div>
-                  <div style={{ display: "flex", gap: 4, padding: "2px 6px 6px" }}>
-                    {(["standard", "wide", "full"] as const).map((w) => (
-                      <button
-                        key={w}
-                        className={`btn btn-sm ${widthMode === w ? "btn-primary" : ""}`}
-                        style={{ flex: 1, fontSize: 11 }}
-                        onClick={() => {
-                          setBlockMenuId(null);
-                          commitBlocks(
-                            (prev) =>
-                              prev.map((b) =>
-                                b.id === block.id ? { ...b, props: { ...b.props, width: w } } : b,
-                              ),
-                            true,
-                          );
-                        }}
-                      >
-                        {w === "standard"
-                          ? t("editor.menu.widthStd")
-                          : w === "wide"
-                            ? t("editor.menu.widthWide")
-                            : t("editor.menu.widthFull")}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="popover-heading">{t("editor.menu.turnInto")}</div>
-                  {(
-                    [
-                      ["paragraph", t("editor.turnInto.text")],
-                      ["heading1", t("editor.turnInto.h1")],
-                      ["heading2", t("editor.turnInto.h2")],
-                      ["todo", t("editor.turnInto.todo")],
-                      ["bullet", t("editor.turnInto.bullet")],
-                      ["callout", t("editor.turnInto.callout")],
-                      ["quote", t("editor.turnInto.quote")],
-                      ["code", t("editor.turnInto.code")],
-                    ] as [BlockType, string][]
-                  ).map(([bt, lbl]) => (
-                    <button
-                      key={bt}
-                      className={`popover-item ${block.blockType === bt ? "active" : ""}`}
-                      onClick={() => {
-                        setBlockMenuId(null);
-                        commitBlocks(
-                          (prev) => prev.map((b) => (b.id === block.id ? { ...b, blockType: bt } : b)),
-                          true,
-                        );
-                      }}
-                    >
-                      <span>{lbl}</span>
-                    </button>
-                  ))}
-
-                  <div className="popover-sep" />
-                  <button
-                    className="popover-item"
-                    style={{ color: "var(--danger)" }}
-                    onClick={() => {
-                      setBlockMenuId(null);
-                      if (blocks.length <= 1) {
-                        commitBlocks(
-                          () => [{ id: block.id, blockType: "paragraph", content: "", props: {} }],
-                          true,
-                        );
-                      } else {
-                        commitBlocks((prev) => prev.filter((b) => b.id !== block.id), true);
-                      }
-                    }}
-                  >
-                    <Trash2 size={13} /> {t("common.delete")}
-                  </button>
-                </div>
-              )}
 
               {/* Main Block Renderer */}
               <div className="block-content-wrap">
