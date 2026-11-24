@@ -962,7 +962,6 @@ pub fn export_markdown_bundle(
         }
         md.push_str(&format!("type: \"{}\"\n", escape_yaml_str(&obj.type_name)));
         md.push_str(&format!("type_slug: \"{}\"\n", escape_yaml_str(&obj.type_slug)));
-        md.push_str(&format!("layout: \"{}\"\n", escape_yaml_str(&obj.layout)));
         if obj.pinned {
             md.push_str("pinned: true\n");
         }
@@ -1424,11 +1423,6 @@ fn import_json_export(
                 .cloned()
                 .unwrap_or_else(|| page_type_id.clone());
 
-            let layout = obj_val
-                .get("layout")
-                .and_then(|v| v.as_str())
-                .filter(|l| security::validate_layout(l).is_ok())
-                .map(|s| s.to_string());
             let properties = obj_val.get("properties").cloned();
 
             // Ensure tags
@@ -1553,7 +1547,6 @@ fn import_json_export(
                         .filter(|c| security::validate_color(c).is_ok())
                         .map(|s| s.to_string()),
                     cover_media_id,
-                    layout,
                     daily_date: safe_daily_date,
                     properties,
                     tag_ids: if tag_ids.is_empty() { None } else { Some(tag_ids) },
@@ -1832,10 +1825,6 @@ fn import_single_markdown_file(
             icon: None,
             cover_color: None,
             cover_media_id: None,
-            layout: fm
-                .get("layout")
-                .filter(|l| security::validate_layout(l).is_ok())
-                .cloned(),
             daily_date: None,
             properties: None,
             tag_ids: if tag_ids.is_empty() { None } else { Some(tag_ids) },

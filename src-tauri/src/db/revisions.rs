@@ -373,7 +373,6 @@ impl Database {
                 icon: Some(tpl.icon),
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: Some(tpl.properties),
                 tag_ids: None,

@@ -44,7 +44,7 @@ export interface ObjectType {
   description: string;
   icon: string;
   color: string;
-  defaultLayout: PageLayout;
+  layout: PageLayout;
   isBuiltin: boolean;
   sortOrder: number;
   propertiesSchema: PropertyDefinition[];
@@ -107,7 +107,6 @@ export interface ObjectSummary {
   icon: string | null;
   coverColor: string | null;
   coverMediaId: string | null;
-  layout: PageLayout;
   wideMode: boolean;
   dailyDate: string | null;
   properties: Record<string, unknown>;

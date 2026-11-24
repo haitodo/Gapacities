@@ -235,6 +235,7 @@ pub fn run() {
             commands::update_auto_lock_minutes,
             commands::set_app_setting,
             commands::update_object_type_ui_config,
+            commands::update_object_type_layout,
             commands::get_bootstrap,
             commands::get_space_dashboard,
             commands::create_space,

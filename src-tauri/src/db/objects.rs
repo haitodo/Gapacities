@@ -50,19 +50,13 @@ impl Database {
         let subtitle = input.subtitle.unwrap_or_default();
         security::validate_text_len(&subtitle, 500, "subtitle")?;
 
-        let (default_layout, type_color): (String, String) = self
+        let type_color: String = self
             .conn
             .prepare_cached(
-                "SELECT default_layout, color FROM object_types WHERE id = ?1 AND space_id = ?2",
+                "SELECT color FROM object_types WHERE id = ?1 AND space_id = ?2",
             )?
-            .query_row(params![input.type_id, input.space_id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
+            .query_row(params![input.type_id, input.space_id], |r| r.get(0))?;
 
-        let layout = match input.layout.as_deref() {
-            Some(l) => security::validate_layout(l)?.to_string(),
-            None => default_layout,
-        };
         if let Some(ref d) = input.daily_date {
             security::validate_date_yyyy_mm_dd(d)?;
         }
@@ -114,8 +108,8 @@ impl Database {
         let sp = self.conn.savepoint()?;
         sp.prepare_cached(
             "INSERT INTO objects
-             (id, space_id, type_id, title, subtitle, icon, cover_color, cover_media_id, layout, wide_mode, daily_date, properties_json, excerpt, pinned, is_confidential, word_count, revision, created_day, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, 0, ?13, ?14, 1, ?15, ?16, ?17)",
+             (id, space_id, type_id, title, subtitle, icon, cover_color, cover_media_id, wide_mode, daily_date, properties_json, excerpt, pinned, is_confidential, word_count, revision, created_day, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, 0, ?12, ?13, 1, ?14, ?15, ?16)",
         )?
         .execute(params![
             id,
@@ -126,7 +120,6 @@ impl Database {
             input.icon,
             cover_color,
             input.cover_media_id,
-            layout,
             input.daily_date,
             stored_props,
             prepared.excerpt,
@@ -254,10 +247,6 @@ impl Database {
             Some(v) => v,
             None => existing.cover_media_id.clone(),
         };
-        let layout = match input.layout {
-            Some(l) => security::validate_layout(&l)?.to_string(),
-            None => existing.layout.clone(),
-        };
         let wide_mode = input.wide_mode.unwrap_or(existing.wide_mode);
         let pinned = input.pinned.unwrap_or(existing.pinned);
         let properties_plain = match input.properties {
@@ -295,9 +284,9 @@ impl Database {
         tx.prepare_cached(
             "UPDATE objects
              SET type_id = ?1, title = ?2, subtitle = ?3, icon = ?4, cover_color = ?5, cover_media_id = ?6,
-                 layout = ?7, wide_mode = ?8, properties_json = ?9, pinned = ?10,
-                 revision = revision + 1, updated_at = ?11
-             WHERE id = ?12",
+                 wide_mode = ?7, properties_json = ?8, pinned = ?9,
+                 revision = revision + 1, updated_at = ?10
+             WHERE id = ?11",
         )?
         .execute(params![
             type_id,
@@ -306,7 +295,6 @@ impl Database {
             icon,
             cover_color,
             cover_media_id,
-            layout,
             if wide_mode { 1 } else { 0 },
             stored_props,
             if pinned { 1 } else { 0 },
@@ -380,7 +368,6 @@ impl Database {
                 icon: o.icon,
                 cover_color: o.cover_color,
                 cover_media_id: o.cover_media_id,
-                layout: Some(o.layout),
                 daily_date: None,
                 properties: Some(o.properties),
                 tag_ids: Some(o.tag_ids),
@@ -1003,7 +990,7 @@ impl Database {
             .prepare_cached(
                 "SELECT o.id, o.space_id, o.type_id, ot.slug, ot.name, ot.icon, ot.color,
                         o.title, o.subtitle, o.icon, o.cover_color, o.cover_media_id,
-                        o.layout, o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
+                        o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
                         o.pinned, o.is_confidential, o.deleted_at, o.word_count,
                         (SELECT COUNT(*) FROM object_links l
                          JOIN objects src ON src.id = l.source_object_id
@@ -1109,7 +1096,7 @@ impl Database {
         let mut stmt = self.conn.prepare_cached(
             "SELECT DISTINCT o.id, o.space_id, o.type_id, ot.slug, ot.name, ot.icon, ot.color,
                     o.title, o.subtitle, o.icon, o.cover_color, o.cover_media_id,
-                    o.layout, o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
+                    o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
                     o.pinned, o.is_confidential, o.deleted_at, o.word_count,
                     0 AS bl_cnt,
                     o.revision, o.created_day, o.created_at, o.updated_at
@@ -1210,7 +1197,7 @@ impl Database {
         let mut sql = String::from(
             "SELECT o.id, o.space_id, o.type_id, ot.slug, ot.name, ot.icon, ot.color,
                     o.title, o.subtitle, o.icon, o.cover_color, o.cover_media_id,
-                    o.layout, o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
+                    o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
                     o.pinned, o.is_confidential, o.deleted_at, o.word_count,
                     0 AS bl_cnt,
                     o.revision, o.created_day, o.created_at, o.updated_at

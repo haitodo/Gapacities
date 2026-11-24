@@ -61,7 +61,6 @@ fn full_db_chacha20_encryption_and_external_cas_blob_zero_plaintext_on_disk() {
                     icon: None,
                     cover_color: None,
                     cover_media_id: Some(asset.id.clone()),
-                    layout: None,
                     daily_date: None,
                     properties: None,
                     tag_ids: None,
@@ -220,7 +219,6 @@ fn envelope_v4_passphrase_rotation_and_offline_recovery_key_survive_dpapi_loss()
                 icon: None,
                 cover_color: None,
                 cover_media_id: Some(img.id.clone()),
-                layout: None,
                 daily_date: None,
                 properties: None,
                 tag_ids: None,
@@ -323,7 +321,6 @@ fn fts5_bm25_matches_deep_body_multiword_short_and_nfkc_japanese() {
                 icon: None,
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: None,
                 tag_ids: None,
@@ -425,7 +422,6 @@ fn calendar_uses_local_created_day_and_counts_references() {
                 icon: None,
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: Some(json!({ "dueDate": target_date })),
                 tag_ids: None,
@@ -496,7 +492,6 @@ fn confidential_objects_revisions_summary_and_duplicate_have_zero_plaintext_leak
                 icon: None,
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: None,
                 tag_ids: None,
@@ -519,7 +514,6 @@ fn confidential_objects_revisions_summary_and_duplicate_have_zero_plaintext_leak
                 icon: None,
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: Some(json!({ "secretField": "TOP_SECRET_PROP_XYZ" })),
                 tag_ids: None,
@@ -706,7 +700,6 @@ fn gcap_v5_streaming_media_restore_optimistic_lock_revisions_and_recovery_mode()
                 icon: None,
                 cover_color: None,
                 cover_media_id: Some(asset.id.clone()),
-                layout: None,
                 daily_date: None,
                 properties: Some(json!({ "status": "Active" })),
                 tag_ids: None,
@@ -819,7 +812,6 @@ fn gcap_v5_streaming_media_restore_optimistic_lock_revisions_and_recovery_mode()
                 icon: None,
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: Some(json!({ "classification": "top-secret" })),
                 tag_ids: None,
@@ -965,7 +957,6 @@ fn rejects_legacy_gcap_headers_and_enforces_strict_block_aad() {
                 icon: None,
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: None,
                 tag_ids: None,
@@ -1041,7 +1032,6 @@ fn crash_writer_helper() {
                 icon: None,
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: None,
                 tag_ids: None,
@@ -1150,7 +1140,6 @@ fn tag_update_rename_pin_and_inline_sync() {
                 icon: None,
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: None,
                 tag_ids: Some(vec![created_tag.id.clone()]),
@@ -1268,7 +1257,6 @@ fn tag_merge_transfers_objects_queries_inline_and_metadata() {
                 icon: None,
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: None,
                 tag_ids: Some(vec![src_tag.id.clone()]),
@@ -1296,7 +1284,6 @@ fn tag_merge_transfers_objects_queries_inline_and_metadata() {
                 icon: None,
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: None,
                 tag_ids: Some(vec![src_tag.id.clone(), dst_tag.id.clone()]),
@@ -1319,7 +1306,6 @@ fn tag_merge_transfers_objects_queries_inline_and_metadata() {
                 icon: None,
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: None,
                 tag_ids: Some(vec![dst_tag.id.clone()]),
@@ -1481,7 +1467,6 @@ fn clean_schema_v1_app_settings_ui_config_and_constraints() {
                 icon: None,
                 cover_color: None,
                 cover_media_id: Some(asset.id.clone()),
-                layout: None,
                 daily_date: None,
                 properties: None,
                 tag_ids: None,
@@ -1530,7 +1515,6 @@ fn space_dashboard_computes_activity_streaks_on_this_day_and_rediscover() {
                 icon: None,
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: None,
                 tag_ids: None,
@@ -1558,7 +1542,6 @@ fn space_dashboard_computes_activity_streaks_on_this_day_and_rediscover() {
                 icon: None,
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: None,
                 tag_ids: None,
@@ -1586,7 +1569,6 @@ fn space_dashboard_computes_activity_streaks_on_this_day_and_rediscover() {
                 icon: None,
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: None,
                 tag_ids: None,
@@ -1614,7 +1596,6 @@ fn space_dashboard_computes_activity_streaks_on_this_day_and_rediscover() {
                 icon: None,
                 cover_color: None,
                 cover_media_id: None,
-                layout: None,
                 daily_date: None,
                 properties: None,
                 tag_ids: None,
@@ -1794,7 +1775,6 @@ fn meta_null_clear_orphan_cas_blob_disk_gc_noop_save_and_validators() {
                 icon: Some("star".into()),
                 cover_color: Some("#2563EB".into()),
                 cover_media_id: Some(asset.id.clone()),
-                layout: None,
                 daily_date: None,
                 properties: None,
                 tag_ids: None,
@@ -1850,6 +1830,81 @@ fn meta_null_clear_orphan_cas_blob_disk_gc_noop_save_and_validators() {
         .save_object_blocks_detail(&updated.object.id, same_blocks, Some(rev_before), dek.as_ref())
         .unwrap();
     assert_eq!(after_noop.object.revision, rev_before);
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn object_type_layout_single_source_of_truth() {
+    let dir = temp_vault("type_layout_ssot");
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+    let boot = rt.db().unwrap().get_bootstrap(None, None).unwrap();
+    let space_id = boot.active_space.id.clone();
+
+    // 1. Clean v1 schema must NOT contain objects.layout and MUST contain object_types.layout
+    {
+        let db = rt.db().unwrap();
+        let ver: i64 = db
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 1);
+
+        let mut stmt = db.conn.prepare("PRAGMA table_info(objects)").unwrap();
+        let obj_cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            !obj_cols.iter().any(|c| c == "layout"),
+            "objects table must not have redundant layout column"
+        );
+
+        let mut ot_stmt = db.conn.prepare("PRAGMA table_info(object_types)").unwrap();
+        let ot_cols: Vec<String> = ot_stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(ot_cols.iter().any(|c| c == "layout"));
+        assert!(!ot_cols.iter().any(|c| c == "default_layout"));
+    }
+
+    // 2. update_object_type_layout updates weblink type layout cleanly & rejects invalid values
+    let weblink_ot = boot
+        .object_types
+        .iter()
+        .find(|t| t.slug == "weblink")
+        .unwrap()
+        .clone();
+    assert_eq!(weblink_ot.layout, "index_card");
+
+    rt.db()
+        .unwrap()
+        .update_object_type_layout(&weblink_ot.id, "standard")
+        .unwrap();
+    assert!(
+        rt.db()
+            .unwrap()
+            .update_object_type_layout(&weblink_ot.id, "bogus_layout")
+            .is_err()
+    );
+    assert!(
+        rt.db()
+            .unwrap()
+            .update_object_type_layout("nonexistent_type_id", "standard")
+            .is_err()
+    );
+
+    let boot2 = rt.db().unwrap().get_bootstrap(Some(&space_id), None).unwrap();
+    let weblink_ot2 = boot2
+        .object_types
+        .iter()
+        .find(|t| t.id == weblink_ot.id)
+        .unwrap();
+    assert_eq!(weblink_ot2.layout, "standard");
 
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);

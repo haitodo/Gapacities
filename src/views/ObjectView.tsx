@@ -78,6 +78,7 @@ interface ObjectViewProps {
   editorPrefs?: EditorPreferences;
   typeUiConfigVersion?: number;
   onTypeUiConfigChanged?: () => void;
+  onChangeTypeLayout: (typeId: string, layout: PageLayout) => void;
   onDetailLoaded: (detail: ObjectDetail) => void;
   onBootstrapRefresh: () => void;
   onOpenObject: (objectId: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => void;
@@ -189,6 +190,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   editorPrefs,
   typeUiConfigVersion = 0,
   onTypeUiConfigChanged,
+  onChangeTypeLayout,
   onDetailLoaded,
   onBootstrapRefresh,
   onOpenObject,
@@ -506,7 +508,8 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   const displayTypePlural = objType ? typePlural(objType) : displayTypeName;
   const accentColor = obj.coverColor || obj.typeColor;
   const isWeblink = obj.typeSlug === "weblink";
-  const effectiveWide = obj.wideMode || (obj.layout === "standard" && typeCfg.defaultWideLayout);
+  const pageLayout: PageLayout = objType?.layout ?? "standard";
+  const effectiveWide = obj.wideMode || (pageLayout === "standard" && typeCfg.defaultWideLayout);
   const weblinkUrl = typeof obj.properties?.url === "string" ? obj.properties.url.trim() : "";
   const weblinkSource =
     typeof obj.properties?.source === "string" && obj.properties.source.trim()
@@ -1058,7 +1061,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   };
 
   const renderCoverBanner = () => {
-    if (isWeblink || obj.layout === "profile") return null;
+    if (isWeblink || pageLayout === "profile") return null;
     if (obj.coverMediaId) {
       return (
         <div
@@ -1935,24 +1938,26 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
             <>
               <div className="popover-backdrop" onClick={() => setActivePopover(null)} />
               <div className="floating-popover" style={{ top: 36, right: 32, width: 282 }}>
-                <div className="popover-heading">{t("object.settings.pageLayout")}</div>
+                <div className="popover-heading">
+                  {t("object.settings.pageLayout", { type: displayTypePlural })}
+                </div>
                 {layouts.map((l) => (
                   <button
                     key={l.id}
-                    className={`popover-item ${obj.layout === l.id ? "active" : ""}`}
-                    onClick={() => updateMeta({ id: obj.id, layout: l.id })}
+                    className={`popover-item ${pageLayout === l.id ? "active" : ""}`}
+                    onClick={() => onChangeTypeLayout(obj.typeId, l.id)}
                   >
                     {l.icon}
                     <div style={{ flex: 1 }}>
                       <div style={{ fontWeight: 500, fontSize: 12.5 }}>{l.label}</div>
                       <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{l.desc}</div>
                     </div>
-                    {obj.layout === l.id && <Check size={13} />}
+                    {pageLayout === l.id && <Check size={13} />}
                   </button>
                 ))}
 
                 <div className="popover-sep" />
-                {obj.layout === "standard" && (
+                {pageLayout === "standard" && (
                   <div
                     style={{
                       display: "flex",
@@ -2268,7 +2273,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
 
       {/* Scrollable Page Body per Selected Capacities Layout */}
       <div className="view-scroll">
-        {obj.layout === "index_card" ? (
+        {pageLayout === "index_card" ? (
           <div className="layout-index-card-bg">
             <div className="layout-index-card">
               <div className="layout-index-card-inner">
@@ -2293,7 +2298,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
               </div>
             </div>
           </div>
-        ) : obj.layout === "profile" ? (
+        ) : pageLayout === "profile" ? (
           <div className="layout-profile-grid">
             <aside className="profile-sidebar-card">
               <div
@@ -2325,7 +2330,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
               {renderBacklinks()}
             </div>
           </div>
-        ) : obj.layout === "encyclopedia" ? (
+        ) : pageLayout === "encyclopedia" ? (
           <div className="object-page-container wide">
             {renderCoverBanner()}
             <div className="layout-encyclopedia-banner">

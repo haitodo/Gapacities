@@ -1223,6 +1223,18 @@ pub async fn update_object_type_ui_config(
     .await
 }
 
+#[tauri::command]
+pub async fn update_object_type_layout(
+    state: State<'_, AppState>,
+    type_id: String,
+    layout: String,
+) -> AppResult<()> {
+    run_blocking(&state, move |rt| {
+        rt.db()?.update_object_type_layout(&type_id, &layout)
+    })
+    .await
+}
+
 // ---------- Space & Bootstrap ----------
 
 #[tauri::command]

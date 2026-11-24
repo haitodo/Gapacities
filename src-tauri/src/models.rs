@@ -46,7 +46,7 @@ pub struct ObjectType {
     pub description: String,
     pub icon: String,
     pub color: String,
-    pub default_layout: String, // standard | index_card | profile | encyclopedia
+    pub layout: String, // standard | index_card | profile | encyclopedia
     pub is_builtin: bool,
     pub sort_order: i64,
     pub properties_schema: Vec<PropertyDefinition>,
@@ -125,7 +125,6 @@ pub struct ObjectSummary {
     pub icon: Option<String>,
     pub cover_color: Option<String>,
     pub cover_media_id: Option<String>,
-    pub layout: String,
     pub wide_mode: bool,
     pub daily_date: Option<String>,
     pub properties: Value,
@@ -490,7 +489,7 @@ pub struct UpsertObjectTypeInput {
     pub description: String,
     pub icon: String,
     pub color: String,
-    pub default_layout: String,
+    pub layout: String,
     pub properties_schema: Vec<PropertyDefinition>,
     #[serde(default)]
     pub ui_config: Option<Value>,
@@ -507,7 +506,6 @@ pub struct CreateObjectInput {
     pub cover_color: Option<String>,
     #[serde(default)]
     pub cover_media_id: Option<String>,
-    pub layout: Option<String>,
     pub daily_date: Option<String>,
     pub properties: Option<Value>,
     pub tag_ids: Option<Vec<String>>,
@@ -531,7 +529,6 @@ pub struct UpdateObjectMetaInput {
     pub cover_color: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     pub cover_media_id: Option<Option<String>>,
-    pub layout: Option<String>,
     pub wide_mode: Option<bool>,
     pub properties: Option<Value>,
     pub pinned: Option<bool>,

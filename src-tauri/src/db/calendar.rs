@@ -54,7 +54,6 @@ impl Database {
                 icon: Some("calendar".into()),
                 cover_color: Some("#D97706".into()),
                 cover_media_id: None,
-                layout: Some("standard".into()),
                 daily_date: Some(valid_date),
                 properties: Some(json!({})),
                 tag_ids: Some(vec![]),
@@ -340,7 +339,7 @@ impl Database {
             let mut created_stmt = self.conn.prepare_cached(
                 "SELECT o.id, o.space_id, o.type_id, ot.slug, ot.name, ot.icon, ot.color,
                         o.title, o.subtitle, o.icon, o.cover_color, o.cover_media_id,
-                        o.layout, o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
+                        o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
                         o.pinned, o.is_confidential, o.deleted_at, o.word_count,
                         0 AS bl_cnt,
                         o.revision, o.created_day, o.created_at, o.updated_at
@@ -377,7 +376,7 @@ impl Database {
             let mut ref_stmt = self.conn.prepare_cached(
                 "SELECT DISTINCT o.id, o.space_id, o.type_id, ot.slug, ot.name, ot.icon, ot.color,
                         o.title, o.subtitle, o.icon, o.cover_color, o.cover_media_id,
-                        o.layout, o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
+                        o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
                         o.pinned, o.is_confidential, o.deleted_at, o.word_count,
                         0 AS bl_cnt,
                         o.revision, o.created_day, o.created_at, o.updated_at
@@ -691,7 +690,7 @@ impl Database {
                 let mut stmt = self.conn.prepare_cached(
                     "SELECT o.id, o.space_id, o.type_id, ot.slug, ot.name, ot.icon, ot.color,
                             o.title, o.subtitle, o.icon, o.cover_color, o.cover_media_id,
-                            o.layout, o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
+                            o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
                             o.pinned, o.is_confidential, o.deleted_at, o.word_count,
                             0 AS bl_cnt,
                             o.revision, o.created_day, o.created_at, o.updated_at
@@ -747,7 +746,7 @@ impl Database {
                     let mut stmt = self.conn.prepare_cached(
                         "SELECT o.id, o.space_id, o.type_id, ot.slug, ot.name, ot.icon, ot.color,
                                 o.title, o.subtitle, o.icon, o.cover_color, o.cover_media_id,
-                                o.layout, o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
+                                o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
                                 o.pinned, o.is_confidential, o.deleted_at, o.word_count,
                                 0 AS bl_cnt,
                                 o.revision, o.created_day, o.created_at, o.updated_at

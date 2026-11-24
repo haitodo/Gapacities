@@ -348,7 +348,6 @@ export const AddWeblinkModal: React.FC<AddWeblinkModalProps> = ({
         icon: "globe",
         coverColor: weblinkType.color,
         coverMediaId,
-        layout: "index_card",
         properties: {
           url: normalized,
           source: finalSite,

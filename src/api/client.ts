@@ -15,6 +15,7 @@ import type {
   ObjectSummary,
   ObjectTemplate,
   ObjectType,
+  PageLayout,
   PropertyDefinition,
   SavedQuery,
   SearchHit,
@@ -102,6 +103,8 @@ export const api = {
     invoke<void>("set_app_setting", { key, value }),
   updateObjectTypeUiConfig: (typeId: string, uiConfig: Record<string, unknown>) =>
     invoke<void>("update_object_type_ui_config", { typeId, uiConfig }),
+  updateObjectTypeLayout: (typeId: string, layout: PageLayout) =>
+    invoke<void>("update_object_type_layout", { typeId, layout }),
 
   // Bootstrap & Spaces
   getBootstrap: (spaceId?: string | null) =>
@@ -125,7 +128,7 @@ export const api = {
     description: string;
     icon: string;
     color: string;
-    defaultLayout: string;
+    layout: PageLayout;
     propertiesSchema: PropertyDefinition[];
     uiConfig?: Record<string, unknown> | null;
   }) => invoke<ObjectType>("upsert_object_type", { input }),
@@ -159,7 +162,6 @@ export const api = {
     icon?: string;
     coverColor?: string;
     coverMediaId?: string;
-    layout?: string;
     dailyDate?: string;
     properties?: Record<string, unknown>;
     tagIds?: string[];
@@ -176,7 +178,6 @@ export const api = {
     icon?: string | null;
     coverColor?: string | null;
     coverMediaId?: string | null;
-    layout?: string;
     wideMode?: boolean;
     properties?: Record<string, unknown>;
     pinned?: boolean;

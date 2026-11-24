@@ -101,7 +101,6 @@ impl Database {
                 icon: Some("lightbulb".into()),
                 cover_color: Some("#6366F1".into()),
                 cover_media_id: None,
-                layout: Some("encyclopedia".into()),
                 daily_date: None,
                 properties: Some(json!({
                     "domain": "Knowledge Architecture",
@@ -124,7 +123,6 @@ impl Database {
                 icon: Some("user".into()),
                 cover_color: Some("#0EA5E9".into()),
                 cover_media_id: None,
-                layout: Some("profile".into()),
                 daily_date: None,
                 properties: Some(json!({
                     "role": "Principal Architect",
@@ -164,7 +162,6 @@ impl Database {
                 icon: Some("book-open".into()),
                 cover_color: Some("#0D9488".into()),
                 cover_media_id: None,
-                layout: Some("index_card".into()),
                 daily_date: None,
                 properties: Some(json!({
                     "author": "Sönke Ahrens",
@@ -216,7 +213,6 @@ impl Database {
                 icon: Some("rocket".into()),
                 cover_color: Some("#F59E0B".into()),
                 cover_media_id: None,
-                layout: Some("standard".into()),
                 daily_date: None,
                 properties: Some(json!({
                     "status": "In Progress",
@@ -289,7 +285,6 @@ impl Database {
                 icon: Some("users".into()),
                 cover_color: Some("#8B5CF6".into()),
                 cover_media_id: None,
-                layout: Some("standard".into()),
                 daily_date: None,
                 properties: Some(json!({
                     "meetingDate": yesterday.clone(),
@@ -328,7 +323,6 @@ impl Database {
                 icon: Some("globe".into()),
                 cover_color: Some("#EC4899".into()),
                 cover_media_id: None,
-                layout: Some("index_card".into()),
                 daily_date: None,
                 properties: Some(json!({
                     "url": "https://www.inkandswitch.com/local-first/",
@@ -359,7 +353,6 @@ impl Database {
                 icon: Some("check-square".into()),
                 cover_color: Some("#10B981".into()),
                 cover_media_id: None,
-                layout: Some("index_card".into()),
                 daily_date: None,
                 properties: Some(json!({
                     "completed": false,
@@ -448,7 +441,6 @@ impl Database {
                 icon: Some("sparkles".into()),
                 cover_color: Some("#2563EB".into()),
                 cover_media_id: None,
-                layout: Some("standard".into()),
                 daily_date: None,
                 properties: Some(json!({})),
                 tag_ids: Some(vec![tag_pkm.clone(), tag_active.clone()]),
@@ -534,7 +526,6 @@ impl Database {
                 icon: Some("calendar".into()),
                 cover_color: Some("#D97706".into()),
                 cover_media_id: None,
-                layout: Some("standard".into()),
                 daily_date: Some(today.clone()),
                 properties: Some(json!({ "mood": "Focused" })),
                 tag_ids: Some(vec![tag_active.clone()]),
@@ -764,7 +755,7 @@ impl Database {
             let id = new_id();
             self.conn.execute(
                 "INSERT INTO object_types
-                 (id, space_id, slug, name, plural_name, description, icon, color, default_layout, is_builtin, sort_order, properties_schema, created_at, updated_at)
+                 (id, space_id, slug, name, plural_name, description, icon, color, layout, is_builtin, sort_order, properties_schema, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     id,

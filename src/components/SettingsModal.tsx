@@ -219,7 +219,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setOtDesc(editingType.description);
       setOtIcon(editingType.icon);
       setOtColor(editingType.color);
-      setOtLayout(editingType.defaultLayout);
+      setOtLayout(editingType.layout);
       setOtProps(editingType.propertiesSchema.map((p) => ({ ...p, options: [...p.options] })));
       setOtUiCfg(resolveObjectTypeUiConfig(editingType));
     }
@@ -325,7 +325,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         description: otDesc.trim(),
         icon: otIcon,
         color: otColor,
-        defaultLayout: otLayout,
+        layout: otLayout,
         propertiesSchema: finalizedProps,
         uiConfig: otUiCfg as unknown as Record<string, unknown>,
       });

@@ -228,7 +228,7 @@ impl Database {
     pub fn list_object_types(&self, space_id: &str) -> AppResult<Vec<ObjectType>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT ot.id, ot.space_id, ot.slug, ot.name, ot.plural_name, ot.description,
-                    ot.icon, ot.color, ot.default_layout, ot.is_builtin, ot.sort_order,
+                    ot.icon, ot.color, ot.layout, ot.is_builtin, ot.sort_order,
                     ot.properties_schema, ot.ui_config_json, COALESCE(oc.cnt, 0) AS cnt
              FROM object_types ot
              LEFT JOIN (
@@ -267,11 +267,24 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_object_type_layout(&self, type_id: &str, layout: &str) -> AppResult<()> {
+        let valid = security::validate_layout(layout)?;
+        let now = now_iso();
+        let changed = self.conn.prepare_cached(
+            "UPDATE object_types SET layout = ?1, updated_at = ?2 WHERE id = ?3",
+        )?
+        .execute(params![valid, now, type_id])?;
+        if changed == 0 {
+            return Err(AppError::NotFound("object type".into()));
+        }
+        Ok(())
+    }
+
     pub fn upsert_object_type(&self, input: UpsertObjectTypeInput) -> AppResult<ObjectType> {
         let name = security::validate_non_empty(&input.name, 60, "object type name")?;
         let plural = security::validate_non_empty(&input.plural_name, 60, "plural name")?;
         let color = security::validate_color(&input.color)?;
-        let layout = security::validate_layout(&input.default_layout)?;
+        let layout = security::validate_layout(&input.layout)?;
         let icon = security::validate_non_empty(&input.icon, 40, "icon")?;
         security::validate_text_len(&input.description, 400, "description")?;
         let schema_json = serde_json::to_string(&input.properties_schema)?;
@@ -286,7 +299,7 @@ impl Database {
                 self.conn.execute(
                     "UPDATE object_types
                      SET name = ?1, plural_name = ?2, description = ?3, icon = ?4, color = ?5,
-                         default_layout = ?6, properties_schema = ?7, ui_config_json = ?8, updated_at = ?9
+                         layout = ?6, properties_schema = ?7, ui_config_json = ?8, updated_at = ?9
                      WHERE id = ?10 AND space_id = ?11",
                     params![
                         name,
@@ -306,7 +319,7 @@ impl Database {
                 self.conn.execute(
                     "UPDATE object_types
                      SET name = ?1, plural_name = ?2, description = ?3, icon = ?4, color = ?5,
-                         default_layout = ?6, properties_schema = ?7, updated_at = ?8
+                         layout = ?6, properties_schema = ?7, updated_at = ?8
                      WHERE id = ?9 AND space_id = ?10",
                     params![
                         name,
@@ -340,7 +353,7 @@ impl Database {
             )?;
             self.conn.execute(
                 "INSERT INTO object_types
-                 (id, space_id, slug, name, plural_name, description, icon, color, default_layout, is_builtin, sort_order, properties_schema, ui_config_json, created_at, updated_at)
+                 (id, space_id, slug, name, plural_name, description, icon, color, layout, is_builtin, sort_order, properties_schema, ui_config_json, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     new_type_id,
@@ -364,7 +377,7 @@ impl Database {
 
         let mut stmt = self.conn.prepare_cached(
             "SELECT ot.id, ot.space_id, ot.slug, ot.name, ot.plural_name, ot.description,
-                    ot.icon, ot.color, ot.default_layout, ot.is_builtin, ot.sort_order,
+                    ot.icon, ot.color, ot.layout, ot.is_builtin, ot.sort_order,
                     ot.properties_schema, ot.ui_config_json,
                     (SELECT COUNT(*) FROM objects o WHERE o.space_id = ot.space_id AND o.type_id = ot.id AND o.deleted_at IS NULL) AS cnt
              FROM object_types ot

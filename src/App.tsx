@@ -11,6 +11,7 @@ import type {
   AppRoute,
   ObjectDetail,
   ObjectType,
+  PageLayout,
   SecurityStatus,
   SidePanelItem,
   SpaceBootstrap,
@@ -820,6 +821,32 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     [bootstrap, lang, refreshBootstrap, openObject, pushToast],
   );
 
+  const handleUpdateObjectTypeLayout = useCallback(
+    async (typeId: string, layout: PageLayout) => {
+      if (!bootstrap) return;
+      const targetSpaceId = bootstrap.activeSpace.id;
+      const current = bootstrap.objectTypes.find((ot) => ot.id === typeId);
+      if (!current || current.layout === layout) return;
+      setBootstrap((prev) =>
+        prev
+          ? {
+              ...prev,
+              objectTypes: prev.objectTypes.map((ot) =>
+                ot.id === typeId ? { ...ot, layout } : ot,
+              ),
+            }
+          : prev,
+      );
+      try {
+        await api.updateObjectTypeLayout(typeId, layout);
+      } catch (e) {
+        void refreshBootstrap(targetSpaceId);
+        pushToast(extractErrorMessage(e), "error");
+      }
+    },
+    [bootstrap, refreshBootstrap, pushToast],
+  );
+
   const handleCreateWithTitle = useCallback(
     async (typeId: string, title: string) => {
       if (!bootstrap) return;
@@ -1256,6 +1283,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               editorPrefs={editorPrefs}
               typeUiConfigVersion={typeUiConfigVersion}
               onTypeUiConfigChanged={() => setTypeUiConfigVersion((v) => v + 1)}
+              onChangeTypeLayout={handleUpdateObjectTypeLayout}
               onDetailLoaded={syncActiveTabTitle}
               onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
               onOpenObject={openObject}

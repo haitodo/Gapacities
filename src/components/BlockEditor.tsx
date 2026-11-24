@@ -1074,7 +1074,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           icon: "globe",
           coverColor: weblinkType.color,
           coverMediaId,
-          layout: "index_card",
           properties: {
             url,
             source,

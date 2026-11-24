@@ -108,7 +108,7 @@ describe("homeMetrics", () => {
       description: "",
       icon: "file-text",
       color: "#9333EA",
-      defaultLayout: "standard",
+      layout: "standard",
       isBuiltin: true,
       sortOrder,
       propertiesSchema: [],
