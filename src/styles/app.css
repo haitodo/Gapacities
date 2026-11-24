@@ -4572,41 +4572,43 @@ body.is-dragging-blocks * {
 
 .home-hm-tooltip {
   position: absolute;
-  top: -8px;
-  transform: translate(-50%, -100%);
+  left: 0;
+  transform: translateY(-100%);
   z-index: 30;
   pointer-events: none;
+  width: max-content;
   max-width: 100%;
   padding: 7px 11px;
   border-radius: var(--radius-md);
   background: var(--bg-front);
   border: 1px solid var(--border-default);
-  box-shadow: var(--shadow-popover);
-  white-space: nowrap;
+  box-shadow: 0 8px 24px -4px rgba(15, 18, 28, 0.16), 0 2px 6px rgba(15, 18, 28, 0.06);
   text-align: center;
 }
 
-.home-hm-tooltip.align-start {
-  left: 0;
-  transform: translate(0, -100%);
-  text-align: left;
+[data-theme="dark-dimmed"] .home-hm-tooltip,
+[data-theme="dark"] .home-hm-tooltip {
+  border-color: var(--border-el);
+  box-shadow: 0 12px 32px -6px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.32);
 }
 
-.home-hm-tooltip.align-end {
-  right: 0;
-  left: auto;
-  transform: translate(0, -100%);
-  text-align: right;
+.home-hm-tooltip::after {
+  content: "";
+  position: absolute;
+  bottom: -4.5px;
+  left: var(--hm-tip-arrow-x, 50%);
+  width: 8px;
+  height: 8px;
+  background: var(--bg-front);
+  border-right: 1px solid var(--border-default);
+  border-bottom: 1px solid var(--border-default);
+  transform: translateX(-50%) rotate(45deg);
 }
 
-.home-hm-tooltip.is-below {
-  top: calc(100% + 6px);
-  transform: translate(-50%, 0);
-}
-
-.home-hm-tooltip.align-start.is-below,
-.home-hm-tooltip.align-end.is-below {
-  transform: translate(0, 0);
+[data-theme="dark-dimmed"] .home-hm-tooltip::after,
+[data-theme="dark"] .home-hm-tooltip::after {
+  border-right-color: var(--border-el);
+  border-bottom-color: var(--border-el);
 }
 
 .home-hm-tooltip-date {
@@ -4719,9 +4721,9 @@ body.is-dragging-blocks * {
 
 .hm-cell:hover,
 .hm-cell:focus-visible {
-  transform: scale(1.24);
+  transform: scale(1.16);
   z-index: 3;
-  box-shadow: 0 0 0 1.5px var(--bg-card), 0 0 0 2.8px var(--text-primary);
+  box-shadow: 0 0 0 1.5px var(--bg-card), 0 0 0 2.6px var(--text-primary);
 }
 
 .hm-cell.is-today {

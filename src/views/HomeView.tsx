@@ -1,4 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ArrowRight,
   CalendarDays,
@@ -67,11 +74,12 @@ interface HomeViewProps {
 }
 
 interface HoveredTooltipState {
+  date: string;
   dateLabel: string;
   breakdown: string;
-  xPct: number;
-  align: "start" | "center" | "end";
-  placeBelow: boolean;
+  anchorX: number;
+  anchorY: number;
+  bodyWidth: number;
 }
 
 interface PreparedHeatmapCell {
@@ -98,6 +106,23 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
     const [colorPickerOpen, setColorPickerOpen] = useState(false);
     const [hoveredTooltip, setHoveredTooltip] = useState<HoveredTooltipState | null>(null);
     const colorPickerRef = useRef<HTMLDivElement | null>(null);
+    const heatmapBodyRef = useRef<HTMLDivElement | null>(null);
+    const tooltipRef = useRef<HTMLDivElement | null>(null);
+
+    useLayoutEffect(() => {
+      const tipEl = tooltipRef.current;
+      if (!tipEl || !hoveredTooltip) return;
+      const tipW = tipEl.offsetWidth;
+      const maxLeft = Math.max(0, hoveredTooltip.bodyWidth - tipW);
+      const clampedLeft = Math.max(0, Math.min(maxLeft, hoveredTooltip.anchorX - tipW / 2));
+      const arrowMargin = Math.min(14, tipW / 2);
+      const arrowX = Math.max(
+        arrowMargin,
+        Math.min(tipW - arrowMargin, hoveredTooltip.anchorX - clampedLeft),
+      );
+      tipEl.style.left = `${clampedLeft}px`;
+      tipEl.style.setProperty("--hm-tip-arrow-x", `${arrowX}px`);
+    }, [hoveredTooltip]);
 
     useEffect(() => {
       if (!colorPickerOpen) return;
@@ -160,19 +185,27 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
       return out;
     }, [heatmap, lang, t]);
 
-    const weekCount = Math.max(1, heatmap.weeks.length);
-    const handleCellEnter = (item: PreparedHeatmapCell) => {
-      // Pure column-math positioning eliminates forced synchronous layout reflow from getBoundingClientRect()
-      const xPct = ((item.colIdx + 0.5) / weekCount) * 100;
-      const align: HoveredTooltipState["align"] =
-        item.colIdx <= 6 ? "start" : item.colIdx >= weekCount - 7 ? "end" : "center";
+    const handleCellEnter = (item: PreparedHeatmapCell, targetEl: HTMLElement) => {
+      const bodyEl = heatmapBodyRef.current;
+      if (!bodyEl) return;
+      const bodyRect = bodyEl.getBoundingClientRect();
+      const cellRect = targetEl.getBoundingClientRect();
+      // Center coordinates remain invariant while transform: scale() animates
+      const anchorX = (cellRect.left + cellRect.right) / 2 - bodyRect.left;
+      const centerY = (cellRect.top + cellRect.bottom) / 2 - bodyRect.top;
+      const unscaledTop = centerY - targetEl.offsetHeight / 2;
       setHoveredTooltip({
+        date: item.cell.date,
         dateLabel: item.dateLabel,
         breakdown: item.breakdown,
-        xPct,
-        align,
-        placeBelow: item.rowIdx <= 1,
+        anchorX,
+        anchorY: unscaledTop - 12,
+        bodyWidth: bodyRect.width,
       });
+    };
+
+    const handleCellLeave = (date: string) => {
+      setHoveredTooltip((cur) => (cur?.date === date ? null : cur));
     };
 
     const handleCellClick = (cell: HeatmapCell, e: React.MouseEvent) => {
@@ -284,15 +317,16 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
           </div>
         </div>
 
-        <div className="home-heatmap-body" onMouseLeave={() => setHoveredTooltip(null)}>
+        <div
+          className="home-heatmap-body"
+          ref={heatmapBodyRef}
+          onMouseLeave={() => setHoveredTooltip(null)}
+        >
           {hoveredTooltip && (
             <div
-              className={`home-hm-tooltip align-${hoveredTooltip.align} ${hoveredTooltip.placeBelow ? "is-below" : ""}`}
-              style={
-                hoveredTooltip.align === "center"
-                  ? { left: `${hoveredTooltip.xPct}%` }
-                  : undefined
-              }
+              ref={tooltipRef}
+              className="home-hm-tooltip"
+              style={{ top: `${hoveredTooltip.anchorY}px` }}
               role="tooltip"
             >
               <div className="home-hm-tooltip-date">{hoveredTooltip.dateLabel}</div>
@@ -301,7 +335,7 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
             </div>
           )}
 
-          <div className="home-heatmap-scroll">
+          <div className="home-heatmap-scroll" onScroll={() => setHoveredTooltip(null)}>
             <div className="home-heatmap-matrix-wrap">
               <div className="home-heatmap-months-row" aria-hidden="true">
                 <div className="home-heatmap-weekday-spacer" />
@@ -343,9 +377,10 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
                         type="button"
                         className={`hm-cell hm-level-${item.cell.level} ${item.cell.isToday ? "is-today" : ""}`}
                         aria-label={item.ariaLabel}
-                        onMouseEnter={() => handleCellEnter(item)}
-                        onFocus={() => handleCellEnter(item)}
-                        onBlur={() => setHoveredTooltip(null)}
+                        onMouseEnter={(e) => handleCellEnter(item, e.currentTarget)}
+                        onMouseLeave={() => handleCellLeave(item.cell.date)}
+                        onFocus={(e) => handleCellEnter(item, e.currentTarget)}
+                        onBlur={() => handleCellLeave(item.cell.date)}
                         onClick={(e) => handleCellClick(item.cell, e)}
                         data-col={item.colIdx}
                       />
