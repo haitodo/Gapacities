@@ -345,10 +345,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                           <Globe size={13} />
                         </span>
                         <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ fontWeight: 600, fontSize: 13.5, color: "var(--text-primary)" }}>
+                          <div className="cmd-row-title">
                             {t("cmd.weblinkCaptureTitle")}
                           </div>
-                          <div style={{ fontSize: 12, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          <div className="cmd-row-sub">
                             {entry.url}
                           </div>
                         </div>
@@ -363,17 +363,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                           <StudioIcon name={entry.hit.typeIcon} size={13} color={entry.hit.typeColor} />
                         </span>
                         <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ fontWeight: 600, fontSize: 13.5 }}>{entry.hit.title}</div>
+                          <div className="cmd-row-title">{entry.hit.title}</div>
                           {entry.hit.snippet && (
-                            <div
-                              style={{
-                                fontSize: 12,
-                                color: "var(--text-muted)",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                            >
+                            <div className="cmd-row-sub">
                               {entry.hit.snippet}
                             </div>
                           )}
@@ -393,7 +385,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                         >
                           <StudioIcon name={entry.objectType.icon} size={13} color={entry.objectType.color} />
                         </span>
-                        <div style={{ flex: 1, fontWeight: 500, fontSize: 13.5 }}>
+                        <div className="cmd-row-title" style={{ flex: 1, minWidth: 0 }}>
                           {t("cmd.openTypeList", { name: typePlural(entry.objectType) })}
                         </div>
                         <span className="nav-item-count">{entry.objectType.objectCount}</span>
@@ -407,20 +399,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                           <Hash size={13} />
                         </span>
                         <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 550, fontSize: 13.5 }}>
+                          <div className="cmd-row-title" style={{ display: "flex", alignItems: "center", gap: 6 }}>
                             <span>{t("cmd.viewTagObjects", { name: entry.name })}</span>
                             {entry.pinned && <Pin size={11} style={{ color: "var(--text-muted)" }} />}
                           </div>
                           {entry.description && (
-                            <div
-                              style={{
-                                fontSize: 12,
-                                color: "var(--text-muted)",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                            >
+                            <div className="cmd-row-sub">
                               {entry.description}
                             </div>
                           )}
@@ -435,7 +419,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                         >
                           <Plus size={13} />
                         </span>
-                        <div style={{ flex: 1, fontSize: 13.5 }}>
+                        <div style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 1.38 }}>
                           {t("cmd.createAsPrefix")}
                           <strong>{entry.title}</strong>
                           {t("cmd.createAsMiddle")}
@@ -448,9 +432,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                         <span className="type-icon-pill" style={{ background: "var(--bg-input)" }}>
                           {entry.icon}
                         </span>
-                        <div style={{ flex: 1 }}>
-                          <div style={{ fontWeight: 500, fontSize: 13.5 }}>{entry.label}</div>
-                          <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{entry.desc}</div>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div className="cmd-row-title">{entry.label}</div>
+                          <div className="cmd-row-sub" style={{ fontSize: 11.5 }}>{entry.desc}</div>
                         </div>
                         {entry.shortcut && <span className="kbd">{entry.shortcut}</span>}
                       </>

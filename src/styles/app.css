@@ -2827,14 +2827,37 @@ body.is-dragging-blocks * {
   border-radius: var(--radius-md);
   border: none;
   background: transparent;
-  color: var(--text-primary);
+  color: var(--text-secondary);
   text-align: left;
   cursor: pointer;
-  transition: background 85ms ease;
+  transition: background 85ms ease, color 85ms ease;
 }
 .cmd-row:hover,
 .cmd-row.selected {
   background: var(--bg-el-subtle);
+  color: var(--text-primary);
+}
+
+.cmd-row strong {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.cmd-row-title {
+  font-size: 13.5px;
+  font-weight: 400;
+  line-height: 1.38;
+  color: inherit;
+}
+
+.cmd-row-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .kbd {
