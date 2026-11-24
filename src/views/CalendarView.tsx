@@ -1,0 +1,755 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Calendar as CalendarIcon,
+  CheckSquare,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  FilePlus2,
+  Link2,
+} from "lucide-react";
+import { api, extractErrorMessage } from "../api/client";
+import type {
+  CalendarDayDetail,
+  CalendarDaySummary,
+  ObjectDetail,
+  SpaceBootstrap,
+} from "../types/models";
+import { BlockEditor, type BlockEditorHandle } from "../components/BlockEditor";
+import { StudioIcon } from "../components/Icon";
+import { MediaImage } from "../components/MediaImage";
+import { addDaysYmd, getLocalTodayYmd, parseYmd, toLocalYmd } from "../utils/dates";
+import {
+  formatFullDate,
+  formatMonthYear,
+  formatPaddedDailyHeading,
+  formatThreeDayDate,
+  useI18n,
+} from "../i18n";
+import { getTypeBadgeStyle } from "../utils/palette";
+import type { EditorPreferences } from "../utils/preferences";
+
+interface CalendarViewProps {
+  bootstrap: SpaceBootstrap;
+  initialDate?: string;
+  initialView?: "day" | "three_days" | "week" | "month";
+  initialSubTab?: "daily_note" | "date_references" | "created_today";
+  editorPrefs?: EditorPreferences;
+  onOpenObject: (objectId: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => void;
+  onDailyDetailLoaded: (detail: ObjectDetail | null) => void;
+  onOpenAddWeblink?: (initialUrl?: string) => void;
+  onBootstrapRefresh: () => void;
+  onToast: (msg: string, kind?: "info" | "success" | "error") => void;
+}
+
+function buildMonthGrid42(year: number, monthIndex: number): string[] {
+  const first = new Date(year, monthIndex, 1);
+  const start = new Date(first);
+  start.setDate(first.getDate() - first.getDay());
+  return Array.from({ length: 42 }, (_, i) => {
+    const cur = new Date(start);
+    cur.setDate(start.getDate() + i);
+    return toLocalYmd(cur);
+  });
+}
+
+export const CalendarView: React.FC<CalendarViewProps> = ({
+  bootstrap,
+  initialDate,
+  initialView = "day",
+  initialSubTab = "daily_note",
+  editorPrefs,
+  onOpenObject,
+  onDailyDetailLoaded,
+  onOpenAddWeblink,
+  onBootstrapRefresh,
+  onToast,
+}) => {
+  const { lang, t, typeName, weekdays } = useI18n();
+  const todayStr = getLocalTodayYmd();
+  const [selectedDate, setSelectedDate] = useState(initialDate || todayStr);
+  const [mode, setMode] = useState<"day" | "three_days" | "week" | "month">(initialView);
+  const [daySubTab, setDaySubTab] = useState<"daily_note" | "date_references" | "created_today">(
+    initialSubTab,
+  );
+
+  useEffect(() => {
+    if (initialDate) setSelectedDate(initialDate);
+  }, [initialDate]);
+
+  useEffect(() => {
+    if (initialView) setMode(initialView);
+  }, [initialView]);
+
+  useEffect(() => {
+    if (initialSubTab) setDaySubTab(initialSubTab);
+  }, [initialSubTab]);
+
+  // Mini-calendar independent month browsing in Day mode
+  const [miniMonth, setMiniMonth] = useState<{ year: number; month: number }>(() => {
+    const d = parseYmd(initialDate || todayStr);
+    return { year: d.getFullYear(), month: d.getMonth() };
+  });
+
+  const [rangeSummaries, setRangeSummaries] = useState<Map<string, CalendarDaySummary>>(new Map());
+  const [dayDetail, setDayDetail] = useState<CalendarDayDetail | null>(null);
+  const [loadingDay, setLoadingDay] = useState(false);
+  const [ghostDraft, setGhostDraft] = useState("");
+  const ghostDraftRef = useRef("");
+  const creatingDailyRef = useRef(false);
+  const selectedDateRef = useRef(selectedDate);
+  selectedDateRef.current = selectedDate;
+  const ghostComposingRef = useRef(false);
+  const dailyEditorRef = useRef<BlockEditorHandle | null>(null);
+  const rangeSeqRef = useRef(0);
+  const daySeqRef = useRef(0);
+
+  // Keep mini-calendar synced when selectedDate jumps to a different month
+  useEffect(() => {
+    const d = parseYmd(selectedDate);
+    setMiniMonth((cur) =>
+      cur.year === d.getFullYear() && cur.month === d.getMonth()
+        ? cur
+        : { year: d.getFullYear(), month: d.getMonth() },
+    );
+  }, [selectedDate]);
+
+  // Derive exact [start, end] range key so clicking days within the same month never refetches the 42-day overview
+  const selectedYearMonth = selectedDate.slice(0, 7);
+  const rangeBounds = useMemo(() => {
+    if (mode === "day") {
+      const cells = buildMonthGrid42(miniMonth.year, miniMonth.month);
+      return { start: cells[0], end: cells[cells.length - 1] };
+    }
+    if (mode === "month") {
+      const [yStr, mStr] = selectedYearMonth.split("-");
+      const cells = buildMonthGrid42(Number(yStr), Number(mStr) - 1);
+      return { start: cells[0], end: cells[cells.length - 1] };
+    }
+    const base = parseYmd(selectedDate);
+    if (mode === "week") {
+      const s = new Date(base);
+      s.setDate(base.getDate() - base.getDay());
+      const start = toLocalYmd(s);
+      return { start, end: addDaysYmd(start, 6) };
+    }
+    return { start: addDaysYmd(selectedDate, -1), end: addDaysYmd(selectedDate, 1) };
+  }, [
+    mode,
+    miniMonth.year,
+    miniMonth.month,
+    mode === "month" ? selectedYearMonth : mode === "day" ? "" : selectedDate,
+  ]);
+
+  // Load range overview (with request-generation guard against out-of-order responses)
+  useEffect(() => {
+    const seq = ++rangeSeqRef.current;
+    api
+      .getCalendarRange(bootstrap.activeSpace.id, rangeBounds.start, rangeBounds.end)
+      .then((list) => {
+        if (rangeSeqRef.current !== seq) return;
+        const m = new Map<string, CalendarDaySummary>();
+        list.forEach((item) => m.set(item.date, item));
+        setRangeSummaries(m);
+      })
+      .catch(() => {});
+  }, [bootstrap.activeSpace.id, rangeBounds.start, rangeBounds.end]);
+
+  // Load detailed day view — automatically prepares Today's Daily Note with zero friction!
+  useEffect(() => {
+    if (mode !== "day") return;
+    const seq = ++daySeqRef.current;
+    const targetDate = selectedDate;
+    setLoadingDay(true);
+    setGhostDraft("");
+    ghostDraftRef.current = "";
+    api
+      .getCalendarDay(bootstrap.activeSpace.id, targetDate)
+      .then(async (d) => {
+        if (daySeqRef.current !== seq) return;
+        if (!d.dailyNote && targetDate === todayStr) {
+          try {
+            const created = await api.getOrCreateDailyNote(bootstrap.activeSpace.id, targetDate);
+            if (daySeqRef.current !== seq) return;
+            const merged = { ...d, dailyNote: created };
+            setDayDetail(merged);
+            onDailyDetailLoaded(created);
+            onBootstrapRefresh();
+            return;
+          } catch {
+            // fall through to ghost box
+          }
+        }
+        setDayDetail(d);
+        onDailyDetailLoaded(d.dailyNote);
+      })
+      .catch((e) => {
+        if (daySeqRef.current === seq) onToast(extractErrorMessage(e), "error");
+      })
+      .finally(() => {
+        if (daySeqRef.current === seq) setLoadingDay(false);
+      });
+  }, [bootstrap.activeSpace.id, selectedDate, mode]);
+
+  // Capacities Signature: Lazy creation on first committed keystroke (Japanese IME & rapid typing safe!)
+  const commitGhostDraft = async (val: string) => {
+    if (!val.trim() || creatingDailyRef.current) return;
+    const targetDate = selectedDateRef.current;
+    const spaceId = bootstrap.activeSpace.id;
+    creatingDailyRef.current = true;
+    try {
+      const created = await api.getOrCreateDailyNote(spaceId, targetDate);
+      // Read the latest draft typed while getOrCreateDailyNote was in flight so no keystrokes are lost
+      const latestText =
+        selectedDateRef.current === targetDate && ghostDraftRef.current.length >= val.length
+          ? ghostDraftRef.current
+          : val;
+      const updated = await api.saveObjectBlocks(created.object.id, [
+        { blockType: "paragraph", content: latestText, props: {} },
+      ]);
+      if (selectedDateRef.current === targetDate) {
+        setDayDetail((prev) =>
+          prev
+            ? { ...prev, dailyNote: updated }
+            : { date: targetDate, dailyNote: updated, createdToday: [], dateReferences: [] },
+        );
+        onDailyDetailLoaded(updated);
+        setGhostDraft("");
+        ghostDraftRef.current = "";
+        requestAnimationFrame(() => dailyEditorRef.current?.focusFirstBlock());
+      }
+      onBootstrapRefresh();
+    } catch (e) {
+      if (selectedDateRef.current === targetDate) {
+        onToast(extractErrorMessage(e), "error");
+      }
+    } finally {
+      creatingDailyRef.current = false;
+    }
+  };
+
+  const handleGhostChange = (val: string) => {
+    setGhostDraft(val);
+    ghostDraftRef.current = val;
+    if (!ghostComposingRef.current) {
+      void commitGhostDraft(val);
+    }
+  };
+
+  const stepPeriod = (dir: -1 | 1) => {
+    if (mode === "month") {
+      const d = parseYmd(selectedDate);
+      const nextMonth = new Date(d.getFullYear(), d.getMonth() + dir, 1);
+      setSelectedDate(toLocalYmd(nextMonth));
+    } else if (mode === "week") {
+      setSelectedDate(addDaysYmd(selectedDate, dir * 7));
+    } else if (mode === "three_days") {
+      setSelectedDate(addDaysYmd(selectedDate, dir * 3));
+    } else {
+      setSelectedDate(addDaysYmd(selectedDate, dir));
+    }
+  };
+
+  const stepMiniMonth = (dir: -1 | 1) => {
+    setMiniMonth((cur) => {
+      const d = new Date(cur.year, cur.month + dir, 1);
+      return { year: d.getFullYear(), month: d.getMonth() };
+    });
+  };
+
+  const baseDate = useMemo(() => parseYmd(selectedDate), [selectedDate]);
+  const headerLabel =
+    mode === "month"
+      ? formatMonthYear(baseDate.getFullYear(), baseDate.getMonth(), lang)
+      : formatFullDate(baseDate, lang);
+
+  const buildGridDates = (): string[] => {
+    if (mode === "month") {
+      return buildMonthGrid42(baseDate.getFullYear(), baseDate.getMonth());
+    }
+    if (mode === "week") {
+      const start = new Date(baseDate);
+      start.setDate(baseDate.getDate() - baseDate.getDay());
+      return Array.from({ length: 7 }, (_, i) => addDaysYmd(toLocalYmd(start), i));
+    }
+    return [addDaysYmd(selectedDate, -1), selectedDate, addDaysYmd(selectedDate, 1)];
+  };
+
+  const miniCalDates = useMemo(
+    () => buildMonthGrid42(miniMonth.year, miniMonth.month),
+    [miniMonth.year, miniMonth.month],
+  );
+
+  // Merge unique created & referenced items for the right-column compact activity card
+  const dailyContextItems = useMemo(() => {
+    if (!dayDetail) return [];
+    const seen = new Set<string>();
+    const combined = [...dayDetail.createdToday, ...dayDetail.dateReferences];
+    return combined.filter((item) => {
+      if (seen.has(item.id)) return false;
+      seen.add(item.id);
+      return true;
+    });
+  }, [dayDetail]);
+
+  const knownObjectsForDaily = useMemo(
+    () => [
+      ...(dayDetail?.dailyNote?.outgoingLinks ?? []),
+      ...bootstrap.pinnedObjects,
+      ...bootstrap.recentObjects,
+    ],
+    [dayDetail?.dailyNote?.outgoingLinks, bootstrap.pinnedObjects, bootstrap.recentObjects],
+  );
+
+  const handleDailySaved = useCallback(
+    (updated: ObjectDetail) => {
+      setDayDetail((prev) =>
+        prev && prev.dailyNote?.object.id === updated.object.id
+          ? { ...prev, dailyNote: updated }
+          : prev,
+      );
+      onDailyDetailLoaded(updated);
+    },
+    [onDailyDetailLoaded],
+  );
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
+      {/* Calendar Topbar */}
+      <div className="view-topbar">
+        <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+          <CalendarIcon size={15} style={{ color: "var(--text-muted)" }} />
+          <span style={{ fontWeight: 600, fontSize: 14 }}>{headerLabel}</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
+            <button className="icon-btn" onClick={() => stepPeriod(-1)} title={t("calendar.prevTooltip")}>
+              <ChevronLeft size={15} />
+            </button>
+            <button
+              className={`btn btn-sm ${selectedDate === todayStr ? "btn-subtle" : ""}`}
+              style={{ height: 24, padding: "0 9px", fontSize: 12 }}
+              onClick={() => setSelectedDate(todayStr)}
+            >
+              {t("common.today")}
+            </button>
+            <button className="icon-btn" onClick={() => stepPeriod(1)} title={t("calendar.nextTooltip")}>
+              <ChevronRight size={15} />
+            </button>
+          </div>
+        </div>
+
+        <div className="segmented">
+          {(
+            [
+              ["day", t("calendar.mode.day")],
+              ["three_days", t("calendar.mode.threeDays")],
+              ["week", t("calendar.mode.week")],
+              ["month", t("calendar.mode.month")],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              className={`seg-btn ${mode === id ? "active" : ""}`}
+              onClick={() => setMode(id)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="view-scroll">
+        <div className="calendar-shell">
+          {mode === "day" ? (
+            /* Capacities Authentic 2-Column Daily Note + Interactive Mini-Calendar Layout */
+            <div className="cal-day-layout">
+              {/* Left Column: Calm Daily Note Paper Sheet */}
+              <div className="daily-paper-sheet">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 4 }}>
+                  <span
+                    className="object-type-chip"
+                    style={getTypeBadgeStyle("#D97706")}
+                  >
+                    <CalendarIcon size={11.5} />
+                    <span>{t("calendar.dailyNoteBadge")}</span>
+                  </span>
+                  {dayDetail?.dailyNote && (
+                    <button
+                      className="btn btn-sm btn-ghost"
+                      style={{ height: 24, fontSize: 12 }}
+                      onClick={() => onOpenObject(dayDetail.dailyNote!.object.id)}
+                    >
+                      <ExternalLink size={12.5} /> {t("calendar.openFullPage")}
+                    </button>
+                  )}
+                </div>
+
+                <h1
+                  style={{
+                    margin: "6px 0 14px",
+                    fontSize: 28,
+                    fontWeight: 700,
+                    letterSpacing: "-0.025em",
+                    fontFamily: "var(--font-display)",
+                    lineHeight: 1.25,
+                  }}
+                >
+                  {dayDetail?.dailyNote
+                    ? dayDetail.dailyNote.object.title
+                    : formatPaddedDailyHeading(baseDate, lang)}
+                </h1>
+
+                {/* Capacities Clean Underline Sub-Tabs */}
+                <div className="cap-tab-bar" style={{ padding: 0, marginBottom: 18 }}>
+                  <button
+                    className={`cap-tab ${daySubTab === "daily_note" ? "active" : ""}`}
+                    onClick={() => setDaySubTab("daily_note")}
+                  >
+                    {t("calendar.tab.dailyNote")}
+                  </button>
+                  <button
+                    className={`cap-tab ${daySubTab === "date_references" ? "active" : ""}`}
+                    onClick={() => setDaySubTab("date_references")}
+                  >
+                    <Link2 size={12.5} /> {t("calendar.tab.dateReferences", { count: dayDetail?.dateReferences.length ?? 0 })}
+                  </button>
+                  <button
+                    className={`cap-tab ${daySubTab === "created_today" ? "active" : ""}`}
+                    onClick={() => setDaySubTab("created_today")}
+                  >
+                    <FilePlus2 size={12.5} /> {t("calendar.tab.createdToday", { count: dayDetail?.createdToday.length ?? 0 })}
+                  </button>
+                </div>
+
+                {loadingDay ? (
+                  <div className="empty-state">{t("common.loading")}</div>
+                ) : daySubTab === "daily_note" ? (
+                  dayDetail?.dailyNote ? (
+                    <BlockEditor
+                      key={dayDetail.dailyNote.object.id}
+                      ref={dailyEditorRef}
+                      objectId={dayDetail.dailyNote.object.id}
+                      spaceId={bootstrap.activeSpace.id}
+                      initialBlocks={dayDetail.dailyNote.blocks}
+                      revision={dayDetail.dailyNote.object.revision}
+                      objectTypes={bootstrap.objectTypes}
+                      tags={bootstrap.tags}
+                      editorPrefs={editorPrefs}
+                      knownObjects={knownObjectsForDaily}
+                      onBootstrapRefresh={onBootstrapRefresh}
+                      onOpenAddWeblink={onOpenAddWeblink}
+                      onSaved={handleDailySaved}
+                      onOpenObject={onOpenObject}
+                      onToast={onToast}
+                    />
+                  ) : (
+                    /* Zero-friction ghost editor: start typing directly without clicking a create button! */
+                    <textarea
+                      rows={5}
+                      className="block-textarea"
+                      value={ghostDraft}
+                      onCompositionStart={() => {
+                        ghostComposingRef.current = true;
+                      }}
+                      onCompositionEnd={(e) => {
+                        ghostComposingRef.current = false;
+                        commitGhostDraft(e.currentTarget.value);
+                      }}
+                      onChange={(e) => handleGhostChange(e.target.value)}
+                      placeholder={t("calendar.ghostPlaceholder")}
+                      style={{ minHeight: 140 }}
+                    />
+                  )
+                ) : daySubTab === "date_references" ? (
+                  dayDetail && dayDetail.dateReferences.length > 0 ? (
+                    <div className="data-list">
+                      {dayDetail.dateReferences.map((o) => (
+                        <div
+                          key={o.id}
+                          className="data-list-row"
+                          onClick={(e) =>
+                            onOpenObject(o.id, { newTab: e.ctrlKey || e.metaKey, sidePanel: e.shiftKey })
+                          }
+                        >
+                          {o.coverMediaId ? (
+                            <MediaImage mediaId={o.coverMediaId} alt="" className="list-row-thumb" />
+                          ) : (
+                            <span
+                              className="type-icon-pill"
+                              style={getTypeBadgeStyle(o.typeColor)}
+                            >
+                              <StudioIcon name={o.typeIcon} size={12.5} color={o.typeColor} />
+                            </span>
+                          )}
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ fontWeight: 600 }}>{o.title}</div>
+                            <div style={{ fontSize: 12, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {o.subtitle || o.excerpt}
+                            </div>
+                          </div>
+                          <span className="badge-pill" style={getTypeBadgeStyle(o.typeColor)}>
+                            {typeName(o.typeName, o.typeSlug)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="empty-state">{t("calendar.emptyDateRefs")}</div>
+                  )
+                ) : dayDetail && dayDetail.createdToday.length > 0 ? (
+                  <div className="data-list">
+                    {dayDetail.createdToday.map((o) => (
+                      <div
+                        key={o.id}
+                        className="data-list-row"
+                        onClick={(e) =>
+                          onOpenObject(o.id, { newTab: e.ctrlKey || e.metaKey, sidePanel: e.shiftKey })
+                        }
+                      >
+                        {o.coverMediaId ? (
+                          <MediaImage mediaId={o.coverMediaId} alt="" className="list-row-thumb" />
+                        ) : (
+                          <span
+                            className="type-icon-pill"
+                            style={getTypeBadgeStyle(o.typeColor)}
+                          >
+                            <StudioIcon name={o.typeIcon} size={12.5} color={o.typeColor} />
+                          </span>
+                        )}
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontWeight: 600 }}>{o.title}</div>
+                          <div style={{ fontSize: 12, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {o.subtitle || o.excerpt}
+                          </div>
+                        </div>
+                        <span className="badge-pill" style={getTypeBadgeStyle(o.typeColor)}>
+                          {typeName(o.typeName, o.typeSlug)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="empty-state">{t("calendar.emptyCreatedToday")}</div>
+                )}
+              </div>
+
+              {/* Right Column: Sticky Interactive Monthly Mini-Calendar & Daily Activity */}
+              <aside className="mini-cal-card">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+                  <span style={{ fontWeight: 600, fontSize: 13.5, color: "var(--text-primary)" }}>
+                    {formatMonthYear(miniMonth.year, miniMonth.month, lang)}
+                  </span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 2 }}>
+                    <button className="icon-btn" style={{ width: 24, height: 24 }} onClick={() => stepMiniMonth(-1)} title={t("calendar.prevMonthTooltip")}>
+                      <ChevronLeft size={14} />
+                    </button>
+                    <button
+                      className="btn btn-sm btn-ghost"
+                      style={{ height: 22, padding: "0 6px", fontSize: 11 }}
+                      onClick={() => {
+                        setSelectedDate(todayStr);
+                        const tDate = parseYmd(todayStr);
+                        setMiniMonth({ year: tDate.getFullYear(), month: tDate.getMonth() });
+                      }}
+                    >
+                      {t("common.today")}
+                    </button>
+                    <button className="icon-btn" style={{ width: 24, height: 24 }} onClick={() => stepMiniMonth(1)} title={t("calendar.nextMonthTooltip")}>
+                      <ChevronRight size={14} />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Weekday Headers */}
+                <div className="mini-cal-grid" style={{ marginBottom: 4 }}>
+                  {weekdays.map((wd) => (
+                    <div
+                      key={wd}
+                      style={{
+                        fontSize: 10.5,
+                        fontWeight: 600,
+                        color: "var(--text-muted)",
+                        padding: "3px 0",
+                      }}
+                    >
+                      {wd}
+                    </div>
+                  ))}
+                </div>
+
+                {/* 42-Day Interactive Grid */}
+                <div className="mini-cal-grid">
+                  {miniCalDates.map((dStr) => {
+                    const dObj = parseYmd(dStr);
+                    const sum = rangeSummaries.get(dStr);
+                    const isSel = dStr === selectedDate;
+                    const isToday = dStr === todayStr;
+                    const isOtherMonth = dObj.getMonth() !== miniMonth.month;
+                    const hasActivity = Boolean(
+                      sum?.hasDailyContent || (sum?.createdCount ?? 0) > 0 || (sum?.referenceCount ?? 0) > 0,
+                    );
+                    return (
+                      <button
+                        key={dStr}
+                        type="button"
+                        className={`mini-cal-day ${isOtherMonth ? "other-month" : ""} ${
+                          isSel ? "selected" : isToday ? "today" : ""
+                        }`}
+                        onClick={() => setSelectedDate(dStr)}
+                        title={
+                          [
+                            dStr,
+                            sum?.hasDailyContent ? t("calendar.miniCalHasDaily") : null,
+                            (sum?.createdCount ?? 0) > 0 ? t("calendar.miniCalCreatedCount", { count: sum!.createdCount }) : null,
+                            (sum?.referenceCount ?? 0) > 0 ? t("calendar.miniCalRefCount", { count: sum!.referenceCount }) : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")
+                        }
+                      >
+                        <span>{dObj.getDate()}</span>
+                        {hasActivity && <span className="mini-cal-dot" />}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Daily Activity Summary beneath Mini-Calendar */}
+                <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--border-subtle)" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
+                    <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)" }}>
+                      {t("calendar.activityHeading")}
+                    </span>
+                    <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                      {dailyContextItems.length}
+                    </span>
+                  </div>
+                  {dailyContextItems.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                      {t("calendar.activityEmpty")}
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                      {dailyContextItems.slice(0, 6).map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className="nav-item"
+                          style={{ height: 27, padding: "0 6px", fontSize: 12.5 }}
+                          onClick={(e) =>
+                            onOpenObject(item.id, {
+                              newTab: e.ctrlKey || e.metaKey,
+                              sidePanel: e.shiftKey,
+                            })
+                          }
+                        >
+                          <StudioIcon name={item.icon || item.typeIcon} size={12.5} color={item.typeColor} />
+                          <span className="nav-item-label">{item.title}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </aside>
+            </div>
+          ) : (
+            <>
+              {mode !== "three_days" && (
+                <div className="calendar-grid-month" style={{ marginBottom: 4 }}>
+                  {weekdays.map((wd) => (
+                    <div key={wd} className="cal-weekday-hdr">
+                      {wd}
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div
+                className="calendar-grid-month"
+                style={mode === "three_days" ? { gridTemplateColumns: "repeat(3, 1fr)" } : undefined}
+              >
+                {buildGridDates().map((dStr) => {
+                  const dObj = parseYmd(dStr);
+                  const sum = rangeSummaries.get(dStr);
+                  const isToday = dStr === todayStr;
+                  const otherMonth = mode === "month" && dObj.getMonth() !== baseDate.getMonth();
+                  return (
+                    <div
+                      key={dStr}
+                      className={`cal-day-cell ${isToday ? "today" : ""} ${otherMonth ? "other-month" : ""}`}
+                      style={mode !== "month" ? { minHeight: 220 } : undefined}
+                      onClick={() => {
+                        setSelectedDate(dStr);
+                        setMode("day");
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                        <span
+                          style={{
+                            fontWeight: isToday ? 700 : 550,
+                            fontSize: 13,
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          {mode === "three_days"
+                            ? formatThreeDayDate(dObj, lang)
+                            : dObj.getDate()}
+                        </span>
+                        {sum?.hasDailyContent && (
+                          <span
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: "50%",
+                              background: "var(--success)",
+                            }}
+                            title={t("calendar.cellHasDaily")}
+                          />
+                        )}
+                      </div>
+
+                      {sum && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
+                          {sum.hasDailyContent && (
+                            <span
+                              className="badge-pill"
+                              style={{ ...getTypeBadgeStyle("#D97706"), width: "fit-content" }}
+                            >
+                              {t("calendar.dailyNoteBadge")}
+                            </span>
+                          )}
+                          {sum.createdCount > 0 && (
+                            <span
+                              className="badge-pill"
+                              style={{ background: "var(--bg-el-subtle)", color: "var(--text-secondary)", width: "fit-content" }}
+                            >
+                              {t("calendar.cellCreated", { count: sum.createdCount })}
+                            </span>
+                          )}
+                          {sum.referenceCount > 0 && (
+                            <span
+                              className="badge-pill"
+                              style={{ background: "var(--accent-soft)", color: "var(--accent)", width: "fit-content" }}
+                            >
+                              <Link2 size={10} /> {t("calendar.cellRef", { count: sum.referenceCount })}
+                            </span>
+                          )}
+                          {sum.openTaskCount > 0 && (
+                            <span
+                              className="badge-pill"
+                              style={{ background: "var(--success-soft)", color: "var(--success)", width: "fit-content" }}
+                            >
+                              <CheckSquare size={10} /> {t("calendar.cellOpen", { count: sum.openTaskCount })}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,1682 @@
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { CircleDashed, Languages, ListTree, Network, PanelRight, Search } from "lucide-react";
+import { api, extractErrorCode, extractErrorMessage } from "./api/client";
+import { localizeTypePlural, translate, useI18n, type Language } from "./i18n";
+import { flushAllPendingSaves } from "./utils/flushRegistry";
+import { clearImageAssetCache } from "./utils/mediaCache";
+import { clearMentionTypeMetaCache } from "./components/BlockEditor";
+import type {
+  AppRoute,
+  ObjectDetail,
+  ObjectType,
+  SecurityStatus,
+  SidePanelItem,
+  SpaceBootstrap,
+  Tag,
+  WorkspaceBootPayload,
+  WorkspaceTab,
+} from "./types/models";
+import { TitleBar } from "./components/TitleBar";
+import { LeftSidebar } from "./components/LeftSidebar";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import type { SettingsSection } from "./components/SettingsModal";
+import { VaultLockScreen, VaultRecoveryScreen } from "./components/VaultLockScreen";
+import { ObjectView } from "./views/ObjectView";
+import { HomeView } from "./views/HomeView";
+import { getLocalTodayYmd } from "./utils/dates";
+import { setWeblinkAutoFetchEnabled } from "./utils/url";
+import {
+  isDarkTheme,
+  loadEditorPreferences,
+  loadFontPreset,
+  loadHomePreferences,
+  loadThemeId,
+  loadUiFontPreset,
+  parseEditorPreferences,
+  parseHomePreferences,
+  saveEditorPreferences,
+  saveFontPreset,
+  saveHomePreferences,
+  saveThemeId,
+  saveUiFontPreset,
+  type EditorPreferences,
+  type FontPreset,
+  type HomePreferences,
+  type ThemeId,
+  type UiFontPreset,
+} from "./utils/preferences";
+
+// Lazy-load non-initial views, side panel, and modals to minimize cold-boot JS parse/eval
+const RightSidePanel = lazy(() =>
+  import("./components/RightSidePanel").then((m) => ({ default: m.RightSidePanel })),
+);
+const CommandPalette = lazy(() =>
+  import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })),
+);
+const AddWeblinkModal = lazy(() =>
+  import("./components/AddWeblinkModal").then((m) => ({ default: m.AddWeblinkModal })),
+);
+const QuickCreateModal = lazy(() =>
+  import("./components/Modals").then((m) => ({ default: m.QuickCreateModal })),
+);
+const ShortcutsModal = lazy(() =>
+  import("./components/Modals").then((m) => ({ default: m.ShortcutsModal })),
+);
+const SimpleCreateModal = lazy(() =>
+  import("./components/Modals").then((m) => ({ default: m.SimpleCreateModal })),
+);
+const SettingsModal = lazy(() =>
+  import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })),
+);
+const DatabaseView = lazy(() =>
+  import("./views/DatabaseView").then((m) => ({ default: m.DatabaseView })),
+);
+const CalendarView = lazy(() =>
+  import("./views/CalendarView").then((m) => ({ default: m.CalendarView })),
+);
+const TasksView = lazy(() =>
+  import("./views/TasksView").then((m) => ({ default: m.TasksView })),
+);
+const GraphView = lazy(() =>
+  import("./views/GraphView").then((m) => ({ default: m.GraphView })),
+);
+const QueriesView = lazy(() =>
+  import("./views/QueriesAndTrashViews").then((m) => ({ default: m.QueriesView })),
+);
+const TrashView = lazy(() =>
+  import("./views/QueriesAndTrashViews").then((m) => ({ default: m.TrashView })),
+);
+const TagsView = lazy(() =>
+  import("./views/TagsView").then((m) => ({ default: m.TagsView })),
+);
+const TagEditModal = lazy(() =>
+  import("./components/TagModals").then((m) => ({ default: m.TagEditModal })),
+);
+const TagMergeModal = lazy(() =>
+  import("./components/TagModals").then((m) => ({ default: m.TagMergeModal })),
+);
+const TagDeleteModal = lazy(() =>
+  import("./components/TagModals").then((m) => ({ default: m.TagDeleteModal })),
+);
+
+function makeTabId(): string {
+  return `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function describeRoute(
+  route: AppRoute,
+  boot: SpaceBootstrap | null,
+  lang: Language,
+): { title: string; icon: string; color?: string } {
+  if (route.kind === "home") return { title: translate(lang, "app.route.home"), icon: "home", color: "#9333EA" };
+  if (route.kind === "calendar") return { title: translate(lang, "app.route.calendar"), icon: "calendar", color: "#D97706" };
+  if (route.kind === "tasks") return { title: translate(lang, "app.route.tasks"), icon: "check-square", color: "#059669" };
+  if (route.kind === "graph")
+    return {
+      title: route.centerObjectId ? translate(lang, "app.route.localGraph") : translate(lang, "app.route.graph"),
+      icon: "network",
+      color: "#4F46E5",
+    };
+  if (route.kind === "queries") return { title: translate(lang, "app.route.queries"), icon: "filter", color: "#DB2777" };
+  if (route.kind === "trash") return { title: translate(lang, "app.route.trash"), icon: "trash" };
+  if (route.kind === "object_type" && boot) {
+    const ot = boot.objectTypes.find((t) => t.id === route.typeId);
+    return {
+      title: ot ? localizeTypePlural(ot, lang) : translate(lang, "app.route.objectType"),
+      icon: ot?.icon || "file-text",
+      color: ot?.color,
+    };
+  }
+  if (route.kind === "tags") {
+    return { title: translate(lang, "app.route.tags"), icon: "hash", color: "#4F46E5" };
+  }
+  if (route.kind === "tag" && boot) {
+    const tg = boot.tags.find((t) => t.id === route.tagId);
+    return { title: tg ? `#${tg.name}` : translate(lang, "app.route.tag"), icon: "hash", color: tg?.color };
+  }
+  if (route.kind === "collection" && boot) {
+    const c = boot.collections.find((x) => x.id === route.collectionId);
+    return { title: c?.name || translate(lang, "app.route.collection"), icon: c?.icon || "layers", color: c?.color };
+  }
+  if (route.kind === "object" && boot) {
+    const p =
+      boot.pinnedObjects.find((o) => o.id === route.objectId) ||
+      boot.recentObjects.find((o) => o.id === route.objectId);
+    if (p) return { title: p.title, icon: p.icon || p.typeIcon, color: p.typeColor };
+  }
+  return { title: translate(lang, "app.route.object"), icon: "file-text" };
+}
+
+interface ToastItem {
+  id: string;
+  message: string;
+  kind: "info" | "success" | "error";
+}
+
+interface AppProps {
+  initialBootPromise?: Promise<WorkspaceBootPayload>;
+}
+
+export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
+  const { lang, setLang, t, typePlural } = useI18n();
+  const [theme, setTheme] = useState<ThemeId>(() => loadThemeId());
+  const [uiFontPreset, setUiFontPreset] = useState<UiFontPreset>(() => loadUiFontPreset());
+  const [fontPreset, setFontPreset] = useState<FontPreset>(() => loadFontPreset());
+  const [editorFontSize, setEditorFontSize] = useState<number>(() =>
+    Number(localStorage.getItem("gapacities_font_size") || 15),
+  );
+  const [editorPrefs, setEditorPrefs] = useState<EditorPreferences>(() => loadEditorPreferences());
+  const [homePrefs, setHomePrefs] = useState<HomePreferences>(() => loadHomePreferences());
+  const [typeUiConfigVersion, setTypeUiConfigVersion] = useState(0);
+
+  const handleChangeHomePrefs = useCallback((patch: Partial<HomePreferences>) => {
+    setHomePrefs((cur) => {
+      const next = { ...cur, ...patch };
+      saveHomePreferences(next);
+      return next;
+    });
+  }, []);
+
+  // Resizable panel widths managed via CSS variables (zero React re-renders during drag!)
+  const sidebarWidthRef = useRef<number>((() => {
+    const v = Number(localStorage.getItem("gapacities_sidebar_w"));
+    return v >= 196 && v <= 380 ? v : 256;
+  })());
+  const sidePanelWidthRef = useRef<number>((() => {
+    const v = Number(localStorage.getItem("gapacities_sidepanel_w"));
+    return v >= 260 && v <= 540 ? v : 368;
+  })());
+  const [resizingPanel, setResizingPanel] = useState<null | "left" | "right">(null);
+
+  const [securityStatus, setSecurityStatus] = useState<SecurityStatus | null>(null);
+  const [bootstrap, setBootstrap] = useState<SpaceBootstrap | null>(null);
+  const [bootObjectDetail, setBootObjectDetail] = useState<ObjectDetail | null>(null);
+  const [bootFailed, setBootFailed] = useState(false);
+  const [activeSpaceId, setActiveSpaceId] = useState<string | null>(null);
+  const presentedRef = useRef(false);
+
+  const [tabs, setTabs] = useState<WorkspaceTab[]>(() => {
+    const start = loadHomePreferences().startupView;
+    if (start === "today") {
+      return [
+        {
+          id: "tab_initial",
+          title: translate(lang, "app.route.calendar"),
+          icon: "calendar",
+          color: "#D97706",
+          history: [{ kind: "calendar", view: "day" }],
+          historyIndex: 0,
+        },
+      ];
+    }
+    return [
+      {
+        id: "tab_initial",
+        title: translate(lang, "app.route.home"),
+        icon: "home",
+        color: "#9333EA",
+        history: [{ kind: "home" }],
+        historyIndex: 0,
+      },
+    ];
+  });
+  const [activeTabId, setActiveTabId] = useState("tab_initial");
+  const [activeObjectDetail, setActiveObjectDetail] = useState<ObjectDetail | null>(null);
+
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidePanelOpen, setSidePanelOpen] = useState(false);
+  const [sidePanelItems, setSidePanelItems] = useState<SidePanelItem[]>([
+    { id: "sp_inspector", kind: "inspector" },
+  ]);
+
+  // Focus Mode (countdown timer runs isolated inside TitleBar to avoid 1Hz App re-renders)
+  const [focusMode, setFocusMode] = useState(false);
+
+  // Overlays & Modals
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [quickCreateTypeId, setQuickCreateTypeId] = useState<string | null | undefined>(undefined);
+  const [addWeblinkState, setAddWeblinkState] = useState<{ open: boolean; initialUrl?: string }>({
+    open: false,
+  });
+  const [simpleModal, setSimpleModal] = useState<null | "space" | "tag" | "collection">(null);
+  const [tagEditState, setTagEditState] = useState<null | { tag?: Tag | null; initialName?: string }>(null);
+  const [tagMergeSource, setTagMergeSource] = useState<Tag | null>(null);
+  const [tagDeleteTarget, setTagDeleteTarget] = useState<Tag | null>(null);
+  const [settingsState, setSettingsState] = useState<{
+    open: boolean;
+    section: SettingsSection;
+    objectTypeId: string | null;
+  }>({ open: false, section: "appearance", objectTypeId: null });
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const openSettings = useCallback(
+    (section: SettingsSection = "appearance", objectTypeId: string | null = null) => {
+      setSettingsState({ open: true, section, objectTypeId });
+    },
+    [],
+  );
+
+  const toggleThemeQuick = useCallback(() => {
+    setTheme((t) => (isDarkTheme(t) ? "light" : "dark-dimmed"));
+  }, []);
+
+  const initialRoutedRef = useRef(false);
+  const dbSettingsReadyRef = useRef(false);
+  const lastDbValuesRef = useRef<Record<string, string>>({});
+
+  const persistDbSetting = useCallback((key: string, value: unknown) => {
+    if (!dbSettingsReadyRef.current) return;
+    const serialized = JSON.stringify(value);
+    if (lastDbValuesRef.current[key] === serialized) return;
+    lastDbValuesRef.current[key] = serialized;
+    api.setAppSetting(key, value).catch(() => {});
+  }, []);
+
+  const pushToast = useCallback((message: string, kind: "info" | "success" | "error" = "info") => {
+    const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, message, kind }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3600);
+  }, []);
+
+  // Apply theme, font preset, editor font size, language, and editor/home preferences (+ mirror to encrypted DB)
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    saveThemeId(theme);
+    api.setWindowTheme(theme).catch(() => {});
+    persistDbSetting("theme", theme);
+  }, [theme, persistDbSetting]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-ui-font", uiFontPreset);
+    saveUiFontPreset(uiFontPreset);
+    persistDbSetting("uiFontPreset", uiFontPreset);
+  }, [uiFontPreset, persistDbSetting]);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-font", fontPreset);
+    saveFontPreset(fontPreset);
+    persistDbSetting("fontPreset", fontPreset);
+  }, [fontPreset, persistDbSetting]);
+
+  useEffect(() => {
+    document.documentElement.style.setProperty("--editor-font-size", `${editorFontSize}px`);
+    localStorage.setItem("gapacities_font_size", String(editorFontSize));
+    const tmr = window.setTimeout(() => persistDbSetting("editorFontSize", editorFontSize), 250);
+    return () => window.clearTimeout(tmr);
+  }, [editorFontSize, persistDbSetting]);
+
+  useEffect(() => {
+    saveEditorPreferences(editorPrefs);
+    persistDbSetting("editorPrefs", editorPrefs);
+  }, [editorPrefs, persistDbSetting]);
+
+  useEffect(() => {
+    persistDbSetting("homePrefs", homePrefs);
+  }, [homePrefs, persistDbSetting]);
+
+  useEffect(() => {
+    persistDbSetting("language", lang);
+  }, [lang, persistDbSetting]);
+
+  // Persist open workspace tabs & sidebar visibility inside encrypted DB (never plaintext localStorage!)
+  useEffect(() => {
+    if (!dbSettingsReadyRef.current || !activeSpaceId || !bootstrap) return;
+    const tmr = window.setTimeout(() => {
+      const compactTabs = tabs.slice(0, 12).map((tab) => ({
+        id: tab.id,
+        title: tab.title,
+        icon: tab.icon,
+        color: tab.color,
+        route: tab.history[tab.historyIndex] ?? { kind: "home" as const },
+      }));
+      api
+        .setAppSetting("workspaceSession", {
+          spaceId: activeSpaceId,
+          activeTabId,
+          sidebarOpen,
+          tabs: compactTabs,
+        })
+        .catch(() => {});
+    }, 800);
+    return () => window.clearTimeout(tmr);
+  }, [tabs, activeTabId, sidebarOpen, activeSpaceId, bootstrap]);
+
+  // Refresh localized titles & colors on open non-object tabs whenever display language or metadata changes
+  useEffect(() => {
+    setTabs((prev) => {
+      let changed = false;
+      const next = prev.map((tab) => {
+        const route = tab.history[tab.historyIndex];
+        if (!route || route.kind === "object") return tab;
+        const meta = describeRoute(route, bootstrap, lang);
+        if (meta.title === tab.title && meta.color === tab.color) return tab;
+        changed = true;
+        return { ...tab, title: meta.title, color: meta.color };
+      });
+      return changed ? next : prev;
+    });
+  }, [lang, bootstrap]);
+
+  // Smooth zero-rerender drag resizing via CSS custom properties
+  useEffect(() => {
+    if (!resizingPanel) return;
+    const onMove = (e: MouseEvent) => {
+      if (resizingPanel === "left") {
+        const next = Math.max(196, Math.min(380, e.clientX));
+        sidebarWidthRef.current = next;
+        document.documentElement.style.setProperty("--sidebar-w", `${next}px`);
+      } else {
+        const next = Math.max(260, Math.min(540, window.innerWidth - e.clientX - 40));
+        sidePanelWidthRef.current = next;
+        document.documentElement.style.setProperty("--sidepanel-w", `${next}px`);
+      }
+    };
+    const onUp = () => {
+      if (resizingPanel === "left") {
+        localStorage.setItem("gapacities_sidebar_w", String(sidebarWidthRef.current));
+      } else {
+        localStorage.setItem("gapacities_sidepanel_w", String(sidePanelWidthRef.current));
+      }
+      setResizingPanel(null);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    document.body.style.cursor = "col-resize";
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      document.body.style.cursor = "";
+    };
+  }, [resizingPanel]);
+
+  const clearSensitiveCaches = useCallback(() => {
+    clearImageAssetCache();
+    clearMentionTypeMetaCache();
+  }, []);
+
+  const handleFocusComplete = useCallback(() => {
+    pushToast(translate(lang, "app.toast.focusComplete"), "success");
+  }, [pushToast, lang]);
+
+  const applyBootPayload = useCallback(
+    (payload: WorkspaceBootPayload) => {
+      setSecurityStatus(payload.security);
+      if (payload.security.isLocked || payload.security.recoveryMode || !payload.bootstrap) {
+        clearSensitiveCaches();
+        dbSettingsReadyRef.current = false;
+        lastDbValuesRef.current = {};
+        setBootstrap(null);
+        setBootObjectDetail(null);
+        setActiveObjectDetail(null);
+        return;
+      }
+      const boot = payload.bootstrap;
+      setBootstrap(boot);
+      setActiveSpaceId(boot.activeSpace.id);
+
+      // Hydrate encrypted DB-backed app_settings once per unlock/restore cycle
+      let effectiveHomePrefs = loadHomePreferences();
+      if (!dbSettingsReadyRef.current) {
+        const s = boot.appSettings || {};
+        lastDbValuesRef.current = {};
+        if (
+          s.theme === "light" ||
+          s.theme === "light-dimmed" ||
+          s.theme === "dark" ||
+          s.theme === "dark-dimmed"
+        ) {
+          lastDbValuesRef.current.theme = JSON.stringify(s.theme);
+          setTheme(s.theme);
+        }
+        if (s.uiFontPreset === "modern" || s.uiFontPreset === "ud") {
+          lastDbValuesRef.current.uiFontPreset = JSON.stringify(s.uiFontPreset);
+          setUiFontPreset(s.uiFontPreset);
+        }
+        if (s.fontPreset === "sans" || s.fontPreset === "serif" || s.fontPreset === "mono") {
+          lastDbValuesRef.current.fontPreset = JSON.stringify(s.fontPreset);
+          setFontPreset(s.fontPreset);
+        }
+        if (typeof s.editorFontSize === "number" && s.editorFontSize >= 12 && s.editorFontSize <= 24) {
+          lastDbValuesRef.current.editorFontSize = JSON.stringify(s.editorFontSize);
+          setEditorFontSize(s.editorFontSize);
+        }
+        if (s.editorPrefs && typeof s.editorPrefs === "object") {
+          const parsed = parseEditorPreferences(s.editorPrefs);
+          lastDbValuesRef.current.editorPrefs = JSON.stringify(parsed);
+          setEditorPrefs(parsed);
+        }
+        if (s.homePrefs && typeof s.homePrefs === "object") {
+          effectiveHomePrefs = parseHomePreferences(s.homePrefs);
+          lastDbValuesRef.current.homePrefs = JSON.stringify(effectiveHomePrefs);
+          setHomePrefs(effectiveHomePrefs);
+          saveHomePreferences(effectiveHomePrefs);
+        }
+        if (s.language === "en" || s.language === "ja") {
+          lastDbValuesRef.current.language = JSON.stringify(s.language);
+          setLang(s.language);
+        }
+        if (typeof s.weblinkAutoFetch === "boolean") {
+          setWeblinkAutoFetchEnabled(s.weblinkAutoFetch);
+        }
+        dbSettingsReadyRef.current = true;
+      }
+
+      if (!initialRoutedRef.current) {
+        initialRoutedRef.current = true;
+        const sess = boot.appSettings?.workspaceSession as
+          | {
+              spaceId?: string;
+              activeTabId?: string;
+              sidebarOpen?: boolean;
+              tabs?: { id: string; title: string; icon: string; color?: string; route: AppRoute }[];
+            }
+          | undefined;
+        if (typeof sess?.sidebarOpen === "boolean") {
+          setSidebarOpen(sess.sidebarOpen);
+        }
+        const start = effectiveHomePrefs.startupView;
+        if (start === "pinned" && boot.pinnedObjects.length > 0) {
+          const welcome = boot.pinnedObjects[0];
+          if (payload.initialObject && payload.initialObject.object.id === welcome.id) {
+            setBootObjectDetail(payload.initialObject);
+            setActiveObjectDetail(payload.initialObject);
+          }
+          setTabs([
+            {
+              id: "tab_initial",
+              title: welcome.title,
+              icon: welcome.icon || welcome.typeIcon,
+              color: welcome.typeColor,
+              history: [{ kind: "object", objectId: welcome.id }],
+              historyIndex: 0,
+            },
+          ]);
+        } else if (
+          start === "home" &&
+          sess &&
+          sess.spaceId === boot.activeSpace.id &&
+          Array.isArray(sess.tabs) &&
+          sess.tabs.length > 0
+        ) {
+          const restoredTabs: WorkspaceTab[] = sess.tabs
+            .filter((t) => t && typeof t.id === "string" && t.route && typeof t.route.kind === "string")
+            .slice(0, 12)
+            .map((t) => ({
+              id: t.id,
+              title: typeof t.title === "string" ? t.title : "Home",
+              icon: typeof t.icon === "string" ? t.icon : "home",
+              color: t.color,
+              history: [t.route],
+              historyIndex: 0,
+            }));
+          if (restoredTabs.length > 0) {
+            setTabs(restoredTabs);
+            const matchedActive = restoredTabs.find((t) => t.id === sess.activeTabId);
+            setActiveTabId(matchedActive ? matchedActive.id : restoredTabs[0].id);
+          }
+        }
+      }
+    },
+    [clearSensitiveCaches, setLang],
+  );
+
+  const loadBootstrap = useCallback(
+    async (spaceId?: string | null) => {
+      try {
+        const payload = await api.bootWorkspace(spaceId ?? activeSpaceId);
+        applyBootPayload(payload);
+      } catch (e) {
+        setBootFailed(true);
+        pushToast(extractErrorMessage(e), "error");
+      }
+    },
+    [activeSpaceId, applyBootPayload, pushToast],
+  );
+
+  // Lightweight workspace refresh without redundant security_status + initialObject queries
+  const refreshBootstrap = useCallback(
+    async (spaceId?: string | null) => {
+      try {
+        const boot = await api.getBootstrap(spaceId ?? activeSpaceId);
+        setBootstrap(boot);
+        setActiveSpaceId(boot.activeSpace.id);
+      } catch (e) {
+        if (extractErrorCode(e) === "VAULT_LOCKED") {
+          void loadBootstrap(spaceId);
+          return;
+        }
+        pushToast(extractErrorMessage(e), "error");
+      }
+    },
+    [activeSpaceId, loadBootstrap, pushToast],
+  );
+
+  useEffect(() => {
+    let alive = true;
+    const p = initialBootPromise ?? api.bootWorkspace(null);
+    p.then((payload) => {
+      if (alive) applyBootPayload(payload);
+    }).catch((e) => {
+      if (alive) {
+        setBootFailed(true);
+        pushToast(extractErrorMessage(e), "error");
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // Uncloak the native window once the first frame of real content is committed & painted.
+  // Combine Paint Timing observation with rAF and a short fallback timer for occluded/cloaked WebViews.
+  const firstFrameReady =
+    bootFailed ||
+    Boolean(
+      securityStatus && (securityStatus.isLocked || securityStatus.recoveryMode || bootstrap),
+    );
+  useEffect(() => {
+    if (!firstFrameReady || presentedRef.current) return;
+    presentedRef.current = true;
+    let done = false;
+    let raf1 = 0;
+    let raf2 = 0;
+    let observer: PerformanceObserver | null = null;
+    const reveal = () => {
+      if (done) return;
+      done = true;
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      observer?.disconnect();
+      window.clearTimeout(fallback);
+      api.presentWindow().catch(() => {});
+    };
+    const fallback = window.setTimeout(reveal, 75);
+    try {
+      observer = new PerformanceObserver((list) => {
+        if (list.getEntriesByName("first-contentful-paint").length > 0) {
+          raf2 = requestAnimationFrame(reveal);
+        }
+      });
+      observer.observe({ type: "paint", buffered: true });
+    } catch {
+      // ignore if PerformanceObserver paint is unavailable
+    }
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(reveal);
+    });
+    return () => {
+      done = true;
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      observer?.disconnect();
+      window.clearTimeout(fallback);
+    };
+  }, [firstFrameReady]);
+
+  // Safe window-close guard: flush all pending debounced editor/title saves before destroying the window!
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let closing = false;
+    try {
+      const win = getCurrentWindow();
+      win
+        .onCloseRequested(async (event) => {
+          if (closing) return;
+          closing = true;
+          event.preventDefault();
+          try {
+            await flushAllPendingSaves(3000);
+          } finally {
+            await win.destroy();
+          }
+        })
+        .then((fn) => {
+          unlisten = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // Running outside Tauri (e.g. plain Vite browser dev)
+    }
+    const onBeforeUnload = () => {
+      void flushAllPendingSaves(1000);
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      unlisten?.();
+    };
+  }, []);
+
+  // Listen for proactive Rust idle-lock watchdog event so UI & in-memory Blob caches clear immediately
+  useEffect(() => {
+    let alive = true;
+    let unlisten: (() => void) | null = null;
+    try {
+      listen("vault:locked", () => {
+        if (!alive) return;
+        clearSensitiveCaches();
+        dbSettingsReadyRef.current = false;
+        setBootstrap(null);
+        setBootObjectDetail(null);
+        setActiveObjectDetail(null);
+        api
+          .getSecurityStatus()
+          .then((s) => {
+            if (alive) setSecurityStatus(s);
+          })
+          .catch(() => {});
+      })
+        .then((fn) => {
+          if (alive) unlisten = fn;
+          else fn();
+        })
+        .catch(() => {});
+    } catch {
+      // ignore outside Tauri
+    }
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, [clearSensitiveCaches]);
+
+  // Low-frequency fallback idle auto-lock check (primary locking is push-notified via vault:locked)
+  const needsIdlePoll = Boolean(
+    securityStatus?.passphraseEnabled &&
+      !securityStatus.isLocked &&
+      securityStatus.autoLockMinutes > 0,
+  );
+  useEffect(() => {
+    if (!needsIdlePoll) return;
+    const id = window.setInterval(() => {
+      api
+        .getSecurityStatus()
+        .then((s) => {
+          setSecurityStatus((prev) =>
+            prev &&
+            prev.isLocked === s.isLocked &&
+            prev.recoveryMode === s.recoveryMode &&
+            prev.passphraseEnabled === s.passphraseEnabled &&
+            prev.confidentialObjectCount === s.confidentialObjectCount &&
+            prev.autoLockMinutes === s.autoLockMinutes
+              ? prev
+              : s,
+          );
+          if (s.isLocked || s.recoveryMode) {
+            clearSensitiveCaches();
+            setBootstrap(null);
+            setBootObjectDetail(null);
+            setActiveObjectDetail(null);
+          }
+        })
+        .catch(() => {});
+    }, 60_000);
+    return () => window.clearInterval(id);
+  }, [needsIdlePoll, clearSensitiveCaches]);
+
+  const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
+  const currentRoute: AppRoute = activeTab.history[activeTab.historyIndex] || { kind: "calendar" };
+
+  const addToSidePanel = useCallback((item: SidePanelItem) => {
+    setSidePanelOpen(true);
+    setSidePanelItems((prev) => {
+      if (item.kind === "object" && prev.some((p) => p.kind === "object" && p.objectId === item.objectId)) {
+        return prev;
+      }
+      if (item.kind === "inspector" && prev.some((p) => p.kind === "inspector")) {
+        return prev;
+      }
+      const next = [item, ...prev];
+      return next.slice(0, 3);
+    });
+  }, []);
+
+  const navigate = useCallback(
+    (route: AppRoute, opts?: { newTab?: boolean; sidePanel?: boolean }) => {
+      if (opts?.sidePanel && route.kind === "object") {
+        addToSidePanel({ id: `sp_obj_${route.objectId}`, kind: "object", objectId: route.objectId });
+        return;
+      }
+
+      // Kick off flushing any pending debounced writes before changing active route/tab
+      void flushAllPendingSaves(1500);
+      setBootObjectDetail(null);
+
+      const meta = describeRoute(route, bootstrap, lang);
+      if (opts?.newTab) {
+        const nid = makeTabId();
+        setTabs((prev) => [
+          ...prev,
+          { id: nid, title: meta.title, icon: meta.icon, color: meta.color, history: [route], historyIndex: 0 },
+        ]);
+        setActiveTabId(nid);
+        return;
+      }
+
+      setTabs((prev) =>
+        prev.map((t) => {
+          if (t.id !== activeTabId) return t;
+          const sliced = t.history.slice(0, t.historyIndex + 1);
+          sliced.push(route);
+          return {
+            ...t,
+            title: meta.title,
+            icon: meta.icon,
+            color: meta.color,
+            history: sliced,
+            historyIndex: sliced.length - 1,
+          };
+        }),
+      );
+    },
+    [activeTabId, bootstrap, lang, addToSidePanel],
+  );
+
+  const openObject = useCallback(
+    (objectId: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => {
+      navigate({ kind: "object", objectId }, opts);
+    },
+    [navigate],
+  );
+
+  // Capacities 1-Click Object Creation:
+  // - Weblink -> Opens dedicated Add Weblink dialog (auto URL parser & thumbnail preview!)
+  // - All other types -> Instantly creates & opens with Title focused! Zero intermediate modal!
+  const handleInstantCreateType = useCallback(
+    async (ot: ObjectType) => {
+      if (!bootstrap) return;
+      if (ot.slug === "weblink") {
+        setAddWeblinkState({ open: true });
+        return;
+      }
+      if (ot.slug === "daily_note") {
+        const today = getLocalTodayYmd();
+        try {
+          const daily = await api.getOrCreateDailyNote(bootstrap.activeSpace.id, today);
+          void refreshBootstrap(bootstrap.activeSpace.id);
+          openObject(daily.object.id);
+        } catch (e) {
+          pushToast(extractErrorMessage(e), "error");
+        }
+        return;
+      }
+      try {
+        const detail = await api.createObject({
+          spaceId: bootstrap.activeSpace.id,
+          typeId: ot.id,
+          title: translate(lang, "common.untitled"),
+        });
+        void refreshBootstrap(bootstrap.activeSpace.id);
+        openObject(detail.object.id);
+      } catch (e) {
+        pushToast(extractErrorMessage(e), "error");
+      }
+    },
+    [bootstrap, lang, refreshBootstrap, openObject, pushToast],
+  );
+
+  const handleCreateWithTitle = useCallback(
+    async (typeId: string, title: string) => {
+      if (!bootstrap) return;
+      try {
+        const detail = await api.createObject({
+          spaceId: bootstrap.activeSpace.id,
+          typeId,
+          title: title.trim() || translate(lang, "common.untitled"),
+        });
+        void refreshBootstrap(bootstrap.activeSpace.id);
+        openObject(detail.object.id);
+      } catch (e) {
+        pushToast(extractErrorMessage(e), "error");
+      }
+    },
+    [bootstrap, lang, refreshBootstrap, openObject, pushToast],
+  );
+
+  const goBack = useCallback(() => {
+    void flushAllPendingSaves(1500);
+    setTabs((prev) =>
+      prev.map((t) => {
+        if (t.id !== activeTabId || t.historyIndex <= 0) return t;
+        const ni = t.historyIndex - 1;
+        const meta = describeRoute(t.history[ni], bootstrap, lang);
+        return { ...t, historyIndex: ni, title: meta.title, icon: meta.icon, color: meta.color };
+      }),
+    );
+  }, [activeTabId, bootstrap, lang]);
+
+  const goForward = useCallback(() => {
+    void flushAllPendingSaves(1500);
+    setTabs((prev) =>
+      prev.map((t) => {
+        if (t.id !== activeTabId || t.historyIndex >= t.history.length - 1) return t;
+        const ni = t.historyIndex + 1;
+        const meta = describeRoute(t.history[ni], bootstrap, lang);
+        return { ...t, historyIndex: ni, title: meta.title, icon: meta.icon, color: meta.color };
+      }),
+    );
+  }, [activeTabId, bootstrap, lang]);
+
+  const closeTab = useCallback(
+    (id: string) => {
+      void flushAllPendingSaves(1500);
+      setTabs((prev) => {
+        if (prev.length <= 1) return prev;
+        const idx = prev.findIndex((t) => t.id === id);
+        const next = prev.filter((t) => t.id !== id);
+        if (id === activeTabId) {
+          const fallback = next[Math.max(0, idx - 1)] || next[0];
+          setActiveTabId(fallback.id);
+        }
+        return next;
+      });
+    },
+    [activeTabId],
+  );
+
+  const newTab = useCallback(() => {
+    navigate({ kind: "home" }, { newTab: true });
+  }, [navigate]);
+
+  const toggleFocusMode = useCallback(() => {
+    setFocusMode((cur) => {
+      const next = !cur;
+      if (next) {
+        pushToast(translate(lang, "app.toast.focusStarted"), "info");
+      }
+      return next;
+    });
+  }, [pushToast, lang]);
+
+  const jumpToday = useCallback(async () => {
+    if (!bootstrap) return;
+    const today = getLocalTodayYmd();
+    try {
+      const daily = await api.getOrCreateDailyNote(bootstrap.activeSpace.id, today);
+      void refreshBootstrap(bootstrap.activeSpace.id);
+      openObject(daily.object.id);
+    } catch (e) {
+      pushToast(extractErrorMessage(e), "error");
+    }
+  }, [bootstrap, refreshBootstrap, openObject, pushToast]);
+
+  const handleLockVault = useCallback(async () => {
+    try {
+      await flushAllPendingSaves(2500);
+      const sec = await api.lockVault();
+      clearSensitiveCaches();
+      setSecurityStatus(sec);
+      setBootstrap(null);
+      setBootObjectDetail(null);
+      setActiveObjectDetail(null);
+      pushToast(translate(lang, "app.toast.vaultLocked"), "info");
+    } catch (e) {
+      pushToast(extractErrorMessage(e), "error");
+    }
+  }, [pushToast, lang, clearSensitiveCaches]);
+
+  const handleToggleLanguage = useCallback(() => {
+    const next: Language = lang === "en" ? "ja" : "en";
+    setLang(next);
+    pushToast(translate(next, "app.toast.languageSwitched"), "info");
+  }, [lang, setLang, pushToast]);
+
+  // Global Capacities Keyboard Shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const ctrl = e.ctrlKey || e.metaKey;
+      const k = e.key.toLowerCase();
+
+      if (ctrl && (k === "k" || k === "p")) {
+        e.preventDefault();
+        setCmdOpen((v) => !v);
+      } else if (ctrl && e.shiftKey && k === "h") {
+        e.preventDefault();
+        navigate({ kind: "home" });
+      } else if (ctrl && k === "u") {
+        e.preventDefault();
+        setQuickCreateTypeId(null);
+      } else if (ctrl && k === ",") {
+        e.preventDefault();
+        setSettingsState((s) =>
+          s.open ? { ...s, open: false } : { open: true, section: "appearance", objectTypeId: null },
+        );
+      } else if (ctrl && e.shiftKey && k === "b") {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+      } else if (ctrl && e.shiftKey && k === "l" && securityStatus?.passphraseEnabled) {
+        e.preventDefault();
+        handleLockVault();
+      } else if (ctrl && k === "\\") {
+        e.preventDefault();
+        setSidebarOpen((v) => !v);
+      } else if (ctrl && k === "t") {
+        e.preventDefault();
+        newTab();
+      } else if (ctrl && k === "w" && tabs.length > 1) {
+        e.preventDefault();
+        closeTab(activeTabId);
+      } else if (e.altKey && e.key === "ArrowLeft") {
+        e.preventDefault();
+        goBack();
+      } else if (e.altKey && e.key === "ArrowRight") {
+        e.preventDefault();
+        goForward();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeTabId, tabs.length, securityStatus?.passphraseEnabled, navigate, goBack, goForward, newTab, closeTab, handleLockVault]);
+
+  const syncActiveTabTitle = useCallback(
+    (detail: ObjectDetail) => {
+      setActiveObjectDetail(detail);
+      const nextTitle = detail.object.title;
+      const nextIcon = detail.object.icon || detail.object.typeIcon;
+      const nextColor = detail.object.typeColor;
+      setTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === activeTabId);
+        if (idx < 0) return prev;
+        const cur = prev[idx];
+        if (cur.title === nextTitle && cur.icon === nextIcon && cur.color === nextColor) {
+          return prev;
+        }
+        const next = prev.slice();
+        next[idx] = { ...cur, title: nextTitle, icon: nextIcon, color: nextColor };
+        return next;
+      });
+    },
+    [activeTabId],
+  );
+
+  // Memoized callbacks for React.memo(TitleBar) and React.memo(LeftSidebar)
+  const handleToggleSidebar = useCallback(() => setSidebarOpen((v) => !v), []);
+  const handleToggleSidePanel = useCallback(() => {
+    setSidePanelOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setSidePanelItems((items) =>
+          items.length === 0 ? [{ id: "sp_inspector", kind: "inspector" }] : items,
+        );
+      }
+      return next;
+    });
+  }, []);
+  const handleSelectTab = useCallback((tid: string) => {
+    void flushAllPendingSaves(1500);
+    setActiveTabId(tid);
+  }, []);
+  const handleSwitchSpace = useCallback(
+    async (sid: string) => {
+      await flushAllPendingSaves(1500);
+      setActiveSpaceId(sid);
+      await refreshBootstrap(sid);
+      navigate({ kind: "home" });
+    },
+    [refreshBootstrap, navigate],
+  );
+  const handleOpenNewSpace = useCallback(() => setSimpleModal("space"), []);
+  const handleOpenAddWeblink = useCallback(
+    (initialUrl?: string) => setAddWeblinkState({ open: true, initialUrl }),
+    [],
+  );
+  const handleOpenCommandPalette = useCallback(() => setCmdOpen(true), []);
+  const handleOpenTypeStudio = useCallback(
+    (tid?: string) => openSettings("object_types", tid ?? "__new__"),
+    [openSettings],
+  );
+  const handleCreateTag = useCallback(() => setTagEditState({}), []);
+  const handleCreateCollection = useCallback(() => setSimpleModal("collection"), []);
+  const handleOpenSettingsSidebar = useCallback(
+    (section?: SettingsSection) => openSettings(section ?? "appearance"),
+    [openSettings],
+  );
+  const handleOpenShortcuts = useCallback(() => setShortcutsOpen(true), []);
+
+  const handleTogglePinTag = useCallback(
+    async (tag: Tag) => {
+      const nextPinned = !tag.pinned;
+      try {
+        await api.updateTag({ id: tag.id, pinned: nextPinned });
+        await refreshBootstrap(tag.spaceId);
+        pushToast(
+          translate(lang, nextPinned ? "tags.toast.pinned" : "tags.toast.unpinned", {
+            name: tag.name,
+          }),
+          "info",
+        );
+      } catch (e) {
+        pushToast(extractErrorMessage(e), "error");
+      }
+    },
+    [lang, refreshBootstrap, pushToast],
+  );
+
+  const handleTagMerged = useCallback(
+    (sourceTag: Tag, targetTag: Tag) => {
+      setTabs((prev) =>
+        prev.map((tab) => {
+          const nextHistory = tab.history.map((r) =>
+            r.kind === "tag" && r.tagId === sourceTag.id
+              ? ({ kind: "tag", tagId: targetTag.id } as AppRoute)
+              : r,
+          );
+          const cur = nextHistory[tab.historyIndex];
+          if (cur && cur.kind === "tag" && cur.tagId === targetTag.id) {
+            return {
+              ...tab,
+              history: nextHistory,
+              title: `#${targetTag.name}`,
+              color: targetTag.color,
+            };
+          }
+          return { ...tab, history: nextHistory };
+        }),
+      );
+      void refreshBootstrap(targetTag.spaceId);
+    },
+    [refreshBootstrap],
+  );
+
+  const handleTagDeleted = useCallback(
+    (tag: Tag) => {
+      setTabs((prev) =>
+        prev.map((tab) => {
+          const nextHistory = tab.history.map((r) =>
+            r.kind === "tag" && r.tagId === tag.id ? ({ kind: "tags" } as AppRoute) : r,
+          );
+          const cur = nextHistory[tab.historyIndex];
+          if (cur && cur.kind === "tags") {
+            return {
+              ...tab,
+              history: nextHistory,
+              title: translate(lang, "app.route.tags"),
+              icon: "hash",
+              color: "#4F46E5",
+            };
+          }
+          return { ...tab, history: nextHistory };
+        }),
+      );
+      void refreshBootstrap(tag.spaceId);
+    },
+    [lang, refreshBootstrap],
+  );
+
+  // Vault Locked Gate
+  if (securityStatus?.isLocked) {
+    return (
+      <VaultLockScreen
+        securityStatus={securityStatus}
+        onUnlocked={(sec) => {
+          setSecurityStatus(sec);
+          loadBootstrap(activeSpaceId);
+        }}
+      />
+    );
+  }
+
+  // Startup Recovery Mode Gate (when active DB fails AEAD / integrity check)
+  if (securityStatus?.recoveryMode) {
+    return (
+      <VaultRecoveryScreen
+        securityStatus={securityStatus}
+        onRecovered={() => {
+          void loadBootstrap(null);
+        }}
+      />
+    );
+  }
+
+  if (!bootstrap || !securityStatus) {
+    return <div className="lock-screen" />;
+  }
+
+  const handlePaletteAction = async (action: string) => {
+    if (action === "home") navigate({ kind: "home" });
+    else if (action === "add_weblink") setAddWeblinkState({ open: true });
+    else if (action === "quick_create") setQuickCreateTypeId(null);
+    else if (action === "today") jumpToday();
+    else if (action === "tasks") navigate({ kind: "tasks" });
+    else if (action === "graph") navigate({ kind: "graph" });
+    else if (action === "tags") navigate({ kind: "tags" });
+    else if (action === "focus") toggleFocusMode();
+    else if (action === "theme") toggleThemeQuick();
+    else if (action === "language") handleToggleLanguage();
+    else if (action === "settings") openSettings("appearance");
+    else if (action === "lock") handleLockVault();
+    else if (action === "snapshot") {
+      try {
+        const snap = await api.createSnapshot("palette");
+        pushToast(t("app.toast.snapshotSaved", { filename: snap.filename }), "success");
+      } catch (e) {
+        pushToast(extractErrorMessage(e), "error");
+      }
+    }
+  };
+
+  const handleToggleInspector = () => {
+    const hasInspector = sidePanelItems.some((item) => item.kind === "inspector");
+    if (sidePanelOpen && hasInspector) {
+      setSidePanelOpen(false);
+    } else {
+      addToSidePanel({ id: "sp_inspector", kind: "inspector" });
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <TitleBar
+        tabs={tabs}
+        activeTabId={activeTabId}
+        sidebarOpen={sidebarOpen}
+        sidePanelOpen={sidePanelOpen}
+        focusMode={focusMode}
+        canGoBack={activeTab.historyIndex > 0}
+        canGoForward={activeTab.historyIndex < activeTab.history.length - 1}
+        onToggleSidebar={handleToggleSidebar}
+        onToggleSidePanel={handleToggleSidePanel}
+        onGoBack={goBack}
+        onGoForward={goForward}
+        onSelectTab={handleSelectTab}
+        onCloseTab={closeTab}
+        onNewTab={newTab}
+        onToggleFocusMode={toggleFocusMode}
+        onFocusComplete={handleFocusComplete}
+      />
+
+      <div className={`workspace-body ${!sidebarOpen || focusMode ? "sidebar-closed" : ""}`}>
+        {sidebarOpen && !focusMode && (
+          <>
+            <LeftSidebar
+              bootstrap={bootstrap}
+              currentRoute={currentRoute}
+              theme={theme}
+              focusMode={focusMode}
+              passphraseEnabled={securityStatus.passphraseEnabled}
+              onNavigate={navigate}
+              onSwitchSpace={handleSwitchSpace}
+              onOpenNewSpace={handleOpenNewSpace}
+              onQuickCreateType={handleInstantCreateType}
+              onOpenAddWeblink={handleOpenAddWeblink}
+              onOpenCommandPalette={handleOpenCommandPalette}
+              onJumpToday={jumpToday}
+              onOpenTypeStudio={handleOpenTypeStudio}
+              onCreateTag={handleCreateTag}
+              onTogglePinTag={handleTogglePinTag}
+              onCreateCollection={handleCreateCollection}
+              onToggleTheme={toggleThemeQuick}
+              onToggleFocusMode={toggleFocusMode}
+              onOpenSettings={handleOpenSettingsSidebar}
+              onOpenShortcuts={handleOpenShortcuts}
+              onLockVault={handleLockVault}
+            />
+            <div
+              className={`panel-resizer ${resizingPanel === "left" ? "dragging" : ""}`}
+              onMouseDown={() => setResizingPanel("left")}
+              title={t("app.resizeSidebar")}
+            />
+          </>
+        )}
+
+        <div className="main-sheet-frame">
+          <main className="main-canvas">
+          <ErrorBoundary
+            resetKey={`${activeSpaceId ?? ""}:${activeTabId}:${currentRoute.kind}:${"objectId" in currentRoute ? currentRoute.objectId : ""}`}
+            onGoHome={() => navigate({ kind: "home" })}
+          >
+          {currentRoute.kind === "home" && (
+            <HomeView
+              bootstrap={bootstrap}
+              homePrefs={homePrefs}
+              onChangeHomePrefs={handleChangeHomePrefs}
+              onNavigate={navigate}
+              onOpenObject={openObject}
+              onJumpToday={jumpToday}
+              onQuickCreate={() => setQuickCreateTypeId(null)}
+              onQuickCreateType={handleInstantCreateType}
+              onOpenTypeStudio={() => openSettings("object_types", "__new__")}
+              onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+              onToast={pushToast}
+            />
+          )}
+
+          {currentRoute.kind === "object" && (
+            <ObjectView
+              key={currentRoute.objectId}
+              objectId={currentRoute.objectId}
+              initialDetail={bootObjectDetail}
+              bootstrap={bootstrap}
+              passphraseEnabled={securityStatus.passphraseEnabled}
+              editorPrefs={editorPrefs}
+              typeUiConfigVersion={typeUiConfigVersion}
+              onTypeUiConfigChanged={() => setTypeUiConfigVersion((v) => v + 1)}
+              onDetailLoaded={syncActiveTabTitle}
+              onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+              onOpenObject={openObject}
+              onOpenType={(tid) => navigate({ kind: "object_type", typeId: tid })}
+              onOpenTypeSettings={(tid) => openSettings("object_types", tid)}
+              onOpenTag={(tid) => navigate({ kind: "tag", tagId: tid })}
+              onOpenLocalGraph={(oid) => navigate({ kind: "graph", centerObjectId: oid })}
+              onOpenInSidePanel={(oid) =>
+                addToSidePanel({ id: `sp_obj_${oid}`, kind: "object", objectId: oid })
+              }
+              onOpenAddWeblink={(initialUrl) => setAddWeblinkState({ open: true, initialUrl })}
+              onDuplicated={(newId) => openObject(newId)}
+              onDeleted={() => navigate({ kind: "home" })}
+              onToast={pushToast}
+            />
+          )}
+
+          <Suspense fallback={null}>
+          {currentRoute.kind === "object_type" && (() => {
+            const ot = bootstrap.objectTypes.find((t) => t.id === currentRoute.typeId);
+            if (!ot) return <div className="empty-state">{t("app.empty.objectTypeNotFound")}</div>;
+            return (
+              <DatabaseView
+                key={ot.id}
+                title={typePlural(ot)}
+                description={ot.description}
+                icon={ot.icon}
+                color={ot.color}
+                bootstrap={bootstrap}
+                filterTypeId={ot.id}
+                objectType={ot}
+                typeUiConfigVersion={typeUiConfigVersion}
+                initialViewMode={ot.slug === "book" || ot.slug === "weblink" ? "gallery" : "wall"}
+                onConfigureType={() => openSettings("object_types", ot.id)}
+                onCreateNew={() => handleInstantCreateType(ot)}
+                onOpenAddWeblink={() => setAddWeblinkState({ open: true })}
+                onCreateCollection={() => setSimpleModal("collection")}
+                onSaveAsQuery={() => navigate({ kind: "queries" })}
+                onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+                onOpenObject={openObject}
+                onToast={pushToast}
+              />
+            );
+          })()}
+
+          {currentRoute.kind === "tags" && (
+            <TagsView
+              bootstrap={bootstrap}
+              onOpenTag={(tid, opts) => navigate({ kind: "tag", tagId: tid }, opts)}
+              onCreateTag={(initialName) => setTagEditState({ initialName })}
+              onEditTag={(tg) => setTagEditState({ tag: tg })}
+              onMergeTag={(tg) => setTagMergeSource(tg)}
+              onDeleteTag={(tg) => setTagDeleteTarget(tg)}
+              onTogglePinTag={handleTogglePinTag}
+            />
+          )}
+
+          {currentRoute.kind === "tag" && (() => {
+            const tg = bootstrap.tags.find((t) => t.id === currentRoute.tagId);
+            if (!tg) return <div className="empty-state">{t("app.empty.tagNotFound")}</div>;
+            return (
+              <DatabaseView
+                key={tg.id}
+                title={`#${tg.name}`}
+                description={tg.description || t("app.tagDefaultDesc")}
+                icon="hash"
+                color={tg.color}
+                bootstrap={bootstrap}
+                filterTagId={tg.id}
+                tagItem={tg}
+                typeUiConfigVersion={typeUiConfigVersion}
+                initialViewMode="wall"
+                onBackToAllTags={() => navigate({ kind: "tags" })}
+                onTogglePinTag={handleTogglePinTag}
+                onEditTag={(item) => setTagEditState({ tag: item })}
+                onMergeTag={(item) => setTagMergeSource(item)}
+                onDeleteTag={(item) => setTagDeleteTarget(item)}
+                onOpenAddWeblink={() => setAddWeblinkState({ open: true })}
+                onCreateCollection={() => setSimpleModal("collection")}
+                onSaveAsQuery={() => navigate({ kind: "queries" })}
+                onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+                onOpenObject={openObject}
+                onToast={pushToast}
+              />
+            );
+          })()}
+
+          {currentRoute.kind === "collection" && (() => {
+            const col = bootstrap.collections.find((c) => c.id === currentRoute.collectionId);
+            if (!col) return <div className="empty-state">{t("app.empty.collectionNotFound")}</div>;
+            return (
+              <DatabaseView
+                key={col.id}
+                title={col.name}
+                description={col.description}
+                icon={col.icon}
+                color={col.color}
+                bootstrap={bootstrap}
+                filterCollectionId={col.id}
+                typeUiConfigVersion={typeUiConfigVersion}
+                initialViewMode="gallery"
+                onOpenAddWeblink={() => setAddWeblinkState({ open: true })}
+                onCreateCollection={() => setSimpleModal("collection")}
+                onSaveAsQuery={() => navigate({ kind: "queries" })}
+                onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+                onOpenObject={openObject}
+                onToast={pushToast}
+              />
+            );
+          })()}
+
+          {currentRoute.kind === "calendar" && (
+            <CalendarView
+              bootstrap={bootstrap}
+              initialDate={currentRoute.date}
+              initialView={currentRoute.view}
+              initialSubTab={currentRoute.subTab}
+              editorPrefs={editorPrefs}
+              onOpenObject={openObject}
+              onDailyDetailLoaded={(d) => setActiveObjectDetail(d)}
+              onOpenAddWeblink={(initialUrl) => setAddWeblinkState({ open: true, initialUrl })}
+              onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+              onToast={pushToast}
+            />
+          )}
+
+          {currentRoute.kind === "tasks" && (
+            <TasksView
+              bootstrap={bootstrap}
+              onOpenObject={openObject}
+              onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+              onToast={pushToast}
+            />
+          )}
+
+          {currentRoute.kind === "graph" && (
+            <GraphView
+              bootstrap={bootstrap}
+              centerObjectId={currentRoute.centerObjectId}
+              theme={isDarkTheme(theme) ? "dark" : "light"}
+              uiFontPreset={uiFontPreset}
+              onOpenObject={openObject}
+              onToast={pushToast}
+            />
+          )}
+
+          {currentRoute.kind === "queries" && (
+            <QueriesView
+              bootstrap={bootstrap}
+              initialQueryId={currentRoute.queryId}
+              onOpenObject={openObject}
+              onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+              onToast={pushToast}
+            />
+          )}
+
+          {currentRoute.kind === "trash" && (
+            <TrashView
+              bootstrap={bootstrap}
+              onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+              onToast={pushToast}
+            />
+          )}
+          </Suspense>
+          </ErrorBoundary>
+          </main>
+
+          {sidePanelOpen && !focusMode && (
+            <>
+              <div
+                className={`panel-resizer ${resizingPanel === "right" ? "dragging" : ""}`}
+                onMouseDown={() => setResizingPanel("right")}
+                title={t("app.resizeSidePanel")}
+              />
+              <Suspense fallback={null}>
+              <RightSidePanel
+                items={sidePanelItems}
+                activeObject={activeObjectDetail}
+                allTags={bootstrap.tags}
+                spaceId={bootstrap.activeSpace.id}
+                onCloseItem={(id) =>
+                  setSidePanelItems((prev) => {
+                    const next = prev.filter((x) => x.id !== id);
+                    if (next.length === 0) setSidePanelOpen(false);
+                    return next;
+                  })
+                }
+                onSwapWithMain={(objId) => {
+                  const prevMainId =
+                    currentRoute.kind === "object" ? currentRoute.objectId : null;
+                  openObject(objId);
+                  if (prevMainId && prevMainId !== objId) {
+                    setSidePanelItems((prev) =>
+                      prev.map((item) =>
+                        item.kind === "object" && item.objectId === objId
+                          ? { id: `sp_obj_${prevMainId}`, kind: "object", objectId: prevMainId }
+                          : item,
+                      ),
+                    );
+                  }
+                }}
+                onOpenObject={(id, inSide) => openObject(id, { sidePanel: inSide })}
+                onOpenTag={(tid) => navigate({ kind: "tag", tagId: tid })}
+                onAddInspector={() => addToSidePanel({ id: "sp_inspector", kind: "inspector" })}
+                onAddLocalGraph={(oid) =>
+                  addToSidePanel({ id: `sp_lg_${oid}`, kind: "local_graph", objectId: oid })
+                }
+              />
+              </Suspense>
+            </>
+          )}
+
+          {/* Capacities Right-Edge Utility Rail */}
+          {!focusMode && (
+            <div className="right-utility-rail" aria-label={t("app.rail.ariaLabel")}>
+              <button
+                className="icon-btn"
+                onClick={() => setCmdOpen(true)}
+                title={t("app.rail.search")}
+              >
+                <Search size={14} />
+              </button>
+              <button
+                className={`icon-btn ${sidePanelOpen && sidePanelItems.some((i) => i.kind === "inspector") ? "active" : ""}`}
+                onClick={handleToggleInspector}
+                title={t("app.rail.inspector")}
+              >
+                <ListTree size={14} />
+              </button>
+              <button
+                className={`icon-btn ${currentRoute.kind === "graph" ? "active" : ""}`}
+                onClick={() =>
+                  navigate(
+                    currentRoute.kind === "object"
+                      ? { kind: "graph", centerObjectId: currentRoute.objectId }
+                      : { kind: "graph" },
+                  )
+                }
+                title={currentRoute.kind === "object" ? t("app.rail.localGraph") : t("app.rail.graphView")}
+              >
+                <Network size={14} />
+              </button>
+              <button
+                className={`icon-btn ${sidePanelOpen ? "active" : ""}`}
+                onClick={handleToggleSidePanel}
+                title={t("app.rail.sidePanel")}
+              >
+                <PanelRight size={14} />
+              </button>
+              <div style={{ flex: 1 }} />
+              <button
+                className="icon-btn"
+                onClick={handleToggleLanguage}
+                title={t("app.rail.language")}
+              >
+                <Languages size={14} />
+              </button>
+              <button
+                className={`icon-btn ${focusMode ? "active" : ""}`}
+                onClick={toggleFocusMode}
+                title={t("app.rail.focus")}
+              >
+                <CircleDashed size={14} />
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Overlays & Modals */}
+      <Suspense fallback={null}>
+      {cmdOpen && (
+        <CommandPalette
+          bootstrap={bootstrap}
+          passphraseEnabled={securityStatus.passphraseEnabled}
+          onClose={() => setCmdOpen(false)}
+          onOpenObject={openObject}
+          onOpenType={(tid) => navigate({ kind: "object_type", typeId: tid })}
+          onOpenTag={(tid, opts) => navigate({ kind: "tag", tagId: tid }, opts)}
+          onOpenAddWeblink={(initialUrl) => setAddWeblinkState({ open: true, initialUrl })}
+          onCreateWithTitle={handleCreateWithTitle}
+          onAction={handlePaletteAction}
+        />
+      )}
+
+      {addWeblinkState.open && (
+        <AddWeblinkModal
+          bootstrap={bootstrap}
+          initialUrl={addWeblinkState.initialUrl}
+          onClose={() => setAddWeblinkState({ open: false })}
+          onCreated={(detail, openAfter) => {
+            if (openAfter) {
+              openObject(detail.object.id);
+            }
+          }}
+          onOpenExisting={(oid) => openObject(oid)}
+          onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+          onToast={pushToast}
+        />
+      )}
+
+      {quickCreateTypeId !== undefined && (
+        <QuickCreateModal
+          bootstrap={bootstrap}
+          defaultTypeId={quickCreateTypeId ?? undefined}
+          onClose={() => setQuickCreateTypeId(undefined)}
+          onCreated={(oid) => {
+            void refreshBootstrap(bootstrap.activeSpace.id);
+            openObject(oid);
+          }}
+          onSwitchToWeblink={(initialUrl) => {
+            setQuickCreateTypeId(undefined);
+            setAddWeblinkState({ open: true, initialUrl });
+          }}
+          onToast={pushToast}
+        />
+      )}
+
+      {simpleModal && (
+        <SimpleCreateModal
+          kind={simpleModal}
+          spaceId={bootstrap.activeSpace.id}
+          onClose={() => setSimpleModal(null)}
+          onCreated={(createdId) => {
+            if (simpleModal === "space" && createdId) {
+              setActiveSpaceId(createdId);
+              void refreshBootstrap(createdId);
+            } else {
+              void refreshBootstrap(bootstrap.activeSpace.id);
+            }
+          }}
+          onToast={pushToast}
+        />
+      )}
+
+      {settingsState.open && (
+        <SettingsModal
+          bootstrap={bootstrap}
+          initialSection={settingsState.section}
+          initialObjectTypeId={settingsState.objectTypeId}
+          theme={theme}
+          uiFontPreset={uiFontPreset}
+          fontPreset={fontPreset}
+          editorFontSize={editorFontSize}
+          editorPrefs={editorPrefs}
+          homePrefs={homePrefs}
+          securityStatus={securityStatus}
+          onChangeTheme={setTheme}
+          onChangeUiFontPreset={setUiFontPreset}
+          onChangeFontPreset={setFontPreset}
+          onChangeEditorFontSize={setEditorFontSize}
+          onChangeEditorPrefs={setEditorPrefs}
+          onChangeHomePrefs={handleChangeHomePrefs}
+          onTypeUiConfigChanged={() => setTypeUiConfigVersion((v) => v + 1)}
+          onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+          onSecurityUpdated={(s) => {
+            setSecurityStatus(s);
+            if (s.isLocked) {
+              clearSensitiveCaches();
+              dbSettingsReadyRef.current = false;
+              setBootstrap(null);
+              setBootObjectDetail(null);
+              setActiveObjectDetail(null);
+            }
+          }}
+          onVaultRestored={() => {
+            clearSensitiveCaches();
+            dbSettingsReadyRef.current = false;
+            initialRoutedRef.current = false;
+            void loadBootstrap(null);
+          }}
+          onOpenTagsView={() => navigate({ kind: "tags" })}
+          onClose={() => setSettingsState((s) => ({ ...s, open: false }))}
+          onToast={pushToast}
+        />
+      )}
+
+      {tagEditState && (
+        <TagEditModal
+          spaceId={bootstrap.activeSpace.id}
+          existingTags={bootstrap.tags}
+          tag={tagEditState.tag}
+          initialName={tagEditState.initialName}
+          onClose={() => setTagEditState(null)}
+          onSaved={() => {
+            void refreshBootstrap(bootstrap.activeSpace.id);
+          }}
+          onToast={pushToast}
+        />
+      )}
+
+      {tagMergeSource && (
+        <TagMergeModal
+          sourceTag={tagMergeSource}
+          allTags={bootstrap.tags}
+          onClose={() => setTagMergeSource(null)}
+          onMerged={handleTagMerged}
+          onToast={pushToast}
+        />
+      )}
+
+      {tagDeleteTarget && (
+        <TagDeleteModal
+          tag={tagDeleteTarget}
+          onClose={() => setTagDeleteTarget(null)}
+          onDeleted={handleTagDeleted}
+          onToast={pushToast}
+        />
+      )}
+
+      {shortcutsOpen && <ShortcutsModal onClose={() => setShortcutsOpen(false)} />}
+      </Suspense>
+
+      {/* Toasts */}
+      <div className="toast-container">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast ${t.kind}`}>
+            <span>{t.message}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};

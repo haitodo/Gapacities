@@ -1,0 +1,332 @@
+import { invoke } from "@tauri-apps/api/core";
+import { loadLanguage, translate, type Language } from "../i18n";
+import type {
+  AggregatedTask,
+  BackupSnapshotInfo,
+  BlockInput,
+  CalendarDayDetail,
+  CalendarDaySummary,
+  Collection,
+  GraphPayload,
+  ImportBundleReport,
+  MediaAssetPayload,
+  ObjectDetail,
+  ObjectRevision,
+  ObjectSummary,
+  ObjectTemplate,
+  ObjectType,
+  PropertyDefinition,
+  SavedQuery,
+  SearchHit,
+  SecurityStatus,
+  Space,
+  SpaceBootstrap,
+  SpaceDashboard,
+  Tag,
+  VaultHealthReport,
+  WeblinkMetadata,
+  WorkspaceBootPayload,
+} from "../types/models";
+
+export interface ApiErrorShape {
+  code?: string;
+  message: string;
+}
+
+export function extractErrorCode(err: unknown): string | undefined {
+  if (err && typeof err === "object" && "code" in err) {
+    return String((err as ApiErrorShape).code);
+  }
+  return undefined;
+}
+
+export function extractErrorMessage(err: unknown, lang?: Language): string {
+  if (typeof err === "string") return err;
+  if (err && typeof err === "object" && "message" in err) {
+    return String((err as ApiErrorShape).message);
+  }
+  return translate(lang ?? loadLanguage(), "common.unexpectedError");
+}
+
+export const api = {
+  // Startup Presentation, Theme & Single-Roundtrip Boot
+  presentWindow: () => invoke<void>("present_window"),
+  setWindowTheme: (theme: string) => invoke<void>("set_window_theme", { theme }),
+  bootWorkspace: (spaceId?: string | null) =>
+    invoke<WorkspaceBootPayload>("boot_workspace", { spaceId: spaceId ?? null }),
+
+  // Security & Session
+  getSecurityStatus: () => invoke<SecurityStatus>("get_security_status"),
+  enablePassphrase: (
+    passphrase: string,
+    autoLockMinutes: number,
+    protectionMode: "passphrase" | "two_factor" = "passphrase",
+  ) =>
+    invoke<SecurityStatus>("enable_passphrase", {
+      passphrase,
+      autoLockMinutes,
+      protectionMode,
+    }),
+  unlockVault: (passphrase: string) => invoke<SecurityStatus>("unlock_vault", { passphrase }),
+  lockVault: () => invoke<SecurityStatus>("lock_vault"),
+  disablePassphrase: (currentPassphrase: string) =>
+    invoke<SecurityStatus>("disable_passphrase", { currentPassphrase }),
+  updateAutoLockMinutes: (minutes: number) =>
+    invoke<SecurityStatus>("update_auto_lock_minutes", { minutes }),
+  changePassphrase: (
+    currentPassphrase: string,
+    newPassphrase: string,
+    autoLockMinutes: number,
+    protectionMode: "passphrase" | "two_factor" = "two_factor",
+  ) =>
+    invoke<SecurityStatus>("change_passphrase", {
+      currentPassphrase,
+      newPassphrase,
+      autoLockMinutes,
+      protectionMode,
+    }),
+  generateRecoveryKey: () => invoke<string>("generate_recovery_key"),
+  recoverVaultWithKey: (
+    recoveryKey: string,
+    newPassphrase?: string | null,
+    protectionMode?: "passphrase" | "two_factor" | null,
+  ) =>
+    invoke<SecurityStatus>("recover_vault_with_key", {
+      recoveryKey,
+      newPassphrase: newPassphrase ?? null,
+      protectionMode: protectionMode ?? null,
+    }),
+
+  // Encrypted DB-Backed App Settings & Per-Type UI Config
+  setAppSetting: (key: string, value: unknown) =>
+    invoke<void>("set_app_setting", { key, value }),
+  updateObjectTypeUiConfig: (typeId: string, uiConfig: Record<string, unknown>) =>
+    invoke<void>("update_object_type_ui_config", { typeId, uiConfig }),
+
+  // Bootstrap & Spaces
+  getBootstrap: (spaceId?: string | null) =>
+    invoke<SpaceBootstrap>("get_bootstrap", { spaceId: spaceId ?? null }),
+  getSpaceDashboard: (spaceId: string, todayOverride?: string | null) =>
+    invoke<SpaceDashboard>("get_space_dashboard", {
+      spaceId,
+      todayOverride: todayOverride ?? null,
+    }),
+  createSpace: (input: { name: string; icon: string; color: string; description: string }) =>
+    invoke<Space>("create_space", { input }),
+  updateSpace: (input: { id: string; name: string; icon: string; color: string; description: string }) =>
+    invoke<Space>("update_space", { input }),
+
+  // Object Types
+  upsertObjectType: (input: {
+    id?: string | null;
+    spaceId: string;
+    name: string;
+    pluralName: string;
+    description: string;
+    icon: string;
+    color: string;
+    defaultLayout: string;
+    propertiesSchema: PropertyDefinition[];
+    uiConfig?: Record<string, unknown> | null;
+  }) => invoke<ObjectType>("upsert_object_type", { input }),
+  deleteObjectType: (spaceId: string, typeId: string) =>
+    invoke<void>("delete_object_type", { spaceId, typeId }),
+
+  // Objects & Blocks
+  listObjects: (filter: {
+    spaceId: string;
+    typeId?: string | null;
+    tagId?: string | null;
+    collectionId?: string | null;
+    search?: string | null;
+    pinnedOnly?: boolean;
+    confidentialOnly?: boolean;
+    includeDeleted?: boolean;
+    sortBy?: string;
+    sortDir?: string;
+    limit?: number;
+    offset?: number;
+  }) => invoke<ObjectSummary[]>("list_objects", { filter }),
+
+  getObjectDetail: (objectId: string) =>
+    invoke<ObjectDetail>("get_object_detail", { objectId }),
+
+  createObject: (input: {
+    spaceId: string;
+    typeId: string;
+    title: string;
+    subtitle?: string;
+    icon?: string;
+    coverColor?: string;
+    coverMediaId?: string;
+    layout?: string;
+    dailyDate?: string;
+    properties?: Record<string, unknown>;
+    tagIds?: string[];
+    collectionIds?: string[];
+    initialBlocks?: BlockInput[];
+  }) => invoke<ObjectDetail>("create_object", { input }),
+
+  updateObjectMeta: (input: {
+    id: string;
+    expectedRevision?: number;
+    typeId?: string;
+    title?: string;
+    subtitle?: string;
+    icon?: string | null;
+    coverColor?: string | null;
+    coverMediaId?: string | null;
+    layout?: string;
+    wideMode?: boolean;
+    properties?: Record<string, unknown>;
+    pinned?: boolean;
+    tagIds?: string[];
+    collectionIds?: string[];
+  }) => invoke<ObjectDetail>("update_object_meta", { input }),
+
+  duplicateObject: (objectId: string) =>
+    invoke<ObjectDetail>("duplicate_object", { objectId }),
+
+  saveObjectBlocks: (objectId: string, blocks: BlockInput[], expectedRevision?: number) =>
+    invoke<ObjectDetail>("save_object_blocks", {
+      objectId,
+      blocks,
+      expectedRevision: expectedRevision ?? null,
+    }),
+
+  setObjectConfidential: (objectId: string, confidential: boolean) =>
+    invoke<ObjectDetail>("set_object_confidential", { objectId, confidential }),
+
+  softDeleteObject: (objectId: string) => invoke<void>("soft_delete_object", { objectId }),
+  restoreObject: (objectId: string) => invoke<void>("restore_object", { objectId }),
+  purgeObject: (objectId: string) => invoke<void>("purge_object", { objectId }),
+
+  // Object Revisions & Templates
+  listObjectRevisions: (objectId: string) =>
+    invoke<ObjectRevision[]>("list_object_revisions", { objectId }),
+  restoreObjectRevision: (objectId: string, revisionId: string) =>
+    invoke<ObjectDetail>("restore_object_revision", { objectId, revisionId }),
+  listTemplates: (spaceId: string, typeId?: string | null) =>
+    invoke<ObjectTemplate[]>("list_templates", { spaceId, typeId: typeId ?? null }),
+  upsertTemplate: (input: {
+    id?: string | null;
+    spaceId: string;
+    typeId: string;
+    name: string;
+    description: string;
+    icon: string;
+    defaultTitle: string;
+    subtitle: string;
+    properties: Record<string, unknown>;
+    blocks: BlockInput[];
+  }) => invoke<ObjectTemplate>("upsert_template", { input }),
+  deleteTemplate: (templateId: string) =>
+    invoke<void>("delete_template", { templateId }),
+  createObjectFromTemplate: (templateId: string, titleOverride?: string | null) =>
+    invoke<ObjectDetail>("create_object_from_template", {
+      templateId,
+      titleOverride: titleOverride ?? null,
+    }),
+
+  // Search
+  searchObjects: (spaceId: string, query: string, limit = 25) =>
+    invoke<SearchHit[]>("search_objects", { spaceId, query, limit }),
+
+  // Calendar & Daily Notes
+  getOrCreateDailyNote: (spaceId: string, date: string) =>
+    invoke<ObjectDetail>("get_or_create_daily_note", { spaceId, date }),
+  getCalendarRange: (spaceId: string, startDate: string, endDate: string) =>
+    invoke<CalendarDaySummary[]>("get_calendar_range", { spaceId, startDate, endDate }),
+  getCalendarDay: (spaceId: string, date: string) =>
+    invoke<CalendarDayDetail>("get_calendar_day", { spaceId, date }),
+
+  // Tasks
+  listTasks: (spaceId: string) => invoke<AggregatedTask[]>("list_tasks", { spaceId }),
+  toggleTask: (
+    source: string,
+    objectId: string,
+    blockId: string | null,
+    completed: boolean,
+  ) => invoke<void>("toggle_task", { source, objectId, blockId, completed }),
+
+  // Tags, Collections, Queries
+  createTag: (input: {
+    spaceId: string;
+    name: string;
+    color: string;
+    description: string;
+    pinned?: boolean;
+  }) => invoke<Tag>("create_tag", { input }),
+  updateTag: (input: {
+    id: string;
+    name?: string;
+    color?: string;
+    description?: string;
+    pinned?: boolean;
+  }) => invoke<Tag>("update_tag", { input }),
+  mergeTags: (input: { sourceTagId: string; targetTagId: string }) =>
+    invoke<Tag>("merge_tags", { input }),
+  deleteTag: (tagId: string) => invoke<void>("delete_tag", { tagId }),
+
+  createCollection: (input: {
+    spaceId: string;
+    typeId?: string | null;
+    name: string;
+    description: string;
+    icon: string;
+    color: string;
+  }) => invoke<Collection>("create_collection", { input }),
+  deleteCollection: (collectionId: string) => invoke<void>("delete_collection", { collectionId }),
+
+  upsertSavedQuery: (input: {
+    id?: string | null;
+    spaceId: string;
+    name: string;
+    description: string;
+    icon: string;
+    viewMode: string;
+    filterJson: Record<string, unknown>;
+  }) => invoke<SavedQuery>("upsert_saved_query", { input }),
+  deleteSavedQuery: (queryId: string) => invoke<void>("delete_saved_query", { queryId }),
+
+  // Graph
+  getGraph: (
+    spaceId: string,
+    centerObjectId: string | null,
+    includeTags: boolean,
+    includeDaily: boolean,
+  ) =>
+    invoke<GraphPayload>("get_graph", {
+      spaceId,
+      centerObjectId,
+      includeTags,
+      includeDaily,
+    }),
+
+  // Local Media (Zero-Base64 Binary IPC)
+  pickAndStoreImage: (spaceId: string) =>
+    invoke<MediaAssetPayload | null>("pick_and_store_image", { spaceId }),
+  getImageAsset: (mediaId: string) => invoke<MediaAssetPayload>("get_image_asset", { mediaId }),
+  getImageBinary: (mediaId: string) => invoke<ArrayBuffer>("get_image_binary", { mediaId }),
+  storeImageBytes: (spaceId: string, filename: string, bytesBase64: string) =>
+    invoke<MediaAssetPayload>("store_image_bytes", { spaceId, filename, bytesBase64 }),
+
+  // Weblink Metadata & Safe External URL
+  fetchUrlMetadata: (url: string) => invoke<WeblinkMetadata>("fetch_url_metadata", { url }),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
+
+  // Data Safety & Backups
+  getVaultHealth: () => invoke<VaultHealthReport>("get_vault_health"),
+  createSnapshot: (tag?: string) => invoke<BackupSnapshotInfo>("create_snapshot", { tag: tag ?? "manual" }),
+  listSnapshots: (verifyHashes = false) =>
+    invoke<BackupSnapshotInfo[]>("list_snapshots", { verifyHashes }),
+  restoreSnapshot: (filename: string) => invoke<void>("restore_snapshot", { filename }),
+  exportEncryptedBackupDialog: (passphrase: string) =>
+    invoke<string | null>("export_encrypted_backup_dialog", { passphrase }),
+  importEncryptedBackupDialog: (passphrase: string) =>
+    invoke<boolean>("import_encrypted_backup_dialog", { passphrase }),
+  exportMarkdownDialog: (spaceId: string) =>
+    invoke<number | null>("export_markdown_dialog", { spaceId }),
+  importMarkdownOrJsonDialog: (spaceId: string, mode: "file" | "folder" = "file") =>
+    invoke<ImportBundleReport | null>("import_markdown_or_json_dialog", { spaceId, mode }),
+};

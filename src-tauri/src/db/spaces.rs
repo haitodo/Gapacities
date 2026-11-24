@@ -1,0 +1,435 @@
+use std::collections::HashMap;
+
+use rusqlite::params;
+use serde_json::Value;
+
+use crate::error::{AppError, AppResult};
+use crate::models::*;
+use crate::security;
+
+use super::helpers::{map_object_type_row, new_id, now_iso, slugify};
+use super::search::delete_object_fts_conn;
+use super::Database;
+
+impl Database {
+    // ---------- Spaces ----------
+
+    pub fn list_spaces(&self) -> AppResult<Vec<Space>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, name, icon, color, description, created_at, updated_at
+             FROM spaces ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Space {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                icon: row.get(2)?,
+                color: row.get(3)?,
+                description: row.get(4)?,
+                created_at: row.get(5)?,
+                updated_at: row.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_space(&mut self, input: CreateSpaceInput) -> AppResult<Space> {
+        let name = security::validate_non_empty(&input.name, 80, "space name")?;
+        let color = security::validate_color(&input.color)?;
+        security::validate_text_len(&input.description, 400, "description")?;
+        let icon = security::validate_non_empty(&input.icon, 40, "icon")?;
+        let desc = input.description.trim().to_string();
+
+        let id = new_id();
+        let now = now_iso();
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> AppResult<()> {
+            self.conn.execute(
+                "INSERT INTO spaces (id, name, icon, color, description, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![id, name, icon, color, desc, now, now],
+            )?;
+            self.seed_default_object_types(&id)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.conn.execute_batch("COMMIT;")?,
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
+        Ok(Space {
+            id,
+            name,
+            icon,
+            color,
+            description: desc,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn update_space(&self, input: UpdateSpaceInput) -> AppResult<Space> {
+        let name = security::validate_non_empty(&input.name, 80, "space name")?;
+        let color = security::validate_color(&input.color)?;
+        security::validate_text_len(&input.description, 400, "description")?;
+        let icon = security::validate_non_empty(&input.icon, 40, "icon")?;
+        let desc = input.description.trim().to_string();
+        let now = now_iso();
+        let changed = self.conn.execute(
+            "UPDATE spaces SET name = ?1, icon = ?2, color = ?3, description = ?4, updated_at = ?5 WHERE id = ?6",
+            params![name, icon, color, desc, now, input.id],
+        )?;
+        if changed == 0 {
+            return Err(AppError::NotFound("space".into()));
+        }
+        let created_at: String = self.conn.query_row(
+            "SELECT created_at FROM spaces WHERE id = ?1",
+            params![input.id],
+            |r| r.get(0),
+        )?;
+        Ok(Space {
+            id: input.id,
+            name,
+            icon,
+            color,
+            description: desc,
+            created_at,
+            updated_at: now,
+        })
+    }
+
+    pub fn get_bootstrap(
+        &self,
+        space_id: Option<&str>,
+        dek: Option<&[u8; 32]>,
+    ) -> AppResult<SpaceBootstrap> {
+        let spaces = self.list_spaces()?;
+        let active_space = if let Some(sid) = space_id {
+            spaces
+                .iter()
+                .find(|s| s.id == sid)
+                .cloned()
+                .ok_or_else(|| AppError::NotFound("space".into()))?
+        } else {
+            spaces
+                .first()
+                .cloned()
+                .ok_or_else(|| AppError::NotFound("space".into()))?
+        };
+
+        let sid = &active_space.id;
+        let object_types = self.list_object_types(sid)?;
+        let tags = self.list_tags(sid)?;
+        let collections = self.list_collections(sid)?;
+        let pinned_objects = self.list_objects(
+            ListObjectsFilter {
+                space_id: sid.clone(),
+                type_id: None,
+                tag_id: None,
+                collection_id: None,
+                search: None,
+                pinned_only: Some(true),
+                confidential_only: None,
+                include_deleted: Some(false),
+                sort_by: Some("updated_at".into()),
+                sort_dir: Some("desc".into()),
+                limit: Some(50),
+                offset: None,
+            },
+            dek,
+        )?;
+        let recent_objects = self.list_objects(
+            ListObjectsFilter {
+                space_id: sid.clone(),
+                type_id: None,
+                tag_id: None,
+                collection_id: None,
+                search: None,
+                pinned_only: None,
+                confidential_only: None,
+                include_deleted: Some(false),
+                sort_by: Some("updated_at".into()),
+                sort_dir: Some("desc".into()),
+                limit: Some(12),
+                offset: None,
+            },
+            dek,
+        )?;
+        let saved_queries = self.list_saved_queries(sid)?;
+        let trash_count: i64 = self
+            .conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM objects WHERE space_id = ?1 AND deleted_at IS NOT NULL",
+            )?
+            .query_row(params![sid], |r| r.get(0))?;
+        let app_settings = self.get_all_app_settings()?;
+
+        Ok(SpaceBootstrap {
+            spaces,
+            active_space,
+            object_types,
+            tags,
+            collections,
+            pinned_objects,
+            recent_objects,
+            saved_queries,
+            trash_count,
+            app_settings,
+        })
+    }
+
+    // ---------- Encrypted App Settings (stored inside vault.db) ----------
+
+    pub fn get_all_app_settings(&self) -> AppResult<HashMap<String, Value>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT key, value_json FROM app_settings")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (k, raw) = r?;
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                out.insert(k, v);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_app_setting(&self, key: &str, value: Value) -> AppResult<()> {
+        let clean_key = security::validate_non_empty(key, 64, "setting key")?;
+        if !clean_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+        {
+            return Err(AppError::Validation("Invalid setting key characters".into()));
+        }
+        let encoded = serde_json::to_string(&value)?;
+        if encoded.len() > 256 * 1024 {
+            return Err(AppError::Validation("Setting value exceeds size limit".into()));
+        }
+        let now = now_iso();
+        self.conn.prepare_cached(
+            "INSERT INTO app_settings (key, value_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        )?
+        .execute(params![clean_key, encoded, now])?;
+        Ok(())
+    }
+
+    // ---------- Object Types ----------
+
+    pub fn list_object_types(&self, space_id: &str) -> AppResult<Vec<ObjectType>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT ot.id, ot.space_id, ot.slug, ot.name, ot.plural_name, ot.description,
+                    ot.icon, ot.color, ot.default_layout, ot.is_builtin, ot.sort_order,
+                    ot.properties_schema, ot.ui_config_json, COALESCE(oc.cnt, 0) AS cnt
+             FROM object_types ot
+             LEFT JOIN (
+                 SELECT type_id, COUNT(*) AS cnt
+                 FROM objects
+                 WHERE space_id = ?1 AND deleted_at IS NULL
+                 GROUP BY type_id
+             ) oc ON oc.type_id = ot.id
+             WHERE ot.space_id = ?1
+             ORDER BY ot.sort_order ASC, ot.name ASC",
+        )?;
+        let rows = stmt.query_map(params![space_id], map_object_type_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_object_type_ui_config(&self, type_id: &str, ui_config: Value) -> AppResult<()> {
+        if !ui_config.is_object() {
+            return Err(AppError::Validation("uiConfig must be a JSON object".into()));
+        }
+        let ui_json = serde_json::to_string(&ui_config)?;
+        if ui_json.len() > 16 * 1024 {
+            return Err(AppError::Validation("uiConfig exceeds size limit".into()));
+        }
+        let now = now_iso();
+        let changed = self.conn.prepare_cached(
+            "UPDATE object_types SET ui_config_json = ?1, updated_at = ?2 WHERE id = ?3",
+        )?
+        .execute(params![ui_json, now, type_id])?;
+        if changed == 0 {
+            return Err(AppError::NotFound("object type".into()));
+        }
+        Ok(())
+    }
+
+    pub fn upsert_object_type(&self, input: UpsertObjectTypeInput) -> AppResult<ObjectType> {
+        let name = security::validate_non_empty(&input.name, 60, "object type name")?;
+        let plural = security::validate_non_empty(&input.plural_name, 60, "plural name")?;
+        let color = security::validate_color(&input.color)?;
+        let layout = security::validate_layout(&input.default_layout)?;
+        let icon = security::validate_non_empty(&input.icon, 40, "icon")?;
+        security::validate_text_len(&input.description, 400, "description")?;
+        let schema_json = serde_json::to_string(&input.properties_schema)?;
+        let ui_config_json = match input.ui_config {
+            Some(ref v) if v.is_object() => Some(serde_json::to_string(v)?),
+            _ => None,
+        };
+        let now = now_iso();
+
+        let id = if let Some(existing_id) = input.id {
+            let changed = if let Some(ref ui_json) = ui_config_json {
+                self.conn.execute(
+                    "UPDATE object_types
+                     SET name = ?1, plural_name = ?2, description = ?3, icon = ?4, color = ?5,
+                         default_layout = ?6, properties_schema = ?7, ui_config_json = ?8, updated_at = ?9
+                     WHERE id = ?10 AND space_id = ?11",
+                    params![
+                        name,
+                        plural,
+                        input.description.trim(),
+                        icon,
+                        color,
+                        layout,
+                        schema_json,
+                        ui_json,
+                        now,
+                        existing_id,
+                        input.space_id
+                    ],
+                )?
+            } else {
+                self.conn.execute(
+                    "UPDATE object_types
+                     SET name = ?1, plural_name = ?2, description = ?3, icon = ?4, color = ?5,
+                         default_layout = ?6, properties_schema = ?7, updated_at = ?8
+                     WHERE id = ?9 AND space_id = ?10",
+                    params![
+                        name,
+                        plural,
+                        input.description.trim(),
+                        icon,
+                        color,
+                        layout,
+                        schema_json,
+                        now,
+                        existing_id,
+                        input.space_id
+                    ],
+                )?
+            };
+            if changed == 0 {
+                return Err(AppError::NotFound("object type".into()));
+            }
+            existing_id
+        } else {
+            let new_type_id = new_id();
+            let slug = format!(
+                "{}_{}",
+                slugify(&name),
+                &new_type_id[new_type_id.len().saturating_sub(6)..]
+            );
+            let max_order: i64 = self.conn.query_row(
+                "SELECT COALESCE(MAX(sort_order), 10) FROM object_types WHERE space_id = ?1",
+                params![input.space_id],
+                |r| r.get(0),
+            )?;
+            self.conn.execute(
+                "INSERT INTO object_types
+                 (id, space_id, slug, name, plural_name, description, icon, color, default_layout, is_builtin, sort_order, properties_schema, ui_config_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    new_type_id,
+                    input.space_id,
+                    slug,
+                    name,
+                    plural,
+                    input.description.trim(),
+                    icon,
+                    color,
+                    layout,
+                    max_order + 1,
+                    schema_json,
+                    ui_config_json.as_deref().unwrap_or("{}"),
+                    now,
+                    now
+                ],
+            )?;
+            new_type_id
+        };
+
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT ot.id, ot.space_id, ot.slug, ot.name, ot.plural_name, ot.description,
+                    ot.icon, ot.color, ot.default_layout, ot.is_builtin, ot.sort_order,
+                    ot.properties_schema, ot.ui_config_json,
+                    (SELECT COUNT(*) FROM objects o WHERE o.space_id = ot.space_id AND o.type_id = ot.id AND o.deleted_at IS NULL) AS cnt
+             FROM object_types ot
+             WHERE ot.id = ?1 AND ot.space_id = ?2",
+        )?;
+        Ok(stmt.query_row(params![id, input.space_id], map_object_type_row)?)
+    }
+
+    pub fn delete_object_type(&mut self, space_id: &str, type_id: &str) -> AppResult<()> {
+        let (slug, is_builtin): (String, i64) = self
+            .conn
+            .query_row(
+                "SELECT slug, is_builtin FROM object_types WHERE id = ?1 AND space_id = ?2",
+                params![type_id, space_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| AppError::NotFound("object type".into()))?;
+
+        if is_builtin != 0 || matches!(slug.as_str(), "daily_note" | "page" | "weblink" | "task") {
+            return Err(AppError::Validation(
+                "基本 Object Type（Daily Note / Page / Weblink / Task）は削除できません。".into(),
+            ));
+        }
+
+        // Reassign any existing objects of this type to Page (or soft-delete if Page missing) so no data is lost silently
+        let fallback_page_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM object_types WHERE space_id = ?1 AND slug = 'page' LIMIT 1",
+                params![space_id],
+                |r| r.get(0),
+            )
+            .ok();
+
+        let tx = self.conn.transaction()?;
+        if let Some(pid) = fallback_page_id {
+            tx.execute(
+                "UPDATE objects SET type_id = ?1, updated_at = ?2 WHERE type_id = ?3 AND space_id = ?4",
+                params![pid, now_iso(), type_id, space_id],
+            )?;
+        } else {
+            let doomed_ids: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM objects WHERE type_id = ?1 AND space_id = ?2",
+                )?;
+                stmt.query_map(params![type_id, space_id], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for oid in &doomed_ids {
+                delete_object_fts_conn(&tx, oid)?;
+            }
+            tx.execute(
+                "DELETE FROM objects WHERE type_id = ?1 AND space_id = ?2",
+                params![type_id, space_id],
+            )?;
+        }
+        tx.execute(
+            "UPDATE collections SET type_id = NULL WHERE type_id = ?1 AND space_id = ?2",
+            params![type_id, space_id],
+        )?;
+        tx.execute(
+            "DELETE FROM object_types WHERE id = ?1 AND space_id = ?2",
+            params![type_id, space_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
