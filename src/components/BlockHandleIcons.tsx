@@ -1,5 +1,4 @@
-import React, { useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import React from "react";
 
 interface SvgIconProps {
   size?: number;
@@ -142,71 +141,3 @@ export const CapacitiesBackspaceIcon: React.FC<SvgIconProps> = ({ size = 14, cla
     <path d="M7.6 6.2 11 9.6M11 6.2 7.6 9.6" />
   </svg>
 );
-
-export interface HandleTooltipData {
-  anchorRect: DOMRect;
-  line1Strong: string;
-  line1Rest: string;
-  line2Strong: string;
-  line2Rest: string;
-}
-
-/**
- * Capacities-style two-line dark floating tooltip anchored to the left of the
- * hovered block handle icon (auto-flips above when near the left viewport edge).
- */
-export const BlockHandleTooltip: React.FC<{ data: HandleTooltipData | null }> = ({ data }) => {
-  const tipRef = useRef<HTMLDivElement | null>(null);
-  const [pos, setPos] = useState<{ left: number; top: number; ready: boolean }>({
-    left: 0,
-    top: 0,
-    ready: false,
-  });
-
-  useLayoutEffect(() => {
-    if (!data || !tipRef.current) return;
-    const tipRect = tipRef.current.getBoundingClientRect();
-    const gap = 8;
-    const margin = 8;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-
-    let left = data.anchorRect.left - tipRect.width - gap;
-    let top = data.anchorRect.top + data.anchorRect.height / 2 - tipRect.height / 2;
-
-    if (left < margin) {
-      // Not enough room to the left: place cleanly above the handle
-      left = Math.max(margin, Math.min(vw - tipRect.width - margin, data.anchorRect.left));
-      top = data.anchorRect.top - tipRect.height - gap;
-      if (top < margin) {
-        top = data.anchorRect.bottom + gap;
-      }
-    }
-
-    top = Math.max(margin, Math.min(vh - tipRect.height - margin, top));
-    setPos({ left: Math.round(left), top: Math.round(top), ready: true });
-  }, [data]);
-
-  if (!data || typeof document === "undefined") return null;
-
-  return createPortal(
-    <div
-      ref={tipRef}
-      className="block-handle-tooltip"
-      role="tooltip"
-      style={{
-        left: pos.left,
-        top: pos.top,
-        visibility: pos.ready ? "visible" : "hidden",
-      }}
-    >
-      <div className="block-handle-tooltip-line">
-        <strong>{data.line1Strong}</strong> {data.line1Rest}
-      </div>
-      <div className="block-handle-tooltip-line">
-        <strong>{data.line2Strong}</strong> {data.line2Rest}
-      </div>
-    </div>,
-    document.body,
-  );
-};

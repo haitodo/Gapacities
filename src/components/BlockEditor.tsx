@@ -54,10 +54,8 @@ import type {
 } from "../types/models";
 import { BlockContextMenu, type BlockWidthMode } from "./BlockContextMenu";
 import {
-  BlockHandleTooltip,
   CapacitiesPlusIcon,
   CapacitiesSixDotsIcon,
-  type HandleTooltipData,
 } from "./BlockHandleIcons";
 import { BlockSelectionBar } from "./BlockSelectionBar";
 import { CURATED_COLORS, StudioIcon } from "./Icon";
@@ -796,7 +794,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
     const [blockMenu, setBlockMenu] = useState<null | { blockId: string; anchorEl: HTMLElement }>(null);
     const [dragState, setDragState] = useState<BlockDragState | null>(null);
-    const [hoveredHandle, setHoveredHandle] = useState<HandleTooltipData | null>(null);
     const [isTypingInEditor, setIsTypingInEditor] = useState<boolean>(false);
 
     // Smart URL paste banner (Capacities signature!)
@@ -1049,14 +1046,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       };
     }, [flushPending]);
 
-    // Dismiss handle hover tooltip on scroll so it never lingers detached
-    useEffect(() => {
-      if (!hoveredHandle) return;
-      const clearTip = () => setHoveredHandle(null);
-      window.addEventListener("scroll", clearTip, true);
-      return () => window.removeEventListener("scroll", clearTip, true);
-    }, [hoveredHandle]);
-
     // Clear block selection when clicking outside blocks, handles, menu, and bottom action bar
     useEffect(() => {
       if (selectedIds.size === 0) return;
@@ -1098,7 +1087,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       setPopover(null);
       setBlockMenu(null);
       setDragState(null);
-      setHoveredHandle(null);
       setIsTypingInEditor(false);
       setUrlPastePrompt(null);
     }, [objectId]);
@@ -1373,7 +1361,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
 
     const handleContentChange = (blockId: string, val: string, fromCompositionEnd = false) => {
       setIsTypingInEditor(true);
-      setHoveredHandle(null);
       setTextSelection((cur) => (cur?.blockId === blockId ? null : cur));
       if (urlPastePrompt && urlPastePrompt.blockId === blockId && !val.includes(urlPastePrompt.url)) {
         setUrlPastePrompt(null);
@@ -1807,7 +1794,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     const insertAdjacentBlock = useCallback(
       (blockId: string, position: "above" | "below") => {
         const nid = makeClientId();
-        setHoveredHandle(null);
         setBlockMenu(null);
         setSelectedIds(new Set());
         commitBlocks((prev) => {
@@ -2081,7 +2067,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
 
     const openMenuForBlockHandle = useCallback(
       (blockId: string, anchorEl: HTMLElement, opts?: { shiftKey?: boolean; ctrlKey?: boolean }) => {
-        setHoveredHandle(null);
         setPopover(null);
         setTextSelection(null);
 
@@ -2154,7 +2139,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
 
         // Tear down any stray prior session defensively
         dragCleanupRef.current?.();
-        setHoveredHandle(null);
 
         const anchorEl = e.currentTarget;
         const startX = e.clientX;
@@ -2292,7 +2276,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             setTextSelection(null);
             setPopover(null);
             setBlockMenu(null);
-            setHoveredHandle(null);
             const activeEl = document.activeElement;
             if (activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement) {
               activeEl.blur();
@@ -3227,9 +3210,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             document.body,
           )}
 
-        {/* Authentic Capacities Left-Handle Hover Tooltip */}
-        <BlockHandleTooltip data={dragState || blockMenu ? null : hoveredHandle} />
-
         {/* Authentic Capacities Block Context Menu (viewport-fixed portal with flyout submenus) */}
         {blockMenu && activeMenuPrimaryBlock && menuTargetBlocks.length > 0 && (
           <BlockContextMenu
@@ -3366,17 +3346,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
                     e.preventDefault();
                     e.stopPropagation();
                   }}
-                  onMouseEnter={(e) => {
-                    if (dragState || blockMenu) return;
-                    setHoveredHandle({
-                      anchorRect: e.currentTarget.getBoundingClientRect(),
-                      line1Strong: t("editor.tooltip.plusClickAction"),
-                      line1Rest: t("editor.tooltip.plusClickRest"),
-                      line2Strong: t("editor.tooltip.plusShiftAction"),
-                      line2Rest: t("editor.tooltip.plusShiftRest"),
-                    });
-                  }}
-                  onMouseLeave={() => setHoveredHandle(null)}
                   onClick={(e) => {
                     e.stopPropagation();
                     insertAdjacentBlock(block.id, e.shiftKey ? "above" : "below");
@@ -3394,17 +3363,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
                   aria-label={t("editor.dragOrMenu")}
                   aria-haspopup="menu"
                   aria-expanded={isMenuOpen}
-                  onMouseEnter={(e) => {
-                    if (dragState || blockMenu) return;
-                    setHoveredHandle({
-                      anchorRect: e.currentTarget.getBoundingClientRect(),
-                      line1Strong: t("editor.tooltip.gripDragAction"),
-                      line1Rest: t("editor.tooltip.gripDragRest"),
-                      line2Strong: t("editor.tooltip.gripClickAction"),
-                      line2Rest: t("editor.tooltip.gripClickRest"),
-                    });
-                  }}
-                  onMouseLeave={() => setHoveredHandle(null)}
                   onPointerDown={(e) => handleGripPointerDown(block.id, e)}
                   onClick={(e) => e.stopPropagation()}
                   onKeyDown={(e) => {
