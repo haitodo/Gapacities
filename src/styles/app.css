@@ -1186,14 +1186,33 @@
   transition: background var(--transition-fast), opacity var(--transition-fast);
 }
 
+/* Extend hover hit-area across the left gutter so gliding along the +/drag X-column reveals handles directly */
+.block-row::before {
+  content: "";
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  right: 100%;
+  width: 48px;
+}
+
 .block-row.block-type-heading1 {
   margin-top: 14px;
+}
+.block-row.block-type-heading1::before {
+  top: -14px;
 }
 .block-row.block-type-heading2 {
   margin-top: 10px;
 }
+.block-row.block-type-heading2::before {
+  top: -10px;
+}
 .block-row.block-type-heading3 {
   margin-top: 6px;
+}
+.block-row.block-type-heading3::before {
+  top: -6px;
 }
 
 .block-row.block-flash {
@@ -1225,6 +1244,10 @@
 .block-editor.is-dragging .block-controls {
   opacity: 0 !important;
   pointer-events: none !important;
+}
+
+.block-editor.is-dragging .block-row::before {
+  pointer-events: none;
 }
 
 .block-row.selected {
@@ -1262,7 +1285,7 @@
   gap: 1px;
   padding-right: 4px;
   opacity: 0;
-  pointer-events: none;
+  pointer-events: auto;
   transition: opacity 100ms linear;
   z-index: 6;
 }
