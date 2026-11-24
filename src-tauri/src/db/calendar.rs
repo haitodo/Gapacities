@@ -11,7 +11,7 @@ use crate::security;
 use super::helpers::{
     compute_streaks, decrypt_field_if_encrypted, decrypt_field_or_placeholder,
     encrypt_field_if_conf, finalize_object_summary, format_daily_title, iso_to_local_ymd,
-    local_today_ymd, map_raw_object_summary, now_iso, pick_rediscover_index, strip_mention_markup,
+    local_today_ymd, map_raw_object_summary, now_iso, pick_rediscover_index, strip_inline_markdown,
     sub_one_month_clamped,
 };
 use super::Database;
@@ -929,7 +929,7 @@ impl Database {
                     .and_then(|v| v.as_str())
                     .unwrap_or("medium")
                     .to_lowercase();
-                let clean = strip_mention_markup(&content);
+                let clean = strip_inline_markdown(&content);
                 if clean.trim().is_empty() {
                     continue;
                 }

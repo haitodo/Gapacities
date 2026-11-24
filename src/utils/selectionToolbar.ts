@@ -193,6 +193,60 @@ export function measureTextareaSelectionRects(
 }
 
 /**
+ * Measures the exact viewport client rects for the current native DOM text selection
+ * inside a ProseMirror WYSIWYG editor, falling back cleanly to ProseMirror `coordsAtPos`.
+ */
+export function measureDomSelectionRects(
+  editorRoot: HTMLElement | null,
+  fallbackCoords?: { from: { left: number; right: number; top: number; bottom: number }; to: { left: number; right: number; top: number; bottom: number } } | null,
+): ViewportRect[] {
+  if (typeof window !== "undefined") {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
+      const range = sel.getRangeAt(0);
+      if (!editorRoot || editorRoot.contains(range.commonAncestorContainer)) {
+        const rawRects = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
+        if (rawRects.length > 0) {
+          return rawRects
+            .map((r) => ({
+              left: r.left,
+              top: r.top,
+              right: r.right,
+              bottom: r.bottom,
+            }))
+            .sort((a, b) => a.top - b.top || a.left - b.left);
+        }
+        const bounding = range.getBoundingClientRect();
+        if (bounding.width > 0 && bounding.height > 0) {
+          return [
+            {
+              left: bounding.left,
+              top: bounding.top,
+              right: bounding.right,
+              bottom: bounding.bottom,
+            },
+          ];
+        }
+      }
+    }
+  }
+
+  if (fallbackCoords) {
+    const { from, to } = fallbackCoords;
+    return [
+      {
+        left: Math.min(from.left, to.left),
+        top: Math.min(from.top, to.top),
+        right: Math.max(from.right, to.right),
+        bottom: Math.max(from.bottom, to.bottom),
+      },
+    ];
+  }
+
+  return [];
+}
+
+/**
  * Pure Capacities-style floating toolbar coordinate solver:
  * - Centered horizontally over the visible selection bounding box.
  * - Placed directly above line 1 of the selection (8px gap) by default.

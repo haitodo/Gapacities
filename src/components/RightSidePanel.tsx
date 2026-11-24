@@ -16,6 +16,7 @@ import { enqueueObjectSave, notifyObjectUpdated, subscribeObjectUpdated } from "
 import { StudioIcon } from "./Icon";
 import { MediaImage } from "./MediaImage";
 import { getTagBadgeStyle, getTypeBadgeStyle } from "../utils/palette";
+import { stripInlineFormattingToPlainText } from "../editor/serializer";
 
 interface RightSidePanelProps {
   items: SidePanelItem[];
@@ -41,7 +42,7 @@ function renderSidePanelText(
   let m: RegExpExecArray | null;
   let key = 0;
   while ((m = re.exec(text)) !== null) {
-    if (m.index > last) parts.push(text.slice(last, m.index));
+    if (m.index > last) parts.push(stripInlineFormattingToPlainText(text.slice(last, m.index)));
     const targetId = m[1];
     const label = m[2];
     parts.push(
@@ -58,7 +59,7 @@ function renderSidePanelText(
     );
     last = m.index + m[0].length;
   }
-  if (last < text.length) parts.push(text.slice(last));
+  if (last < text.length) parts.push(stripInlineFormattingToPlainText(text.slice(last)));
   return parts;
 }
 
@@ -517,7 +518,7 @@ export const RightSidePanel: React.FC<RightSidePanelProps> = ({
                                 }}
                                 onClick={() => scrollToHeading(h.id)}
                               >
-                                {h.content.replace(/@\[\[[^|\]]+\|([^\]]+)\]\]/g, "@$1")}
+                                {stripInlineFormattingToPlainText(h.content)}
                               </button>
                             ))}
                           </div>

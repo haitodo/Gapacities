@@ -11,7 +11,7 @@ mod taxonomy;
 pub use helpers::{
     decrypt_field_if_encrypted, decrypt_field_or_placeholder, encrypt_field_if_conf,
     extract_mention_ids, format_daily_title, local_today_ymd, new_id, now_iso,
-    rekey_confidential_db_conn, strip_mention_markup,
+    rekey_confidential_db_conn, strip_inline_markdown, strip_mention_markup,
 };
 pub use search::{normalize_search_text, rebuild_object_fts_conn, to_unigram_hex};
 pub use taxonomy::replace_inline_tag_tokens;

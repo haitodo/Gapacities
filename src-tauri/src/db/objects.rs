@@ -12,7 +12,7 @@ use crate::security;
 use super::helpers::{
     count_words_bilingual, decrypt_field_if_encrypted, decrypt_field_or_placeholder,
     encrypt_field_if_conf, finalize_object_summary, load_blocks_conn, local_today_ymd,
-    map_raw_object_summary, new_id, now_iso, prepare_blocks_payload, strip_mention_markup,
+    map_raw_object_summary, new_id, now_iso, prepare_blocks_payload, strip_inline_markdown,
     sync_object_links_conn, truncate_snippet,
 };
 use super::media::gc_orphaned_media_assets_conn;
@@ -434,13 +434,13 @@ impl Database {
         let mut plain_texts: Vec<String> = Vec::with_capacity(current_blocks.len());
         let mut fts_parts: Vec<String> = Vec::with_capacity(current_blocks.len());
         for b in &current_blocks {
-            let stripped = strip_mention_markup(&b.content);
+            let stripped = strip_inline_markdown(&b.content);
             if !b.content.trim().is_empty() {
                 plain_texts.push(stripped.clone());
             }
             let mut fts_line = stripped;
             if let Some(d) = b.props.get("details").and_then(|v| v.as_str()) {
-                let sd = strip_mention_markup(d);
+                let sd = strip_inline_markdown(d);
                 if !d.trim().is_empty() {
                     plain_texts.push(sd.clone());
                 }
@@ -585,7 +585,7 @@ impl Database {
                     let parsed: Vec<BlockInput> = serde_json::from_str(&rb).unwrap_or_default();
                     let preview: String = parsed
                         .iter()
-                        .map(|b| strip_mention_markup(&b.content))
+                        .map(|b| strip_inline_markdown(&b.content))
                         .filter(|s| !s.trim().is_empty())
                         .collect::<Vec<_>>()
                         .join(" ");
@@ -733,7 +733,7 @@ impl Database {
             } else {
                 let preview: String = existing_blocks
                     .iter()
-                    .map(|b| strip_mention_markup(&b.content))
+                    .map(|b| strip_inline_markdown(&b.content))
                     .filter(|s| !s.trim().is_empty())
                     .collect::<Vec<_>>()
                     .join(" ");

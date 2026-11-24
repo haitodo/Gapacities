@@ -50,13 +50,13 @@ pub(super) fn prepare_blocks_payload(
         let bid = b.id.filter(|s| !s.trim().is_empty()).unwrap_or_else(new_id);
         let props_plain = serde_json::to_string(&b.props)?;
 
-        let stripped = strip_mention_markup(&b.content);
+        let stripped = strip_inline_markdown(&b.content);
         if !b.content.trim().is_empty() {
             plain_texts.push(stripped.clone());
         }
         let mut fts_line = stripped.clone();
         if let Some(details) = b.props.get("details").and_then(|v| v.as_str()) {
-            let sd = strip_mention_markup(details);
+            let sd = strip_inline_markdown(details);
             if !details.trim().is_empty() {
                 plain_texts.push(sd.clone());
             }
@@ -629,6 +629,98 @@ pub fn strip_mention_markup(text: &str) -> String {
     out
 }
 
+fn strip_paired_delimiter(input: &str, delim: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find(delim) {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + delim.len()..];
+        if let Some(close) = after_open.find(delim) {
+            let inner = &after_open[..close];
+            if !inner.is_empty() && !inner.contains('\n') {
+                out.push_str(inner);
+                rest = &after_open[close + delim.len()..];
+                continue;
+            }
+        }
+        out.push_str(delim);
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open_br) = rest.find('[') {
+        out.push_str(&rest[..open_br]);
+        let after_br = &rest[open_br + 1..];
+        if let Some(mid) = after_br.find("](") {
+            let label = &after_br[..mid];
+            let after_mid = &after_br[mid + 2..];
+            if (after_mid.starts_with("http://") || after_mid.starts_with("https://"))
+                && let Some(close_paren) = after_mid.find(')')
+            {
+                let url = &after_mid[..close_paren];
+                if !label.contains('\n') && !url.contains(char::is_whitespace) {
+                    out.push_str(label);
+                    rest = &after_mid[close_paren + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('[');
+        rest = after_br;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_asymmetric_pair(input: &str, open_delim: &str, close_delim: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find(open_delim) {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + open_delim.len()..];
+        if let Some(close) = after_open.find(close_delim) {
+            let inner = &after_open[..close];
+            if !inner.is_empty() && !inner.contains('\n') {
+                out.push_str(inner);
+                rest = &after_open[close + close_delim.len()..];
+                continue;
+            }
+        }
+        out.push_str(open_delim);
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Strips inline mention syntax AND inline Markdown formatting (`**`, `*`, `~~`, `==`, `` ` ``, `<u>`, `[label](url)`)
+/// for clean excerpts, FTS5 search bodies, Tasks Hub display text, and word counts.
+pub fn strip_inline_markdown(text: &str) -> String {
+    let mut out = strip_mention_markup(text);
+    out = strip_markdown_links(&out);
+    out = out.replace("<u>", "").replace("</u>", "").replace("<U>", "").replace("</U>", "");
+    out = strip_asymmetric_pair(&out, "`` ", " ``");
+    out = strip_paired_delimiter(&out, "``");
+    out = strip_paired_delimiter(&out, "`");
+    for _ in 0..3 {
+        let next = strip_paired_delimiter(&out, "***");
+        let next = strip_paired_delimiter(&next, "**");
+        let next = strip_paired_delimiter(&next, "~~");
+        let next = strip_paired_delimiter(&next, "==");
+        let next = strip_paired_delimiter(&next, "*");
+        if next == out {
+            break;
+        }
+        out = next;
+    }
+    out
+}
+
 pub(super) fn truncate_snippet(text: &str, max_chars: usize) -> String {
     let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = cleaned.chars();
@@ -777,4 +869,23 @@ pub fn rekey_confidential_db_conn(
 
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_inline_markdown;
+
+    #[test]
+    fn strip_inline_markdown_cleans_rich_syntax_and_keeps_plain_operators() {
+        assert_eq!(
+            strip_inline_markdown(
+                "これは**太字**と*斜体*と<u>下線</u>と~~取消~~と==強調==と`code`と[資料](https://example.com)と@[[id1|設計書]]"
+            ),
+            "これは太字と斜体と下線と取消と強調とcodeと資料と@設計書"
+        );
+        assert_eq!(
+            strip_inline_markdown("数式 2 * 3 = 6 と `` a`b ``"),
+            "数式 2 * 3 = 6 と a`b"
+        );
+    }
 }

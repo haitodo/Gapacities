@@ -4,10 +4,18 @@ import React, {
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { gapCursor } from "prosemirror-gapcursor";
+import "prosemirror-gapcursor/style/gapcursor.css";
+import { history, redo, undo } from "prosemirror-history";
+import { Fragment, Slice } from "prosemirror-model";
+import { EditorState, TextSelection, type Transaction } from "prosemirror-state";
+import { EditorView } from "prosemirror-view";
+import "prosemirror-view/style/prosemirror.css";
 import {
   AlertTriangle,
   Bold,
@@ -17,7 +25,6 @@ import {
   ChevronRight,
   Code,
   Code2,
-  Copy,
   ExternalLink,
   FileText,
   Globe,
@@ -25,8 +32,8 @@ import {
   Heading1,
   Heading2,
   Heading3,
+  Highlighter,
   Image as ImageIcon,
-  Info,
   Italic,
   Layers,
   Lightbulb,
@@ -38,12 +45,13 @@ import {
   Quote,
   Sparkles,
   Strikethrough,
+  Underline,
+  Unlink,
 } from "lucide-react";
 import { api, extractErrorCode, extractErrorMessage } from "../api/client";
 import { loadLanguage, translate, useI18n, type TranslationKey } from "../i18n";
 import type {
   Block,
-  BlockInput,
   BlockType,
   CachedMediaAsset,
   ObjectDetail,
@@ -53,16 +61,12 @@ import type {
   Tag,
 } from "../types/models";
 import { BlockContextMenu, type BlockWidthMode } from "./BlockContextMenu";
-import {
-  CapacitiesPlusIcon,
-  CapacitiesSixDotsIcon,
-} from "./BlockHandleIcons";
+import { CapacitiesPlusIcon, CapacitiesSixDotsIcon } from "./BlockHandleIcons";
 import { BlockSelectionBar } from "./BlockSelectionBar";
 import { CURATED_COLORS, StudioIcon } from "./Icon";
 import { MediaImage } from "./MediaImage";
 import {
   computeBlockDropTarget,
-  reorderBlocksByIds,
   serializeBlocksMarkdown,
   serializeBlocksPlainText,
   type BlockRectEntry,
@@ -77,19 +81,65 @@ import { loadImageAssetCached, primeImageAssetFromBlob } from "../utils/mediaCac
 import { getTagBadgeStyle, getTypeBadgeStyle } from "../utils/palette";
 import type { EditorPreferences } from "../utils/preferences";
 import {
-  detectActiveInlineFormats,
-  hasRichMarkup,
-  RICH_INLINE_TOKEN_RE,
-  toggleInlineFormat,
-  type InlineFormat,
-} from "../utils/richText";
-import {
   computeSelectionToolbarPosition,
   findScrollContainer,
-  measureTextareaSelectionRects,
+  measureDomSelectionRects,
 } from "../utils/selectionToolbar";
-import { createHistory, pushHistory, redoHistory, undoHistory, type HistoryStack } from "../utils/undoHistory";
 import { extractHostname, isWeblinkAutoFetchEnabled, looksLikeStrictHttpUrl } from "../utils/url";
+import {
+  createToggleMarkCommand,
+  deleteBlocksInView,
+  detectPopoverTrigger,
+  duplicateBlocksInView,
+  findTopLevelBlockById,
+  findTopLevelBlockByPos,
+  focusBlockById,
+  getActiveLinkRange,
+  groupBlocksInView,
+  indentBlocks,
+  insertAdjacentParagraph,
+  insertNodeAfterOrReplaceEmptyBlock,
+  isMarkActive,
+  listTopLevelBlocks,
+  moveBlocksByDelta,
+  removeLink,
+  reorderBlocksInView,
+  replaceBlockWithNode,
+  replaceRangeWithMention,
+  replaceRangeWithTag,
+  setBlocksWidth,
+  setOrUpdateLink,
+  toggleBlocksKind,
+  turnBlocksInto,
+  type InlineMarkName,
+} from "../editor/commands";
+import { createGapacitiesNodeViews, type PortalEntry } from "../editor/nodeViews";
+import {
+  blockDecorationsKey,
+  buildGapacitiesInputRulesPlugin,
+  buildGapacitiesKeymapPlugins,
+  createBlockDecorationsPlugin,
+  createUniqueBlockIdPlugin,
+  type EditorPlaceholderStrings,
+} from "../editor/plugins";
+import {
+  gapacitiesSchema,
+  makeBlockId,
+  NON_TEXT_BLOCK_TYPES,
+  normalizeEmbedDisplay,
+  normalizeIndent,
+  sanitizeLinkHref,
+} from "../editor/schema";
+import {
+  blocksDifferFromDoc,
+  localBlocksToBlockInputs,
+  parseBlocksToDoc,
+  parseInlineMarkdownToNodes,
+  parseMarkdownTextToBlockNodes,
+  serializeDocToLocalBlocks,
+  stripInlineFormattingToPlainText,
+  type LocalBlock,
+} from "../editor/serializer";
 
 export interface BlockEditorHandle {
   focusFirstBlock: () => void;
@@ -135,13 +185,6 @@ export function clearMentionTypeMetaCache(): void {
   mentionTypeMetaCache.clear();
 }
 
-interface LocalBlock {
-  id: string;
-  blockType: BlockType;
-  content: string;
-  props: Record<string, unknown>;
-}
-
 interface BlockDragState {
   draggingIds: Set<string>;
   anchorBlockId: string;
@@ -156,7 +199,41 @@ interface BlockDragState {
   count: number;
 }
 
-const NON_TEXT_BLOCK_TYPES: Set<BlockType> = new Set(["image", "object_ref", "divider"]);
+interface ActivePopoverState {
+  kind: "slash" | "mention" | "tag" | "quick_create";
+  blockId: string;
+  from: number;
+  to: number;
+  query: string;
+  index: number;
+  mode: "inline" | "card";
+  trigger: "@" | "[[";
+  coords: { left: number; top: number; bottom: number };
+}
+
+interface SelectionToolbarSnapshot {
+  visible: boolean;
+  from: number;
+  to: number;
+  blockId: string;
+  blockType: BlockType;
+  formats: Record<Exclude<InlineMarkName, "link">, boolean> & { link: boolean };
+  linkHref: string | null;
+}
+
+interface CollapsedLinkPillState {
+  href: string;
+  from: number;
+  to: number;
+  rect: { left: number; top: number; bottom: number; right: number };
+}
+
+interface HoveredHandleState {
+  blockId: string;
+  blockType: BlockType;
+  top: number;
+  left: number;
+}
 
 const SLASH_OPTION_DEFS: {
   type: BlockType | "insert_image" | "insert_object_ref";
@@ -182,21 +259,39 @@ const SLASH_OPTION_DEFS: {
   { type: "insert_image", labelKey: "editor.slash.image.label", descKey: "editor.slash.image.desc", keywords: "image photo picture media 画像", icon: <ImageIcon size={14} /> },
 ];
 
-const TEXT_BLOCK_TYPES: Set<BlockType> = new Set([
-  "paragraph",
-  "heading1",
-  "heading2",
-  "heading3",
-  "todo",
-  "bullet",
-  "numbered",
-  "quote",
-  "callout",
-  "toggle",
-]);
+const TURN_INTO_TOOLBAR_TYPES: { type: BlockType; labelKey: TranslationKey; icon: React.ReactNode }[] = [
+  { type: "paragraph", labelKey: "editor.slash.paragraph.label", icon: <FileText size={13} /> },
+  { type: "heading1", labelKey: "editor.slash.heading1.label", icon: <Heading1 size={13} /> },
+  { type: "heading2", labelKey: "editor.slash.heading2.label", icon: <Heading2 size={13} /> },
+  { type: "heading3", labelKey: "editor.slash.heading3.label", icon: <Heading3 size={13} /> },
+  { type: "bullet", labelKey: "editor.slash.bullet.label", icon: <List size={13} /> },
+  { type: "numbered", labelKey: "editor.slash.numbered.label", icon: <ListOrdered size={13} /> },
+  { type: "todo", labelKey: "editor.slash.todo.label", icon: <CheckSquare size={13} /> },
+  { type: "quote", labelKey: "editor.slash.quote.label", icon: <Quote size={13} /> },
+  { type: "callout", labelKey: "editor.slash.callout.label", icon: <Lightbulb size={13} /> },
+  { type: "toggle", labelKey: "editor.slash.toggle.label", icon: <ChevronRight size={13} /> },
+];
 
-function makeClientId(): string {
-  return `blk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+function getHandleTopOffset(blockType: BlockType): number {
+  switch (blockType) {
+    case "heading1":
+      return 9;
+    case "heading2":
+      return 7;
+    case "heading3":
+      return 5;
+    case "callout":
+    case "group":
+      return 11;
+    case "code":
+      return 8;
+    case "toggle":
+      return 9;
+    case "divider":
+      return 2;
+    default:
+      return 3;
+  }
 }
 
 function fileToBase64(file: File): Promise<string> {
@@ -212,243 +307,39 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
-/** Renders rich inline mentions (@[[id|title]]), clickable URLs, tags, bold, italic, and inline code cleanly. */
-const RichInlineText: React.FC<{
-  text: string;
-  placeholder?: string;
-  className?: string;
-  tags?: Tag[];
-  showInlineTypeIcons?: boolean;
-  onActivateEdit: () => void;
+const InlineMentionChip: React.FC<{
+  objectId: string;
+  label: string;
+  showInlineTypeIcons: boolean;
   onOpenObject: (id: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => void;
-}> = React.memo(({
-  text,
-  placeholder,
-  className,
-  tags = [],
-  showInlineTypeIcons = true,
-  onActivateEdit,
-  onOpenObject,
-}) => {
+}> = React.memo(({ objectId, label, showInlineTypeIcons, onOpenObject }) => {
   const { t } = useI18n();
-  if (!text) {
-    return (
-      <div className={`block-rich-display empty ${className || ""}`} onClick={onActivateEdit}>
-        {placeholder || ""}
-      </div>
-    );
-  }
-
-  let key = 0;
-
-  const renderInlineSegment = (segment: string, depth = 0): React.ReactNode[] => {
-    const tokenRe = new RegExp(RICH_INLINE_TOKEN_RE.source, "g");
-    const nodes: React.ReactNode[] = [];
-    let lastIndex = 0;
-    let match: RegExpExecArray | null;
-
-    while ((match = tokenRe.exec(segment)) !== null) {
-      if (match.index > lastIndex) {
-        nodes.push(segment.slice(lastIndex, match.index));
-      }
-      const token = match[0];
-      if (match[2] && match[3]) {
-        const targetId = match[2];
-        const label = match[3];
-        const typeMeta = mentionTypeMetaCache.get(targetId);
-        nodes.push(
-          <button
-            key={`m_${key++}`}
-            type="button"
-            className="inline-mention"
-            title={t("editor.mentionTooltip")}
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenObject(targetId, { newTab: e.ctrlKey || e.metaKey, sidePanel: e.shiftKey });
-            }}
-          >
-            {showInlineTypeIcons &&
-              (typeMeta ? (
-                <StudioIcon name={typeMeta.icon} size={12.5} color={typeMeta.color} />
-              ) : (
-                <FileText size={12} style={{ color: "var(--text-muted)" }} />
-              ))}
-            <span>{label}</span>
-          </button>,
-        );
-      } else if (/^https?:\/\//i.test(token)) {
-        nodes.push(
-          <a
-            key={`u_${key++}`}
-            className="inline-url-link"
-            title={t("common.openInBrowser")}
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              api.openExternalUrl(token).catch(() => {});
-            }}
-          >
-            {token}
-          </a>,
-        );
-      } else if (token.startsWith("`") && token.endsWith("`")) {
-        nodes.push(
-          <code key={`c_${key++}`} className="inline-code-span">
-            {token.slice(1, -1)}
-          </code>,
-        );
-      } else if (token.startsWith("***") && token.endsWith("***") && token.length > 6) {
-        const inner = token.slice(3, -3);
-        nodes.push(
-          <strong key={`bi_${key++}`}>
-            <em>{depth < 3 ? renderInlineSegment(inner, depth + 1) : inner}</em>
-          </strong>,
-        );
-      } else if (token.startsWith("**") && token.endsWith("**")) {
-        const inner = token.slice(2, -2);
-        nodes.push(
-          <strong key={`b_${key++}`}>
-            {depth < 3 ? renderInlineSegment(inner, depth + 1) : inner}
-          </strong>,
-        );
-      } else if (token.startsWith("~~") && token.endsWith("~~")) {
-        const inner = token.slice(2, -2);
-        nodes.push(
-          <del key={`s_${key++}`}>
-            {depth < 3 ? renderInlineSegment(inner, depth + 1) : inner}
-          </del>,
-        );
-      } else if (token.startsWith("*") && token.endsWith("*")) {
-        const inner = token.slice(1, -1);
-        nodes.push(
-          <em key={`i_${key++}`}>
-            {depth < 3 ? renderInlineSegment(inner, depth + 1) : inner}
-          </em>,
-        );
-      } else if (token.startsWith("#")) {
-        const tagName = token.slice(1).toLowerCase();
-        const matchedTag = tags.find((t) => t.name.toLowerCase() === tagName);
-        nodes.push(
-          <span
-            key={`t_${key++}`}
-            className="inline-tag-chip"
-            style={matchedTag ? getTagBadgeStyle(matchedTag.color) : undefined}
-          >
-            {token}
-          </span>,
-        );
-      } else {
-        nodes.push(token);
-      }
-      lastIndex = match.index + token.length;
-    }
-    if (lastIndex < segment.length) {
-      nodes.push(segment.slice(lastIndex));
-    }
-    return nodes;
-  };
-
+  const typeMeta = mentionTypeMetaCache.get(objectId);
   return (
-    <div className={`block-rich-display ${className || ""}`} onClick={onActivateEdit}>
-      {renderInlineSegment(text)}
-    </div>
-  );
-});
-
-const AutoTextarea: React.FC<{
-  value: string;
-  placeholder?: string;
-  className?: string;
-  autoFocus?: boolean;
-  noWrap?: boolean;
-  spellCheck?: boolean;
-  onChange: (val: string) => void;
-  onKeyDown?: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
-  onKeyUp?: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
-  onMouseDown?: (e: React.MouseEvent<HTMLTextAreaElement>) => void;
-  onPaste?: (e: React.ClipboardEvent<HTMLTextAreaElement>) => void;
-  onSelect?: (e: React.SyntheticEvent<HTMLTextAreaElement>) => void;
-  onCompositionStart?: () => void;
-  onCompositionEnd?: (e: React.CompositionEvent<HTMLTextAreaElement>) => void;
-  onFocus?: () => void;
-  onBlur?: () => void;
-  inputRef?: (el: HTMLTextAreaElement | null) => void;
-}> = React.memo(({
-  value,
-  placeholder,
-  className,
-  autoFocus,
-  noWrap,
-  spellCheck = true,
-  onChange,
-  onKeyDown,
-  onKeyUp,
-  onMouseDown,
-  onPaste,
-  onSelect,
-  onCompositionStart,
-  onCompositionEnd,
-  onFocus,
-  onBlur,
-  inputRef,
-}) => {
-  const ref = useRef<HTMLTextAreaElement | null>(null);
-  const inputRefLatest = useRef(inputRef);
-  inputRefLatest.current = inputRef;
-
-  const setElRef = useCallback((el: HTMLTextAreaElement | null) => {
-    ref.current = el;
-    inputRefLatest.current?.(el);
-  }, []);
-
-  const syncHeight = useCallback(() => {
-    const el = ref.current;
-    if (!el) return;
-    el.style.height = "0px";
-    el.style.height = `${Math.max(el.scrollHeight, 26)}px`;
-  }, []);
-
-  useLayoutEffect(() => {
-    syncHeight();
-  }, [value, className, noWrap, syncHeight]);
-
-  useEffect(() => {
-    const el = ref.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    let lastWidth = el.clientWidth;
-    const ro = new ResizeObserver(() => {
-      const w = el.clientWidth;
-      if (w !== lastWidth && w > 0) {
-        lastWidth = w;
-        syncHeight();
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [syncHeight]);
-
-  return (
-    <textarea
-      ref={setElRef}
-      rows={1}
-      wrap={noWrap ? "off" : undefined}
-      spellCheck={spellCheck}
-      style={noWrap ? { whiteSpace: "pre", overflowX: "auto" } : undefined}
-      value={value}
-      placeholder={placeholder}
-      className={className}
-      autoFocus={autoFocus}
-      onChange={(e) => onChange(e.target.value)}
-      onKeyDown={onKeyDown}
-      onKeyUp={onKeyUp}
-      onMouseDown={onMouseDown}
-      onPaste={onPaste}
-      onSelect={onSelect}
-      onCompositionStart={onCompositionStart}
-      onCompositionEnd={onCompositionEnd}
-      onFocus={onFocus}
-      onBlur={onBlur}
-    />
+    <button
+      type="button"
+      className="inline-mention"
+      title={t("editor.mentionTooltip")}
+      onMouseDown={(e) => {
+        // Keep clicks crisp without dragging text selection inside the chip
+        e.preventDefault();
+      }}
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (objectId) {
+          onOpenObject(objectId, { newTab: e.ctrlKey || e.metaKey, sidePanel: e.shiftKey });
+        }
+      }}
+    >
+      {showInlineTypeIcons &&
+        (typeMeta ? (
+          <StudioIcon name={typeMeta.icon} size={12.5} color={typeMeta.color} />
+        ) : (
+          <FileText size={12} style={{ color: "var(--text-muted)" }} />
+        ))}
+      <span>{label}</span>
+    </button>
   );
 });
 
@@ -538,10 +429,7 @@ const EmbeddedObjectCard: React.FC<{
   }
 
   return (
-    <div
-      className="embed-ref-card"
-      onClick={openHandler}
-    >
+    <div className="embed-ref-card" onClick={openHandler}>
       <div className="embed-ref-inner">
         <div
           className={
@@ -554,10 +442,7 @@ const EmbeddedObjectCard: React.FC<{
                 {faviconDataUrl ? (
                   <img src={faviconDataUrl} alt="" className="weblink-favicon" />
                 ) : (
-                  <span
-                    className="type-icon-pill"
-                    style={getTypeBadgeStyle(obj.typeColor)}
-                  >
+                  <span className="type-icon-pill" style={getTypeBadgeStyle(obj.typeColor)}>
                     <StudioIcon name={obj.icon || obj.typeIcon} size={12.5} color={obj.typeColor} />
                   </span>
                 )}
@@ -664,7 +549,7 @@ const EmbeddedObjectCard: React.FC<{
           >
             {detail.blocks.slice(0, 6).map((b) => (
               <div key={b.id} style={{ color: "var(--text-secondary)" }}>
-                {b.content.replace(/@\[\[[^|\]]+\|([^\]]+)\]\]/g, "@$1")}
+                {stripInlineFormattingToPlainText(b.content)}
               </div>
             ))}
           </div>
@@ -674,11 +559,11 @@ const EmbeddedObjectCard: React.FC<{
   );
 });
 
-const LocalImageBlock: React.FC<{ mediaId: string; caption: string; onCaptionChange: (v: string) => void }> = React.memo(({
-  mediaId,
-  caption,
-  onCaptionChange,
-}) => {
+const LocalImageBlock: React.FC<{
+  mediaId: string;
+  caption: string;
+  onCaptionChange: (v: string) => void;
+}> = React.memo(({ mediaId, caption, onCaptionChange }) => {
   const { t } = useI18n();
   const [asset, setAsset] = useState<CachedMediaAsset | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -743,6 +628,9 @@ const LocalImageBlock: React.FC<{ mediaId: string; caption: string; onCaptionCha
   );
 });
 
+const MARKDOWN_PASTE_HINT_RE =
+  /(^#{1,3}\s|^[-*+]\s|^\d+\.\s|^\[[ xX]\]\s|^>\s|^```|\*\*[^*\n]+\*\*|~~[^~\n]+~~|==[^=\n]+==|`[^`\n]+`|@\[\[[^|\]]+\|[^\]]+\]\]|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/m;
+
 export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
   (
     {
@@ -765,160 +653,147 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     },
     ref,
   ) => {
-    const { lang, t, typeName, typePlural } = useI18n();
-    const toLocalBlocks = (src: Block[]): LocalBlock[] =>
-      src.length > 0
-        ? src.map((b) => ({
-            id: b.id,
-            blockType: b.blockType,
-            content: b.content,
-            props: b.props || {},
-          }))
-        : [{ id: makeClientId(), blockType: "paragraph", content: "", props: {} }];
+    const { lang, t, typeName } = useI18n();
 
-    // Prime mention type icon/color cache from known objects (e.g. outgoingLinks / pinned / recent)
+    // Prime mention icon/color LRU cache from known objects
+    const [mentionCacheTick, setMentionCacheTick] = useState(0);
     useEffect(() => {
+      let updated = false;
       for (const o of knownObjects) {
-        setMentionTypeMeta(o.id, { icon: o.icon || o.typeIcon, color: o.typeColor });
+        const prev = mentionTypeMetaCache.get(o.id);
+        const icon = o.icon || o.typeIcon;
+        if (!prev || prev.icon !== icon || prev.color !== o.typeColor) {
+          setMentionTypeMeta(o.id, { icon, color: o.typeColor });
+          updated = true;
+        }
       }
+      if (updated) setMentionCacheTick((v) => v + 1);
     }, [knownObjects]);
 
-    const [blocks, setBlocks] = useState<LocalBlock[]>(() => toLocalBlocks(initialBlocks));
+    const initialLocalBlocks = useMemo<LocalBlock[]>(() => {
+      const doc = parseBlocksToDoc(initialBlocks);
+      return serializeDocToLocalBlocks(doc);
+    }, [objectId]);
 
+    const [blocksSnapshot, setBlocksSnapshot] = useState<LocalBlock[]>(initialLocalBlocks);
     const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
-    const [textSelection, setTextSelection] = useState<null | {
-      blockId: string;
-      start: number;
-      end: number;
-    }>(null);
     const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
     const [blockMenu, setBlockMenu] = useState<null | { blockId: string; anchorEl: HTMLElement }>(null);
     const [dragState, setDragState] = useState<BlockDragState | null>(null);
+    const [hoveredHandle, setHoveredHandle] = useState<HoveredHandleState | null>(null);
     const [isTypingInEditor, setIsTypingInEditor] = useState<boolean>(false);
-
-    // Smart URL paste banner (Capacities signature!)
     const [urlPastePrompt, setUrlPastePrompt] = useState<null | {
       blockId: string;
       url: string;
       converting: boolean;
     }>(null);
-
-    // Popovers: Slash (/), Mention (@ or [[), Quick-Create (+), Inline Tag (#)
-    const [popover, setPopover] = useState<
-      | null
-      | { kind: "slash"; blockId: string; query: string; index: number }
-      | {
-          kind: "mention";
-          blockId: string;
-          query: string;
-          index: number;
-          mode: "inline" | "card";
-          trigger: "@" | "[[";
-        }
-      | { kind: "quick_create"; blockId: string; query: string; index: number }
-      | { kind: "tag"; blockId: string; query: string; index: number }
-    >(null);
+    const [popover, setPopover] = useState<ActivePopoverState | null>(null);
     const [mentionHits, setMentionHits] = useState<SearchHit[]>([]);
-    const [copiedBlockId, setCopiedBlockId] = useState<string | null>(null);
+    const [portals, setPortals] = useState<Map<string, PortalEntry>>(() => new Map());
+    const [toolbarSnap, setToolbarSnap] = useState<SelectionToolbarSnapshot | null>(null);
+    const [turnIntoOpen, setTurnIntoOpen] = useState<boolean>(false);
+    const [linkEditState, setLinkEditState] = useState<null | {
+      url: string;
+      from: number;
+      to: number;
+    }>(null);
+    const [collapsedLinkPill, setCollapsedLinkPill] = useState<CollapsedLinkPillState | null>(null);
 
     const editorRootRef = useRef<HTMLDivElement | null>(null);
-    const refsMap = useRef<Map<string, HTMLTextAreaElement>>(new Map());
-    const blockRowRefsMap = useRef<Map<string, HTMLDivElement>>(new Map());
-    const gripBtnRefsMap = useRef<Map<string, HTMLButtonElement>>(new Map());
-    const saveTimerRef = useRef<number | null>(null);
-    const latestBlocksRef = useRef<LocalBlock[]>(blocks);
+    const pmMountRef = useRef<HTMLDivElement | null>(null);
+    const viewRef = useRef<EditorView | null>(null);
+    const gripBtnRef = useRef<HTMLButtonElement | null>(null);
+    const toolbarRef = useRef<HTMLDivElement | null>(null);
+    const linkInputRef = useRef<HTMLInputElement | null>(null);
+    const popoverRef = useRef<ActivePopoverState | null>(null);
+    const urlPastePromptRef = useRef(urlPastePrompt);
+    const linkEditStateRef = useRef(linkEditState);
+    const toolbarSnapRef = useRef(toolbarSnap);
+    const latestBlocksRef = useRef<LocalBlock[]>(initialLocalBlocks);
     const focusedBlockIdRef = useRef<string | null>(focusedBlockId);
     const selectedIdsRef = useRef<Set<string>>(selectedIds);
-    const blockMenuRef = useRef<null | { blockId: string; anchorEl: HTMLElement }>(blockMenu);
+    const blockMenuRef = useRef(blockMenu);
     const dragStateRef = useRef<BlockDragState | null>(dragState);
     const lastSelectionAnchorIdRef = useRef<string | null>(null);
     const lastMousePosRef = useRef<{ x: number; y: number } | null>(null);
     const dragCleanupRef = useRef<(() => void) | null>(null);
-    const objectIdRef = useRef<string>(objectId);
-    const revisionRef = useRef<number | undefined>(revision);
-    const dirtyTargetRef = useRef<{ objectId: string; blocks: LocalBlock[]; revision?: number } | null>(
-      null,
-    );
-    const inFlightSaveRef = useRef<Promise<void>>(Promise.resolve());
-    const historyRef = useRef<HistoryStack<LocalBlock[]>>(createHistory(blocks));
-    const editorInstanceKeyRef = useRef<string>(`blk_ed_${Math.random().toString(36).slice(2, 8)}`);
-
-    // Floating selection toolbar state refs (Capacities-faithful drag/scroll/IME handling)
-    const toolbarRef = useRef<HTMLDivElement | null>(null);
     const isPointerSelectingRef = useRef<boolean>(false);
-    const pointerSelectBlockIdRef = useRef<string | null>(null);
-    const isComposingRef = useRef<boolean>(false);
-    const pendingSelectionRef = useRef<{ blockId: string; start: number; end: number } | null>(null);
+    const toolbarDismissedRangeRef = useRef<string | null>(null);
     const scrollRafRef = useRef<number | null>(null);
     const mouseupRafRef = useRef<number | null>(null);
+    const nextImmediateSaveRef = useRef<boolean>(false);
 
-    // Stable callback refs so executeSave / flushPending never break the 360ms debounce on parent re-renders!
+    const objectIdRef = useRef<string>(objectId);
+    const spaceIdRef = useRef<string>(spaceId);
+    const revisionRef = useRef<number | undefined>(revision);
+    const mountedObjectIdRef = useRef<string>(objectId);
+    const dirtyTargetRef = useRef<{ objectId: string; blocks: LocalBlock[]; revision?: number } | null>(null);
+    const saveTimerRef = useRef<number | null>(null);
+    const inFlightSaveRef = useRef<Promise<void>>(Promise.resolve());
+    const ownSavedRevisionsRef = useRef<Set<number>>(new Set());
+    const editorInstanceKeyRef = useRef<string>(`blk_ed_${Math.random().toString(36).slice(2, 8)}`);
+
+    // Live prop refs for stable ProseMirror callbacks
+    const tagsRef = useRef<Tag[]>(tags);
+    const objectTypesRef = useRef<ObjectType[]>(objectTypes);
+    const editorPrefsRef = useRef<EditorPreferences | undefined>(editorPrefs);
     const onSavedRef = useRef(onSaved);
     const onConflictRef = useRef(onConflict);
     const onToastRef = useRef(onToast);
+    const onFocusTitleRef = useRef(onFocusTitle);
+    const onAttachTagRef = useRef(onAttachTag);
+    const onBootstrapRefreshRef = useRef(onBootstrapRefresh);
+    const onOpenAddWeblinkRef = useRef(onOpenAddWeblink);
     const langRef = useRef(lang);
+
+    tagsRef.current = tags;
+    objectTypesRef.current = objectTypes;
+    editorPrefsRef.current = editorPrefs;
     onSavedRef.current = onSaved;
     onConflictRef.current = onConflict;
     onToastRef.current = onToast;
+    onFocusTitleRef.current = onFocusTitle;
+    onAttachTagRef.current = onAttachTag;
+    onBootstrapRefreshRef.current = onBootstrapRefresh;
+    onOpenAddWeblinkRef.current = onOpenAddWeblink;
     langRef.current = lang;
-
-    // Track revisions saved by THIS editor instance so external updates (revision restore / task toggle / side panel)
-    // always sync into blocks while our own save echo never resets history or caret!
-    const ownSavedRevisionsRef = useRef<Set<number>>(new Set());
-    const mountedObjectIdRef = useRef<string>(objectId);
-    const refCallbacksMapRef = useRef<Map<string, (el: HTMLTextAreaElement | null) => void>>(new Map());
-
-    const getInputRefCallback = useCallback((blockId: string) => {
-      let cb = refCallbacksMapRef.current.get(blockId);
-      if (!cb) {
-        cb = (el: HTMLTextAreaElement | null) => {
-          if (el) {
-            refsMap.current.set(blockId, el);
-          } else {
-            refsMap.current.delete(blockId);
-          }
-        };
-        refCallbacksMapRef.current.set(blockId, cb);
-      }
-      return cb;
-    }, []);
-
-    latestBlocksRef.current = blocks;
+    spaceIdRef.current = spaceId;
+    popoverRef.current = popover;
+    urlPastePromptRef.current = urlPastePrompt;
+    linkEditStateRef.current = linkEditState;
+    toolbarSnapRef.current = toolbarSnap;
     focusedBlockIdRef.current = focusedBlockId;
     selectedIdsRef.current = selectedIds;
     blockMenuRef.current = blockMenu;
     dragStateRef.current = dragState;
 
-    const focusBlock = useCallback((id: string, caretOffset?: number | "end") => {
-      focusedBlockIdRef.current = id;
-      setFocusedBlockId(id);
-      setBlockMenu(null);
-      setSelectedIds((cur) => (cur.size > 0 ? new Set() : cur));
-      requestAnimationFrame(() => {
-        const el = refsMap.current.get(id);
-        if (el) {
-          el.focus();
-          const pos =
-            caretOffset === undefined || caretOffset === "end"
-              ? el.value.length
-              : Math.max(0, Math.min(el.value.length, caretOffset));
-          el.setSelectionRange(pos, pos);
-        }
-      });
-    }, []);
+    const placeholders = useMemo<EditorPlaceholderStrings>(
+      () => ({
+        firstBlock: t("editor.placeholder.firstBlock"),
+        focusedBlock: t("editor.placeholder.focusedBlock"),
+        h1: t("editor.placeholder.h1"),
+        h2: t("editor.placeholder.h2"),
+        h3: t("editor.placeholder.h3"),
+        todo: t("editor.placeholder.todo"),
+        list: t("editor.placeholder.list"),
+        callout: t("editor.placeholder.callout"),
+        quote: t("editor.placeholder.quote"),
+        code: t("editor.placeholder.code"),
+        toggleHeading: t("editor.placeholder.toggleHeading"),
+        toggleDetails: t("editor.placeholder.toggleDetails"),
+        groupContent: t("editor.placeholder.groupContent"),
+      }),
+      [t],
+    );
+    const placeholdersRef = useRef(placeholders);
+    placeholdersRef.current = placeholders;
 
+    // ---------- Persistence & Optimistic Concurrency Queue ----------
     const executeSave = useCallback(
       (targetId: string, snapBlocks: LocalBlock[], fallbackRev?: number): Promise<void> => {
-        const payload: BlockInput[] = snapBlocks.map((b) => ({
-          id: b.id,
-          blockType: b.blockType,
-          content: b.content,
-          props: b.props,
-        }));
+        const payload = localBlocksToBlockInputs(snapBlocks);
         const queued = enqueueObjectSave(targetId, async () => {
-          // Read the live revision AFTER prior queued saves (blocks or meta) complete!
-          const liveRev =
-            objectIdRef.current === targetId ? revisionRef.current : fallbackRev;
+          const liveRev = objectIdRef.current === targetId ? revisionRef.current : fallbackRev;
           try {
             const detail = await api.saveObjectBlocks(targetId, payload, liveRev);
             if (objectIdRef.current === targetId) {
@@ -934,7 +809,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
                 onConflictRef.current?.();
               }
             } else {
-              // Preserve dirty snapshot on transient error so edits are NOT silently lost!
               if (objectIdRef.current === targetId && !dirtyTargetRef.current) {
                 dirtyTargetRef.current = {
                   objectId: targetId,
@@ -992,253 +866,173 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       [flushPending],
     );
 
-    const applyHistoryBlocks = useCallback(
-      (nextBlocks: LocalBlock[]) => {
-        latestBlocksRef.current = nextBlocks;
-        setBlocks(nextBlocks);
-        scheduleSave(nextBlocks, true);
-      },
-      [scheduleSave],
-    );
-
-    const handleUndo = useCallback(() => {
-      const nextStack = undoHistory(historyRef.current);
-      if (!nextStack) return;
-      historyRef.current = nextStack;
-      setTextSelection(null);
-      setBlockMenu(null);
-      applyHistoryBlocks(nextStack.present);
-    }, [applyHistoryBlocks]);
-
-    const handleRedo = useCallback(() => {
-      const nextStack = redoHistory(historyRef.current);
-      if (!nextStack) return;
-      historyRef.current = nextStack;
-      setTextSelection(null);
-      setBlockMenu(null);
-      applyHistoryBlocks(nextStack.present);
-    }, [applyHistoryBlocks]);
-
-    useImperativeHandle(
-      ref,
-      () => ({
-        focusFirstBlock: () => {
-          const first = latestBlocksRef.current[0];
-          if (first) focusBlock(first.id, "end");
-        },
-        flush: flushPending,
-        undo: handleUndo,
-        redo: handleRedo,
-      }),
-      [focusBlock, flushPending, handleUndo, handleRedo],
-    );
-
-    // Register with global unsaved-edit flush registry (window close / vault lock / route switch)
-    useEffect(() => {
-      return registerFlushHandler(editorInstanceKeyRef.current, flushPending);
-    }, [flushPending]);
-
-    // Flush any pending unsaved blocks and tear down any active drag session on actual unmount ONLY
-    useEffect(() => {
-      return () => {
-        dragCleanupRef.current?.();
-        void flushPending();
-      };
-    }, [flushPending]);
-
-    // Clear block selection when clicking outside blocks, handles, menu, and bottom action bar
-    useEffect(() => {
-      if (selectedIds.size === 0) return;
-      const onPointerDown = (e: PointerEvent) => {
-        const target = e.target as HTMLElement | null;
-        if (!target) return;
-        if (target.closest(".cap-block-menu")) return;
-        if (target.closest(".block-selection-rail")) return;
-        if (target.closest(".block-handle-btn")) return;
-        if ((e.ctrlKey || e.metaKey) && e.shiftKey && target.closest(".block-row")) return;
-        setBlockMenu(null);
-        setSelectedIds(new Set());
-      };
-      document.addEventListener("pointerdown", onPointerDown, true);
-      return () => document.removeEventListener("pointerdown", onPointerDown, true);
-    }, [selectedIds.size]);
-
-    // Reset blocks when switching object — skipping redundant double-reset on initial mount!
-    useEffect(() => {
-      if (mountedObjectIdRef.current === objectId) {
-        return;
+    const runImmediateStructuralAction = useCallback((fn: (view: EditorView) => void) => {
+      const view = viewRef.current;
+      if (!view) return;
+      nextImmediateSaveRef.current = true;
+      try {
+        fn(view);
+      } finally {
+        nextImmediateSaveRef.current = false;
       }
-      mountedObjectIdRef.current = objectId;
-      dragCleanupRef.current?.();
-      void flushPending();
-      objectIdRef.current = objectId;
-      revisionRef.current = revision;
-      ownSavedRevisionsRef.current.clear();
-      refCallbacksMapRef.current.clear();
-      blockRowRefsMap.current.clear();
-      gripBtnRefsMap.current.clear();
-      const fresh = toLocalBlocks(initialBlocks);
-      latestBlocksRef.current = fresh;
-      historyRef.current = createHistory(fresh);
-      setBlocks(fresh);
-      setFocusedBlockId(null);
-      setTextSelection(null);
-      setSelectedIds(new Set());
-      setPopover(null);
-      setBlockMenu(null);
-      setDragState(null);
-      setIsTypingInEditor(false);
-      setUrlPastePrompt(null);
-    }, [objectId]);
-
-    const blocksDifferFromLocal = (local: LocalBlock[], incoming: Block[]): boolean => {
-      const normalized = toLocalBlocks(incoming);
-      if (local.length !== normalized.length) return true;
-      for (let i = 0; i < local.length; i++) {
-        const a = local[i];
-        const b = normalized[i];
-        if (
-          a.id !== b.id ||
-          a.blockType !== b.blockType ||
-          a.content !== b.content ||
-          JSON.stringify(a.props) !== JSON.stringify(b.props)
-        ) {
-          return true;
-        }
-      }
-      return false;
-    };
-
-    // Keep revisionRef AND blocks in sync on external updates (revision restore, SidePanel edit, TasksView toggle)
-    useEffect(() => {
-      return subscribeObjectUpdated((updated) => {
-        if (updated.object.id !== objectIdRef.current) return;
-        const incomingRev = updated.object.revision;
-        if (revisionRef.current !== undefined && incomingRev < revisionRef.current) {
-          return; // Never roll back to a stale out-of-order revision
-        }
-        revisionRef.current = incomingRev;
-        if (ownSavedRevisionsRef.current.delete(incomingRev)) {
-          return; // Echo of this editor's own save — do not disturb caret/undo stack
-        }
-        if (!dirtyTargetRef.current && blocksDifferFromLocal(latestBlocksRef.current, updated.blocks)) {
-          const synced = toLocalBlocks(updated.blocks);
-          latestBlocksRef.current = synced;
-          historyRef.current = createHistory(synced);
-          setBlocks(synced);
-        }
-      });
     }, []);
 
-    // Fallback sync when parent passes a newer revision/initialBlocks prop directly
-    useEffect(() => {
-      if (revision === undefined) return;
-      if (objectIdRef.current !== objectId) return;
-      if (revisionRef.current !== undefined && revision <= revisionRef.current) return;
-      revisionRef.current = revision;
-      if (ownSavedRevisionsRef.current.delete(revision)) return;
-      if (!dirtyTargetRef.current && blocksDifferFromLocal(latestBlocksRef.current, initialBlocks)) {
-        const synced = toLocalBlocks(initialBlocks);
-        latestBlocksRef.current = synced;
-        historyRef.current = createHistory(synced);
-        setBlocks(synced);
+    // ---------- Synchronize Selection Toolbar / Popovers / Link Pill from ProseMirror ----------
+    const syncUiFromView = useCallback((view: EditorView) => {
+      const { state } = view;
+      const { selection } = state;
+      const topBlock = findTopLevelBlockByPos(state.doc, selection.from);
+      const nextFocusedId = view.hasFocus() && topBlock ? topBlock.id : null;
+      if (focusedBlockIdRef.current !== nextFocusedId) {
+        focusedBlockIdRef.current = nextFocusedId;
+        setFocusedBlockId(nextFocusedId);
       }
-    }, [revision, initialBlocks, objectId]);
 
-    // Fetch mention search hits when @ / [[ popover is open
-    useEffect(() => {
-      if (!popover || popover.kind !== "mention") return;
-      let alive = true;
-      api
-        .searchObjects(spaceId, popover.query, 8)
-        .then((hits) => {
-          if (alive) setMentionHits(hits.filter((h) => h.objectId !== objectId));
-        })
-        .catch(() => {});
-      return () => {
-        alive = false;
-      };
-    }, [popover?.kind === "mention" ? popover.query : null, spaceId, objectId]);
+      if (view.composing) {
+        setPopover(null);
+        setToolbarSnap(null);
+        setCollapsedLinkPill(null);
+        return;
+      }
 
-    // StrictMode-safe commit: computes `next` cleanly from `latestBlocksRef` OUTSIDE setBlocks
-    // so history pushes & immediate IPC saves NEVER double-fire!
-    const commitBlocks = useCallback(
-      (
-        updater: (prev: LocalBlock[]) => LocalBlock[],
-        immediate = false,
-        opts?: { skipHistory?: boolean; skipSave?: boolean },
-      ) => {
-        const prev = latestBlocksRef.current;
-        const next = updater(prev);
-        if (next === prev) return;
-        latestBlocksRef.current = next;
-        if (!opts?.skipHistory) {
-          historyRef.current = pushHistory(historyRef.current, next, {
-            coalesceMs: immediate ? 0 : 500,
-            kind: immediate ? "structural" : "typing",
-            maxEntries: 100,
-          });
+      // 1. Popover trigger detection (/, +, @, [[, #)
+      const trigger = detectPopoverTrigger(state);
+      if (trigger && view.hasFocus()) {
+        let coords = { left: 100, top: 100, bottom: 120 };
+        try {
+          const c = view.coordsAtPos(trigger.from);
+          coords = { left: c.left, top: c.top, bottom: c.bottom };
+        } catch {
+          // ignore unmounted pos
         }
-        setBlocks(next);
-        if (!opts?.skipSave) {
-          scheduleSave(next, immediate);
+        setPopover((prev) => {
+          const sameTrigger =
+            prev &&
+            prev.kind === trigger.kind &&
+            prev.blockId === trigger.blockId &&
+            prev.from === trigger.from &&
+            prev.query === trigger.query;
+          return {
+            kind: trigger.kind,
+            blockId: trigger.blockId,
+            from: trigger.from,
+            to: trigger.to,
+            query: trigger.query,
+            index: sameTrigger ? prev.index : 0,
+            mode: "inline",
+            trigger: trigger.trigger || "@",
+            coords,
+          };
+        });
+        setToolbarSnap(null);
+        setCollapsedLinkPill(null);
+        return;
+      } else {
+        // Keep card-mode mention popover open when explicitly launched via `/embed`
+        setPopover((prev) => (prev && prev.kind === "mention" && prev.mode === "card" ? prev : null));
+      }
+
+      // 2. Floating WYSIWYG selection toolbar (when non-empty TextSelection outside code blocks)
+      const isNonEmptyTextSel =
+        selection instanceof TextSelection &&
+        !selection.empty &&
+        !selection.$from.parent.type.spec.code &&
+        topBlock !== null;
+
+      if (isNonEmptyTextSel && !isPointerSelectingRef.current) {
+        const rangeKey = `${selection.from}:${selection.to}`;
+        if (toolbarDismissedRangeRef.current !== rangeKey) {
+          toolbarDismissedRangeRef.current = null;
+          const activeLink = getActiveLinkRange(state);
+          setToolbarSnap({
+            visible: true,
+            from: selection.from,
+            to: selection.to,
+            blockId: topBlock.id,
+            blockType: topBlock.blockType,
+            formats: {
+              bold: isMarkActive(state, "bold"),
+              italic: isMarkActive(state, "italic"),
+              underline: isMarkActive(state, "underline"),
+              strike: isMarkActive(state, "strike"),
+              code: isMarkActive(state, "code"),
+              highlight: isMarkActive(state, "highlight"),
+              link: Boolean(activeLink) || isMarkActive(state, "link"),
+            },
+            linkHref: activeLink?.href ?? null,
+          });
+          setCollapsedLinkPill(null);
+          return;
+        }
+      } else {
+        toolbarDismissedRangeRef.current = null;
+        if (!linkEditStateRef.current) {
+          setToolbarSnap(null);
+          setTurnIntoOpen(false);
+        }
+      }
+
+      // 3. Collapsed caret inside a link -> show quick Open / Edit / Unlink pill
+      if (selection instanceof TextSelection && selection.empty && view.hasFocus()) {
+        const activeLink = getActiveLinkRange(state);
+        if (activeLink) {
+          try {
+            const cFrom = view.coordsAtPos(activeLink.from);
+            const cTo = view.coordsAtPos(activeLink.to);
+            setCollapsedLinkPill({
+              href: activeLink.href,
+              from: activeLink.from,
+              to: activeLink.to,
+              rect: {
+                left: Math.min(cFrom.left, cTo.left),
+                right: Math.max(cFrom.right, cTo.right),
+                top: Math.min(cFrom.top, cTo.top),
+                bottom: Math.max(cFrom.bottom, cTo.bottom),
+              },
+            });
+            return;
+          } catch {
+            // fallback
+          }
+        }
+      }
+      setCollapsedLinkPill(null);
+    }, []);
+
+    // ---------- Image & Weblink Helpers ----------
+    const insertImageFile = useCallback(
+      async (blockId: string, file: File) => {
+        const targetId = objectIdRef.current;
+        try {
+          const b64 = await fileToBase64(file);
+          const filename = file.name || `clipboard_${Date.now()}.png`;
+          const asset = await api.storeImageBytes(spaceIdRef.current, filename, b64);
+          primeImageAssetFromBlob(asset, file);
+          if (objectIdRef.current !== targetId) return;
+
+          const imgNode = gapacitiesSchema.nodes.image.create({
+            id: makeBlockId(),
+            mediaId: asset.id,
+            caption: "",
+            width: "standard",
+          });
+          runImmediateStructuralAction((view) => {
+            insertNodeAfterOrReplaceEmptyBlock(view, blockId, imgNode);
+          });
+          onToastRef.current(translate(langRef.current, "editor.toast.imageSavedClipboard"), "success");
+        } catch (err) {
+          onToastRef.current(extractErrorMessage(err), "error");
         }
       },
-      [scheduleSave],
+      [runImmediateStructuralAction],
     );
 
-    const insertImageFile = async (blockId: string, file: File) => {
+    const handleConvertPastedUrlToWeblink = useCallback(async () => {
+      const prompt = urlPastePromptRef.current;
+      if (!prompt || prompt.converting) return;
       const targetId = objectIdRef.current;
-      try {
-        const b64 = await fileToBase64(file);
-        const filename = file.name || `clipboard_${Date.now()}.png`;
-        const asset = await api.storeImageBytes(spaceId, filename, b64);
-        primeImageAssetFromBlob(asset, file);
-        if (objectIdRef.current !== targetId) return;
-        const newParaId = makeClientId();
-        const imgBlockId = makeClientId();
-        commitBlocks((prev) => {
-          const idx = prev.findIndex((b) => b.id === blockId);
-          const copy = [...prev];
-          const insertAt = idx >= 0 ? idx : Math.max(0, copy.length - 1);
-          const cur = copy[insertAt];
-          const imgBlock: LocalBlock = {
-            id: imgBlockId,
-            blockType: "image",
-            content: "",
-            props: { mediaId: asset.id, caption: "" },
-          };
-          if (cur && cur.blockType === "paragraph" && cur.content.trim() === "") {
-            copy[insertAt] = imgBlock;
-            copy.splice(insertAt + 1, 0, {
-              id: newParaId,
-              blockType: "paragraph",
-              content: "",
-              props: {},
-            });
-          } else {
-            copy.splice(insertAt + 1, 0, imgBlock, {
-              id: newParaId,
-              blockType: "paragraph",
-              content: "",
-              props: {},
-            });
-          }
-          return copy;
-        }, true);
-        onToastRef.current(t("editor.toast.imageSavedClipboard"), "success");
-        focusBlock(newParaId);
-      } catch (err) {
-        onToastRef.current(extractErrorMessage(err), "error");
-      }
-    };
-
-    // Convert pasted URL into a rich Capacities Weblink Object Card in 1 click!
-    const handleConvertPastedUrlToWeblink = async () => {
-      if (!urlPastePrompt || urlPastePrompt.converting) return;
-      const targetId = objectIdRef.current;
-      const { blockId, url } = urlPastePrompt;
-      const weblinkType = objectTypes.find((t) => t.slug === "weblink");
+      const { blockId, url } = prompt;
+      const weblinkType = objectTypesRef.current.find((ot) => ot.slug === "weblink");
       if (!weblinkType) {
         setUrlPastePrompt(null);
         return;
@@ -1261,7 +1055,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             faviconDataUrl = meta.faviconDataUrl || undefined;
             if (meta.thumbnailBase64) {
               const stored = await api.storeImageBytes(
-                spaceId,
+                spaceIdRef.current,
                 meta.thumbnailFilename || "weblink_cover.png",
                 meta.thumbnailBase64,
               );
@@ -1273,7 +1067,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         }
 
         const created = await api.createObject({
-          spaceId,
+          spaceId: spaceIdRef.current,
           typeId: weblinkType.id,
           title,
           subtitle: subtitle || undefined,
@@ -1290,751 +1084,530 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           initialBlocks: [{ blockType: "paragraph", content: "", props: {} }],
         });
 
-        onBootstrapRefresh?.();
+        onBootstrapRefreshRef.current?.();
         if (objectIdRef.current !== targetId) return;
 
-        const nextParaId = makeClientId();
-        const cardBlockId = makeClientId();
-        commitBlocks((prev) => {
-          const idx = prev.findIndex((b) => b.id === blockId);
-          if (idx < 0) return prev;
-          const copy = [...prev];
-          const remaining = copy[idx].content.replace(url, "").trim();
-          const cardBlock: LocalBlock = {
-            id: cardBlockId,
-            blockType: "object_ref",
-            content: "",
-            props: { refObjectId: created.object.id, display: "wide_card" },
-          };
-          if (!remaining) {
-            copy[idx] = cardBlock;
-            copy.splice(idx + 1, 0, {
-              id: nextParaId,
-              blockType: "paragraph",
-              content: "",
-              props: {},
-            });
-          } else {
-            copy[idx] = { ...copy[idx], content: remaining };
-            copy.splice(idx + 1, 0, cardBlock, {
-              id: nextParaId,
-              blockType: "paragraph",
-              content: "",
-              props: {},
-            });
-          }
-          return copy;
-        }, true);
+        const cardNode = gapacitiesSchema.nodes.object_ref.create({
+          id: makeBlockId(),
+          refObjectId: created.object.id,
+          display: "wide_card",
+          width: "standard",
+        });
 
-        onToastRef.current(t("editor.toast.weblinkEmbedded", { title }), "success");
+        runImmediateStructuralAction((view) => {
+          const entry = findTopLevelBlockById(view.state.doc, blockId);
+          if (!entry) {
+            insertNodeAfterOrReplaceEmptyBlock(view, blockId, cardNode);
+            return;
+          }
+          // Strip pasted URL from block text if present; replace block if only URL remained
+          const rawText = entry.node.textContent.trim();
+          if (rawText === url || rawText === "") {
+            replaceBlockWithNode(view, blockId, cardNode, true);
+          } else {
+            // Remove the URL substring cleanly if it sits inside the block
+            const tr = view.state.tr;
+            if (entry.node.textContent.includes(url)) {
+              let offset = 0;
+              let deleted = false;
+              entry.node.forEach((child) => {
+                if (!deleted && child.isText && child.text) {
+                  const found = child.text.indexOf(url);
+                  if (found >= 0) {
+                    const delFrom = entry.pos + 1 + offset + found;
+                    tr.delete(delFrom, delFrom + url.length);
+                    deleted = true;
+                  }
+                }
+                offset += child.nodeSize;
+              });
+              if (deleted) {
+                view.dispatch(tr);
+              }
+            }
+            insertNodeAfterOrReplaceEmptyBlock(view, blockId, cardNode);
+          }
+        });
+
+        onToastRef.current(translate(langRef.current, "editor.toast.weblinkEmbedded", { title }), "success");
         setUrlPastePrompt(null);
-        focusBlock(nextParaId);
       } catch (err) {
         onToastRef.current(extractErrorMessage(err), "error");
         setUrlPastePrompt(null);
       }
-    };
+    }, [runImmediateStructuralAction]);
 
-    const handleBlockPaste = (blockId: string, e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-      // 1. Check clipboard for image data (screenshots / copied images!)
-      const items = e.clipboardData?.items;
-      if (items) {
-        for (let i = 0; i < items.length; i++) {
-          const item = items[i];
-          if (item.type.startsWith("image/")) {
-            const file = item.getAsFile();
-            if (file) {
-              e.preventDefault();
-              insertImageFile(blockId, file);
-              return;
+    // ---------- Popover Filtering & Actions ----------
+    const slashOptions = useMemo(
+      () =>
+        SLASH_OPTION_DEFS.map((opt) => ({
+          ...opt,
+          label: t(opt.labelKey),
+          desc: t(opt.descKey),
+        })),
+      [t],
+    );
+
+    const filteredSlash = useMemo(() => {
+      if (!popover || popover.kind !== "slash") return [];
+      const q = popover.query;
+      return slashOptions.filter(
+        (o) =>
+          o.label.toLowerCase().includes(q) ||
+          o.desc.toLowerCase().includes(q) ||
+          o.keywords.toLowerCase().includes(q),
+      );
+    }, [popover, slashOptions]);
+
+    const filteredSlashTypes = useMemo(() => {
+      if (!popover || popover.kind !== "slash") return [];
+      const q = popover.query;
+      return objectTypes
+        .filter((ot) => ot.slug !== "daily_note")
+        .filter(
+          (ot) =>
+            !q ||
+            typeName(ot).toLowerCase().includes(q) ||
+            ot.name.toLowerCase().includes(q) ||
+            ot.slug.toLowerCase().includes(q),
+        );
+    }, [popover, objectTypes, typeName]);
+
+    const filteredQuickTypes = useMemo(() => {
+      if (!popover || popover.kind !== "quick_create") return [];
+      const q = popover.query;
+      return objectTypes
+        .filter((ot) => ot.slug !== "daily_note")
+        .filter(
+          (ot) =>
+            !q ||
+            typeName(ot).toLowerCase().includes(q) ||
+            ot.name.toLowerCase().includes(q) ||
+            ot.slug.toLowerCase().includes(q),
+        );
+    }, [popover, objectTypes, typeName]);
+
+    const inlineCreateTypes = useMemo(() => {
+      if (!popover || popover.kind !== "mention" || !popover.query.trim()) return [];
+      return objectTypes.filter((ot) => ot.slug !== "daily_note").slice(0, 5);
+    }, [popover, objectTypes]);
+
+    const filteredInlineTags = useMemo(() => {
+      if (!popover || popover.kind !== "tag") return [];
+      const q = popover.query.toLowerCase();
+      return tags.filter((tg) => tg.name.toLowerCase().includes(q)).slice(0, 8);
+    }, [popover, tags]);
+
+    const exactInlineTagMatch = useMemo(() => {
+      if (!popover || popover.kind !== "tag") return false;
+      const q = popover.query.trim().toLowerCase();
+      return tags.some((tg) => tg.name.toLowerCase() === q);
+    }, [popover, tags]);
+
+    // Fetch mention search hits when @ / [[ popover is open
+    useEffect(() => {
+      if (!popover || popover.kind !== "mention") return;
+      let alive = true;
+      api
+        .searchObjects(spaceId, popover.query, 8)
+        .then((hits) => {
+          if (alive) setMentionHits(hits.filter((h) => h.objectId !== objectId));
+        })
+        .catch(() => {});
+      return () => {
+        alive = false;
+      };
+    }, [popover?.kind === "mention" ? popover.query : null, spaceId, objectId]);
+
+    const applySlashAction = useCallback(
+      async (pop: ActivePopoverState, action: BlockType | "insert_image" | "insert_object_ref") => {
+        const view = viewRef.current;
+        if (!view) return;
+        setPopover(null);
+
+        if (action === "insert_object_ref") {
+          // Clear `/...` text then open card-embed object picker
+          runImmediateStructuralAction((v) => {
+            v.dispatch(v.state.tr.delete(pop.from, pop.to));
+          });
+          setPopover({
+            kind: "mention",
+            blockId: pop.blockId,
+            from: pop.from,
+            to: pop.from,
+            query: "",
+            index: 0,
+            mode: "card",
+            trigger: "@",
+            coords: pop.coords,
+          });
+          return;
+        }
+
+        if (action === "insert_image") {
+          runImmediateStructuralAction((v) => {
+            v.dispatch(v.state.tr.delete(pop.from, pop.to));
+          });
+          const targetId = objectIdRef.current;
+          try {
+            const asset = await api.pickAndStoreImage(spaceIdRef.current);
+            if (!asset || objectIdRef.current !== targetId) return;
+            const imgNode = gapacitiesSchema.nodes.image.create({
+              id: makeBlockId(),
+              mediaId: asset.id,
+              caption: "",
+              width: "standard",
+            });
+            runImmediateStructuralAction((v) => {
+              replaceBlockWithNode(v, pop.blockId, imgNode, true);
+            });
+            onToastRef.current(
+              translate(langRef.current, "editor.toast.imageSavedLocal", { filename: asset.filename }),
+              "success",
+            );
+          } catch (e) {
+            onToastRef.current(extractErrorMessage(e), "error");
+          }
+          return;
+        }
+
+        if (action === "divider") {
+          const divNode = gapacitiesSchema.nodes.divider.create({
+            id: makeBlockId(),
+            width: "standard",
+          });
+          runImmediateStructuralAction((v) => {
+            replaceBlockWithNode(v, pop.blockId, divNode, true);
+          });
+          return;
+        }
+
+        runImmediateStructuralAction((v) => {
+          v.dispatch(v.state.tr.delete(pop.from, pop.to));
+          turnBlocksInto(
+            v,
+            new Set([pop.blockId]),
+            action,
+            translate(langRef.current, "editor.blockGroupDefault"),
+            pop.blockId,
+          );
+          if (action === "code") {
+            const entry = findTopLevelBlockById(v.state.doc, pop.blockId);
+            if (entry) {
+              v.dispatch(v.state.tr.setNodeMarkup(entry.pos, undefined, { ...entry.node.attrs, language: "rust" }));
             }
           }
+          focusBlockById(v, pop.blockId, "start");
+        });
+      },
+      [runImmediateStructuralAction],
+    );
+
+    const applyMentionPick = useCallback(
+      (pop: ActivePopoverState, hit: SearchHit) => {
+        setPopover(null);
+        setMentionTypeMeta(hit.objectId, { icon: hit.typeIcon, color: hit.typeColor });
+        setMentionCacheTick((v) => v + 1);
+        if (pop.mode === "card") {
+          const cardNode = gapacitiesSchema.nodes.object_ref.create({
+            id: makeBlockId(),
+            refObjectId: hit.objectId,
+            display: "wide_card",
+            width: "standard",
+          });
+          runImmediateStructuralAction((v) => {
+            replaceBlockWithNode(v, pop.blockId, cardNode, true);
+          });
+          return;
         }
-      }
+        runImmediateStructuralAction((v) => {
+          replaceRangeWithMention(v, pop.from, pop.to, hit.objectId, hit.title);
+        });
+      },
+      [runImmediateStructuralAction],
+    );
 
-      // 2. Check clipboard for URL -> offer instant Capacities Weblink card conversion!
-      const pasted = e.clipboardData?.getData("text")?.trim() || "";
-      if (looksLikeStrictHttpUrl(pasted)) {
-        setUrlPastePrompt({ blockId, url: pasted, converting: false });
-      }
-    };
+    const applyInlineCreateFromMention = useCallback(
+      async (pop: ActivePopoverState, ot: ObjectType) => {
+        setPopover(null);
+        const targetId = objectIdRef.current;
+        try {
+          const created = await api.createObject({
+            spaceId: spaceIdRef.current,
+            typeId: ot.id,
+            title: pop.query.trim() || translate(langRef.current, "editor.newObjectTitle", { name: typeName(ot) }),
+          });
+          setMentionTypeMeta(created.object.id, { icon: ot.icon, color: ot.color });
+          setMentionCacheTick((v) => v + 1);
+          onBootstrapRefreshRef.current?.();
+          if (objectIdRef.current !== targetId) return;
 
-    const handleContentChange = (blockId: string, val: string, fromCompositionEnd = false) => {
-      setIsTypingInEditor(true);
-      setTextSelection((cur) => (cur?.blockId === blockId ? null : cur));
-      if (urlPastePrompt && urlPastePrompt.blockId === blockId && !val.includes(urlPastePrompt.url)) {
-        setUrlPastePrompt(null);
-      }
+          if (pop.mode === "card") {
+            const cardNode = gapacitiesSchema.nodes.object_ref.create({
+              id: makeBlockId(),
+              refObjectId: created.object.id,
+              display: "wide_card",
+              width: "standard",
+            });
+            runImmediateStructuralAction((v) => {
+              replaceBlockWithNode(v, pop.blockId, cardNode, true);
+            });
+          } else {
+            runImmediateStructuralAction((v) => {
+              replaceRangeWithMention(v, pop.from, pop.to, created.object.id, created.object.title);
+            });
+          }
+          onToastRef.current(
+            translate(langRef.current, "editor.toast.createdAndLinked", {
+              type: typeName(ot),
+              title: created.object.title,
+            }),
+            "success",
+          );
+        } catch (e) {
+          onToastRef.current(extractErrorMessage(e), "error");
+        }
+      },
+      [runImmediateStructuralAction, typeName],
+    );
 
-      // CRITICAL: Japanese IME composition safety — update controlled text without triggering
-      // Markdown prefix conversion, popovers, Undo checkpoints, or debounced saves mid-composition!
-      if (isComposingRef.current && !fromCompositionEnd) {
-        commitBlocks(
-          (prev) => prev.map((b) => (b.id === blockId ? { ...b, content: val } : b)),
-          false,
-          { skipHistory: true, skipSave: true },
-        );
-        return;
-      }
+    const applyInlineTagPick = useCallback(
+      async (pop: ActivePopoverState, existingTag: Tag | null, rawName: string) => {
+        setPopover(null);
+        const cleanName = existingTag ? existingTag.name : rawName.trim().replace(/^#/, "");
+        if (!cleanName) return;
+        const targetId = objectIdRef.current;
 
-      // Markdown prefix auto-conversion
-      const block = latestBlocksRef.current.find((b) => b.id === blockId);
-      if (block && block.blockType === "paragraph") {
-        const prefixMap: [string, BlockType, Record<string, unknown>][] = [
-          ["# ", "heading1", {}],
-          ["## ", "heading2", {}],
-          ["### ", "heading3", {}],
-          ["- ", "bullet", {}],
-          ["* ", "bullet", {}],
-          ...(!editorPrefs?.disableAutoNumberedLists
-            ? ([["1. ", "numbered", {}]] as [string, BlockType, Record<string, unknown>][])
-            : []),
-          ["[] ", "todo", { checked: false, priority: "medium" }],
-          ["[ ] ", "todo", { checked: false, priority: "medium" }],
-          ["> ", "quote", {}],
-          ["```", "code", { language: "plaintext" }],
-        ];
-        for (const [prefix, targetType, extraProps] of prefixMap) {
-          if (val === prefix) {
-            commitBlocks(
-              (prev) =>
-                prev.map((b) =>
-                  b.id === blockId
-                    ? { ...b, blockType: targetType, content: "", props: { ...b.props, ...extraProps } }
-                    : b,
-                ),
-              true,
-            );
-            setPopover(null);
+        let tagId = existingTag?.id;
+        if (!tagId) {
+          try {
+            const color = CURATED_COLORS[tagsRef.current.length % CURATED_COLORS.length];
+            const created = await api.createTag({
+              spaceId: spaceIdRef.current,
+              name: cleanName,
+              color,
+              description: "",
+            });
+            tagId = created.id;
+            onBootstrapRefreshRef.current?.();
+          } catch (e) {
+            onToastRef.current(extractErrorMessage(e), "error");
             return;
           }
         }
-        if (val === "---") {
-          const newParaId = makeClientId();
-          commitBlocks((prev) => {
-            const idx = prev.findIndex((b) => b.id === blockId);
-            if (idx < 0) return prev;
-            const copy = [...prev];
-            copy[idx] = { ...copy[idx], blockType: "divider", content: "", props: {} };
-            copy.splice(idx + 1, 0, {
-              id: newParaId,
-              blockType: "paragraph",
-              content: "",
-              props: {},
-            });
-            return copy;
-          }, true);
-          focusBlock(newParaId);
-          return;
-        }
-      }
 
-      commitBlocks((prev) => prev.map((b) => (b.id === blockId ? { ...b, content: val } : b)));
-
-      // Trigger Slash (/), Quick-Create (+), Mention (@ or [[), or Inline Tag (#) relative to caret!
-      if (val.startsWith("/")) {
-        setPopover({ kind: "slash", blockId, query: val.slice(1).toLowerCase(), index: 0 });
-        return;
-      }
-      if (val.startsWith("+")) {
-        setPopover({ kind: "quick_create", blockId, query: val.slice(1).toLowerCase(), index: 0 });
-        return;
-      }
-
-      const el = refsMap.current.get(blockId);
-      const caret = el ? (el.selectionStart ?? val.length) : val.length;
-      const beforeCaret = val.slice(0, caret);
-
-      // Check [[ trigger before caret
-      const wikiIdx = beforeCaret.lastIndexOf("[[");
-      if (wikiIdx !== -1 && (wikiIdx === 0 || beforeCaret[wikiIdx - 1] !== "@")) {
-        const tail = beforeCaret.slice(wikiIdx + 2);
-        if (!tail.includes("]]") && !tail.includes("\n")) {
-          setPopover({ kind: "mention", blockId, query: tail, index: 0, mode: "inline", trigger: "[[" });
-          return;
-        }
-      }
-
-      // Check @ trigger before caret
-      const atIdx = beforeCaret.lastIndexOf("@");
-      if (atIdx !== -1 && (atIdx === 0 || /\s/.test(beforeCaret[atIdx - 1]))) {
-        const tail = beforeCaret.slice(atIdx + 1);
-        if (!tail.startsWith("[[") && !tail.includes(" ") && !tail.includes("\n")) {
-          setPopover({ kind: "mention", blockId, query: tail, index: 0, mode: "inline", trigger: "@" });
-          return;
-        }
-      }
-
-      // Check # inline tag trigger before caret
-      const hashIdx = beforeCaret.lastIndexOf("#");
-      if (hashIdx !== -1 && (hashIdx === 0 || /\s/.test(beforeCaret[hashIdx - 1]))) {
-        const tail = beforeCaret.slice(hashIdx + 1);
-        if (tail.length > 0 && !tail.startsWith("#") && !tail.includes(" ") && !tail.includes("\n")) {
-          setPopover({ kind: "tag", blockId, query: tail, index: 0 });
-          return;
-        }
-      }
-
-      if (popover && popover.blockId === blockId) {
-        setPopover(null);
-      }
-    };
-
-    const applySlashAction = async (
-      blockId: string,
-      action: BlockType | "insert_image" | "insert_object_ref",
-    ) => {
-      setPopover(null);
-      if (action === "insert_object_ref") {
-        setPopover({ kind: "mention", blockId, query: "", index: 0, mode: "card", trigger: "@" });
-        return;
-      }
-      if (action === "insert_image") {
-        const targetId = objectIdRef.current;
-        try {
-          const asset = await api.pickAndStoreImage(spaceId);
-          if (!asset || objectIdRef.current !== targetId) return;
-          const newParaId = makeClientId();
-          commitBlocks((prev) => {
-            const idx = prev.findIndex((b) => b.id === blockId);
-            if (idx < 0) return prev;
-            const copy = [...prev];
-            copy[idx] = {
-              ...copy[idx],
-              blockType: "image",
-              content: "",
-              props: { mediaId: asset.id, caption: "" },
-            };
-            copy.splice(idx + 1, 0, {
-              id: newParaId,
-              blockType: "paragraph",
-              content: "",
-              props: {},
-            });
-            return copy;
-          }, true);
-          onToastRef.current(t("editor.toast.imageSavedLocal", { filename: asset.filename }), "success");
-          focusBlock(newParaId);
-        } catch (e) {
-          onToastRef.current(extractErrorMessage(e), "error");
-        }
-        return;
-      }
-
-      const extraProps: Record<string, unknown> =
-        action === "todo"
-          ? { checked: false, priority: "medium" }
-          : action === "callout"
-            ? { tone: "info" }
-            : action === "code"
-              ? { language: "rust" }
-              : action === "toggle"
-                ? { collapsed: false, details: "" }
-                : {};
-
-      if (action === "divider") {
-        const nextId = makeClientId();
-        commitBlocks((prev) => {
-          const idx = prev.findIndex((b) => b.id === blockId);
-          if (idx < 0) return prev;
-          const copy = [...prev];
-          copy[idx] = { ...copy[idx], blockType: "divider", content: "", props: {} };
-          copy.splice(idx + 1, 0, {
-            id: nextId,
-            blockType: "paragraph",
-            content: "",
-            props: {},
-          });
-          return copy;
-        }, true);
-        focusBlock(nextId);
-        return;
-      }
-
-      commitBlocks(
-        (prev) =>
-          prev.map((b) =>
-            b.id === blockId ? { ...b, blockType: action, content: "", props: { ...b.props, ...extraProps } } : b,
-          ),
-        true,
-      );
-      focusBlock(blockId);
-    };
-
-    // Caret-aware mention insertion: replaces ONLY `[triggerIdx .. caret]` and preserves trailing text!
-    const insertInlineMentionText = (blockId: string, targetId: string, title: string, trigger: "@" | "[[") => {
-      const el = refsMap.current.get(blockId);
-      const token = `@[[${targetId}|${title}]] `;
-      let nextCaret: number | "end" = "end";
-      commitBlocks(
-        (prev) =>
-          prev.map((b) => {
-            if (b.id !== blockId) return b;
-            const caret = el ? Math.min(b.content.length, el.selectionStart ?? b.content.length) : b.content.length;
-            const head = b.content.slice(0, caret);
-            const tail = b.content.slice(caret);
-            const idx = head.lastIndexOf(trigger);
-            const before = idx >= 0 ? head.slice(0, idx) : head;
-            nextCaret = before.length + token.length;
-            return { ...b, content: `${before}${token}${tail}` };
-          }),
-        true,
-      );
-      focusBlock(blockId, nextCaret);
-    };
-
-    const applyMentionPick = (
-      blockId: string,
-      hit: SearchHit,
-      mode: "inline" | "card",
-      trigger: "@" | "[[",
-    ) => {
-      setPopover(null);
-      setMentionTypeMeta(hit.objectId, { icon: hit.typeIcon, color: hit.typeColor });
-      if (mode === "card") {
-        const nextId = makeClientId();
-        commitBlocks((prev) => {
-          const idx = prev.findIndex((b) => b.id === blockId);
-          if (idx < 0) return prev;
-          const copy = [...prev];
-          copy[idx] = {
-            ...copy[idx],
-            blockType: "object_ref",
-            content: "",
-            props: { refObjectId: hit.objectId, display: "wide_card" },
-          };
-          copy.splice(idx + 1, 0, {
-            id: nextId,
-            blockType: "paragraph",
-            content: "",
-            props: {},
-          });
-          return copy;
-        }, true);
-        focusBlock(nextId);
-        return;
-      }
-      insertInlineMentionText(blockId, hit.objectId, hit.title, trigger);
-    };
-
-    // From-the-flow creation inside @ / [[ mention popover!
-    const applyInlineCreateFromMention = async (
-      blockId: string,
-      title: string,
-      ot: ObjectType,
-      mode: "inline" | "card",
-      trigger: "@" | "[[",
-    ) => {
-      setPopover(null);
-      const targetId = objectIdRef.current;
-      try {
-        const created = await api.createObject({
-          spaceId,
-          typeId: ot.id,
-          title: title.trim() || t("editor.newObjectTitle", { name: typeName(ot) }),
-        });
-        setMentionTypeMeta(created.object.id, { icon: ot.icon, color: ot.color });
-        onBootstrapRefresh?.();
         if (objectIdRef.current !== targetId) return;
-        if (mode === "card") {
-          const nextId = makeClientId();
-          commitBlocks((prev) => {
-            const idx = prev.findIndex((b) => b.id === blockId);
-            if (idx < 0) return prev;
-            const copy = [...prev];
-            copy[idx] = {
-              ...copy[idx],
-              blockType: "object_ref",
-              content: "",
-              props: { refObjectId: created.object.id, display: "wide_card" },
-            };
-            copy.splice(idx + 1, 0, {
-              id: nextId,
-              blockType: "paragraph",
-              content: "",
-              props: {},
-            });
-            return copy;
-          }, true);
-          focusBlock(nextId);
-        } else {
-          insertInlineMentionText(blockId, created.object.id, created.object.title, trigger);
+        if (tagId && onAttachTagRef.current) {
+          onAttachTagRef.current(tagId);
         }
-        onToastRef.current(
-          t("editor.toast.createdAndLinked", { type: typeName(ot), title: created.object.title }),
-          "success",
-        );
-      } catch (e) {
-        onToastRef.current(extractErrorMessage(e), "error");
-      }
-    };
 
-    const applyInlineTagPick = async (blockId: string, existingTag: Tag | null, rawName: string) => {
-      setPopover(null);
-      const cleanName = existingTag ? existingTag.name : rawName.trim().replace(/^#/, "");
-      if (!cleanName) return;
-      const targetId = objectIdRef.current;
-      const el = refsMap.current.get(blockId);
-      const savedCaret = el ? (el.selectionStart ?? undefined) : undefined;
-
-      let tagId = existingTag?.id;
-      if (!tagId) {
-        try {
-          const color = CURATED_COLORS[tags.length % CURATED_COLORS.length];
-          const created = await api.createTag({
-            spaceId,
-            name: cleanName,
-            color,
-            description: "",
-          });
-          tagId = created.id;
-          onBootstrapRefresh?.();
-        } catch (e) {
-          onToastRef.current(extractErrorMessage(e), "error");
-          return;
-        }
-      }
-
-      if (objectIdRef.current !== targetId) return;
-
-      if (tagId && onAttachTag) {
-        onAttachTag(tagId);
-      }
-
-      const token = `#${cleanName} `;
-      let nextCaret: number | "end" = "end";
-      commitBlocks(
-        (prev) =>
-          prev.map((b) => {
-            if (b.id !== blockId) return b;
-            const caret = Math.min(b.content.length, savedCaret ?? b.content.length);
-            const head = b.content.slice(0, caret);
-            const tail = b.content.slice(caret);
-            const hashIdx = head.lastIndexOf("#");
-            const before = hashIdx >= 0 ? head.slice(0, hashIdx) : head;
-            nextCaret = before.length + token.length;
-            return { ...b, content: `${before}${token}${tail}` };
-          }),
-        true,
-      );
-      focusBlock(blockId, nextCaret);
-    };
-
-    const applyQuickCreate = async (blockId: string, ot: ObjectType) => {
-      if (ot.slug === "weblink" && onOpenAddWeblink) {
-        setPopover(null);
-        commitBlocks(
-          (prev) =>
-            prev.map((b) =>
-              b.id === blockId && (b.content.startsWith("/") || b.content.startsWith("+"))
-                ? { ...b, content: "" }
-                : b,
-            ),
-          true,
-        );
-        onOpenAddWeblink();
-        return;
-      }
-      const targetId = objectIdRef.current;
-      const block = latestBlocksRef.current.find((b) => b.id === blockId);
-      const typedTitle = block?.content.startsWith("+") ? block.content.slice(1).trim() : "";
-      const title = typedTitle || t("editor.newObjectTitle", { name: typeName(ot) });
-      setPopover(null);
-      try {
-        const created = await api.createObject({
-          spaceId,
-          typeId: ot.id,
-          title,
+        runImmediateStructuralAction((v) => {
+          replaceRangeWithTag(v, pop.from, pop.to, cleanName);
         });
-        setMentionTypeMeta(created.object.id, { icon: ot.icon, color: ot.color });
-        onBootstrapRefresh?.();
-        if (objectIdRef.current !== targetId) return;
-        const nextId = makeClientId();
-        commitBlocks((prev) => {
-          const idx = prev.findIndex((b) => b.id === blockId);
-          if (idx < 0) return prev;
-          const copy = [...prev];
-          copy[idx] = {
-            ...copy[idx],
-            blockType: "object_ref",
-            content: "",
-            props: { refObjectId: created.object.id, display: "wide_card" },
-          };
-          copy.splice(idx + 1, 0, {
-            id: nextId,
-            blockType: "paragraph",
-            content: "",
-            props: {},
-          });
-          return copy;
-        }, true);
-        onToastRef.current(
-          t("editor.toast.createdAndEmbedded", { type: typeName(ot), title: created.object.title }),
-          "success",
-        );
-        focusBlock(nextId);
-      } catch (e) {
-        onToastRef.current(extractErrorMessage(e), "error");
-      }
-    };
-
-    const moveBlock = (blockId: string, delta: -1 | 1) => {
-      commitBlocks((prev) => {
-        const idx = prev.findIndex((b) => b.id === blockId);
-        const nextIdx = idx + delta;
-        if (idx < 0 || nextIdx < 0 || nextIdx >= prev.length) return prev;
-        const copy = [...prev];
-        const [item] = copy.splice(idx, 1);
-        copy.splice(nextIdx, 0, item);
-        return copy;
-      }, true);
-      focusBlock(blockId);
-    };
-
-    const insertAdjacentBlock = useCallback(
-      (blockId: string, position: "above" | "below") => {
-        const nid = makeClientId();
-        setBlockMenu(null);
-        setSelectedIds(new Set());
-        commitBlocks((prev) => {
-          const idx = prev.findIndex((b) => b.id === blockId);
-          if (idx < 0) return prev;
-          const copy = [...prev];
-          const insertAt = position === "above" ? idx : idx + 1;
-          copy.splice(insertAt, 0, {
-            id: nid,
-            blockType: "paragraph",
-            content: "",
-            props: {},
-          });
-          return copy;
-        }, true);
-        focusBlock(nid, 0);
       },
-      [commitBlocks, focusBlock],
+      [runImmediateStructuralAction],
     );
 
-    const buildConvertedBlock = (b: LocalBlock, targetType: BlockType): LocalBlock => {
-      if (NON_TEXT_BLOCK_TYPES.has(b.blockType) && targetType !== "divider") {
-        return b;
+    const applyQuickCreate = useCallback(
+      async (pop: ActivePopoverState, ot: ObjectType) => {
+        if (ot.slug === "weblink" && onOpenAddWeblinkRef.current) {
+          setPopover(null);
+          runImmediateStructuralAction((v) => {
+            v.dispatch(v.state.tr.delete(pop.from, pop.to));
+          });
+          onOpenAddWeblinkRef.current();
+          return;
+        }
+        const targetId = objectIdRef.current;
+        const typedTitle = pop.kind === "quick_create" ? pop.query.trim() : "";
+        const title = typedTitle || translate(langRef.current, "editor.newObjectTitle", { name: typeName(ot) });
+        setPopover(null);
+        try {
+          const created = await api.createObject({
+            spaceId: spaceIdRef.current,
+            typeId: ot.id,
+            title,
+          });
+          setMentionTypeMeta(created.object.id, { icon: ot.icon, color: ot.color });
+          setMentionCacheTick((v) => v + 1);
+          onBootstrapRefreshRef.current?.();
+          if (objectIdRef.current !== targetId) return;
+
+          const cardNode = gapacitiesSchema.nodes.object_ref.create({
+            id: makeBlockId(),
+            refObjectId: created.object.id,
+            display: "wide_card",
+            width: "standard",
+          });
+          runImmediateStructuralAction((v) => {
+            replaceBlockWithNode(v, pop.blockId, cardNode, true);
+          });
+          onToastRef.current(
+            translate(langRef.current, "editor.toast.createdAndEmbedded", {
+              type: typeName(ot),
+              title: created.object.title,
+            }),
+            "success",
+          );
+        } catch (e) {
+          onToastRef.current(extractErrorMessage(e), "error");
+        }
+      },
+      [runImmediateStructuralAction, typeName],
+    );
+
+    // Keep latest popover navigation/selection handler in a ref for ProseMirror `handleKeyDown`
+    const popoverKeyHandlerRef = useRef<(e: KeyboardEvent) => boolean>(() => false);
+    popoverKeyHandlerRef.current = (e: KeyboardEvent) => {
+      const pop = popoverRef.current;
+      if (!pop) return false;
+      const count =
+        pop.kind === "slash"
+          ? filteredSlash.length + filteredSlashTypes.length
+          : pop.kind === "mention"
+            ? mentionHits.length + inlineCreateTypes.length
+            : pop.kind === "tag"
+              ? filteredInlineTags.length + (pop.query.trim() && !exactInlineTagMatch ? 1 : 0)
+              : filteredQuickTypes.length;
+
+      if (e.key === "ArrowDown" && count > 0) {
+        e.preventDefault();
+        setPopover({ ...pop, index: (pop.index + 1) % count });
+        return true;
       }
-      if (b.blockType === targetType) return b;
-
-      const preservedWidth = b.props.width ? { width: b.props.width } : {};
-      const preservedDetails =
-        b.blockType === "toggle" &&
-        targetType !== "toggle" &&
-        typeof b.props.details === "string" &&
-        b.props.details.trim()
-          ? `${b.content ? "\n" : ""}${b.props.details}`
-          : "";
-      const nextContent =
-        targetType === "divider" ? "" : `${b.content}${preservedDetails}`;
-
-      let nextProps: Record<string, unknown> = { ...preservedWidth };
-      if (targetType === "todo") {
-        nextProps = {
-          ...nextProps,
-          checked: Boolean(b.props.checked),
-          priority: b.props.priority || "medium",
-          ...(b.props.indent ? { indent: b.props.indent } : {}),
-        };
-      } else if (targetType === "bullet" || targetType === "numbered") {
-        if (b.props.indent) nextProps.indent = b.props.indent;
-      } else if (targetType === "callout") {
-        nextProps.tone = b.props.tone || "info";
-      } else if (targetType === "code") {
-        nextProps.language = b.props.language || "plaintext";
-      } else if (targetType === "toggle") {
-        nextProps.collapsed = Boolean(b.props.collapsed);
-        nextProps.details = typeof b.props.details === "string" ? b.props.details : "";
-      } else if (targetType === "group") {
-        nextProps.label = b.props.label || translate(langRef.current, "editor.blockGroupDefault");
+      if (e.key === "ArrowUp" && count > 0) {
+        e.preventDefault();
+        setPopover({ ...pop, index: (pop.index - 1 + count) % count });
+        return true;
       }
-
-      return {
-        ...b,
-        blockType: targetType,
-        content: nextContent,
-        props: nextProps,
-      };
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setPopover(null);
+        return true;
+      }
+      if (e.key === "Enter" && count > 0) {
+        e.preventDefault();
+        if (pop.kind === "slash") {
+          if (pop.index < filteredSlash.length) {
+            void applySlashAction(pop, filteredSlash[pop.index].type);
+          } else {
+            const ot = filteredSlashTypes[pop.index - filteredSlash.length];
+            if (ot) void applyQuickCreate(pop, ot);
+          }
+        } else if (pop.kind === "mention") {
+          if (pop.index < mentionHits.length) {
+            applyMentionPick(pop, mentionHits[pop.index]);
+          } else {
+            const ot = inlineCreateTypes[pop.index - mentionHits.length];
+            if (ot) void applyInlineCreateFromMention(pop, ot);
+          }
+        } else if (pop.kind === "tag") {
+          if (pop.index < filteredInlineTags.length) {
+            void applyInlineTagPick(pop, filteredInlineTags[pop.index], filteredInlineTags[pop.index].name);
+          } else {
+            void applyInlineTagPick(pop, null, pop.query);
+          }
+        } else if (pop.kind === "quick_create") {
+          const ot = filteredQuickTypes[pop.index];
+          if (ot) void applyQuickCreate(pop, ot);
+        }
+        return true;
+      }
+      return false;
     };
 
+    // ---------- Block Structural Actions ----------
     const applyTurnBlocksInto = useCallback(
       (targetIds: ReadonlySet<string>, nextType: BlockType) => {
-        if (targetIds.size === 0) return;
-        commitBlocks((prev) => {
-          let changed = false;
-          const next = prev.map((b) => {
-            if (!targetIds.has(b.id)) return b;
-            const converted = buildConvertedBlock(b, nextType);
-            if (converted !== b) changed = true;
-            return converted;
-          });
-          return changed ? next : prev;
-        }, true);
+        runImmediateStructuralAction((v) => {
+          turnBlocksInto(
+            v,
+            targetIds,
+            nextType,
+            translate(langRef.current, "editor.blockGroupDefault"),
+          );
+        });
       },
-      [commitBlocks],
+      [runImmediateStructuralAction],
     );
 
     const applyToggleBlockType = useCallback(
       (targetIds: ReadonlySet<string>, kind: "todo" | "quote" | "toggle") => {
-        if (targetIds.size === 0) return;
-        const targets = latestBlocksRef.current.filter(
-          (b) => targetIds.has(b.id) && !NON_TEXT_BLOCK_TYPES.has(b.blockType),
-        );
-        if (targets.length === 0) return;
-        const allAlreadyKind = targets.every((b) => b.blockType === kind);
-        applyTurnBlocksInto(targetIds, allAlreadyKind ? "paragraph" : kind);
+        runImmediateStructuralAction((v) => {
+          toggleBlocksKind(v, targetIds, kind);
+        });
       },
-      [applyTurnBlocksInto],
+      [runImmediateStructuralAction],
     );
 
     const applySetBlocksWidth = useCallback(
       (targetIds: ReadonlySet<string>, width: BlockWidthMode) => {
-        if (targetIds.size === 0) return;
-        commitBlocks(
-          (prev) =>
-            prev.map((b) =>
-              targetIds.has(b.id) ? { ...b, props: { ...b.props, width } } : b,
-            ),
-          true,
-        );
+        runImmediateStructuralAction((v) => {
+          setBlocksWidth(v, targetIds, width);
+        });
       },
-      [commitBlocks],
+      [runImmediateStructuralAction],
     );
 
     const applyMoveBlocks = useCallback(
       (targetIds: ReadonlySet<string>, delta: -1 | 1) => {
-        if (targetIds.size === 0) return;
-        commitBlocks((prev) => {
-          let firstIdx = -1;
-          let lastIdx = -1;
-          for (let i = 0; i < prev.length; i++) {
-            if (targetIds.has(prev[i].id)) {
-              if (firstIdx === -1) firstIdx = i;
-              lastIdx = i;
-            }
-          }
-          if (firstIdx < 0) return prev;
-          if (delta < 0 && firstIdx === 0) return prev;
-          if (delta > 0 && lastIdx >= prev.length - 1) return prev;
-          const insertIndex = delta < 0 ? firstIdx - 1 : Math.min(prev.length, lastIdx + 2);
-          return reorderBlocksByIds(prev, targetIds, insertIndex);
-        }, true);
+        runImmediateStructuralAction((v) => {
+          moveBlocksByDelta(v, targetIds, delta);
+        });
       },
-      [commitBlocks],
+      [runImmediateStructuralAction],
     );
 
     const applyIndentBlocks = useCallback(
       (targetIds: ReadonlySet<string>, delta: -1 | 1) => {
-        if (targetIds.size === 0) return;
-        commitBlocks((prev) => {
-          let changed = false;
-          const next = prev.map((b) => {
-            if (
-              !targetIds.has(b.id) ||
-              (b.blockType !== "bullet" && b.blockType !== "numbered" && b.blockType !== "todo")
-            ) {
-              return b;
-            }
-            const cur = Number(b.props.indent || 0);
-            const nextIndent = Math.max(0, Math.min(3, cur + delta));
-            if (nextIndent === cur) return b;
-            changed = true;
-            return { ...b, props: { ...b.props, indent: nextIndent } };
-          });
-          return changed ? next : prev;
-        }, true);
+        runImmediateStructuralAction((v) => {
+          indentBlocks(v, targetIds, delta);
+        });
       },
-      [commitBlocks],
+      [runImmediateStructuralAction],
     );
 
     const applyDuplicateBlocks = useCallback(
       (targetIds: ReadonlySet<string>) => {
-        if (targetIds.size === 0) return;
-        const clonedIds: string[] = [];
-        commitBlocks((prev) => {
-          const targets = prev.filter((b) => targetIds.has(b.id));
-          if (targets.length === 0) return prev;
-          let lastIdx = -1;
-          for (let i = prev.length - 1; i >= 0; i--) {
-            if (targetIds.has(prev[i].id)) {
-              lastIdx = i;
-              break;
-            }
-          }
-          const clones: LocalBlock[] = targets.map((b) => {
-            const cid = makeClientId();
-            clonedIds.push(cid);
-            return { ...b, id: cid, props: { ...b.props } };
-          });
-          const copy = [...prev];
-          copy.splice(lastIdx + 1, 0, ...clones);
-          return copy;
-        }, true);
+        let clonedIds: string[] = [];
+        runImmediateStructuralAction((v) => {
+          clonedIds = duplicateBlocksInView(v, targetIds);
+        });
         if (clonedIds.length > 0) {
           setSelectedIds(new Set(clonedIds));
           lastSelectionAnchorIdRef.current = clonedIds[0];
         }
       },
-      [commitBlocks],
+      [runImmediateStructuralAction],
     );
 
     const applyDeleteBlocks = useCallback(
       (targetIds: ReadonlySet<string>) => {
-        if (targetIds.size === 0) return;
         setBlockMenu(null);
         setSelectedIds(new Set());
-        commitBlocks((prev) => {
-          const remaining = prev.filter((b) => !targetIds.has(b.id));
-          if (remaining.length === 0) {
-            return [{ id: makeClientId(), blockType: "paragraph", content: "", props: {} }];
-          }
-          return remaining;
-        }, true);
+        runImmediateStructuralAction((v) => {
+          deleteBlocksInView(v, targetIds);
+        });
       },
-      [commitBlocks],
+      [runImmediateStructuralAction],
     );
 
     const applyGroupBlocks = useCallback(
       (targetIds: ReadonlySet<string>) => {
         if (targetIds.size === 0) return;
         let createdGroupId: string | null = null;
-        commitBlocks((prev) => {
-          const selected = prev.filter((b) => targetIds.has(b.id));
-          const firstIdx = prev.findIndex((b) => targetIds.has(b.id));
-          if (firstIdx < 0 || selected.length === 0) return prev;
-          const mergedText = selected
-            .map((b) => {
-              if (b.blockType === "toggle" && typeof b.props.details === "string" && b.props.details.trim()) {
-                return [b.content, b.props.details].filter(Boolean).join("\n");
-              }
-              return b.content;
-            })
-            .filter(Boolean)
-            .join("\n");
-          createdGroupId = makeClientId();
-          const groupBlock: LocalBlock = {
-            id: createdGroupId,
-            blockType: "group",
-            content: mergedText,
-            props: {
-              label:
-                selected.length === 1
-                  ? t("editor.blockGroupDefault")
-                  : t("editor.groupedLabel", { count: selected.length }),
-            },
-          };
-          const remaining = prev.filter((b) => !targetIds.has(b.id));
-          remaining.splice(firstIdx, 0, groupBlock);
-          return remaining;
-        }, true);
+        const label =
+          targetIds.size === 1
+            ? translate(langRef.current, "editor.blockGroupDefault")
+            : translate(langRef.current, "editor.groupedLabel", { count: targetIds.size });
+        runImmediateStructuralAction((v) => {
+          createdGroupId = groupBlocksInView(v, targetIds, label);
+        });
         setBlockMenu(null);
         setSelectedIds(createdGroupId ? new Set([createdGroupId]) : new Set());
-        onToastRef.current(t("editor.toast.grouped"), "info");
+        onToastRef.current(translate(langRef.current, "editor.toast.grouped"), "info");
       },
-      [commitBlocks, t],
+      [runImmediateStructuralAction],
     );
 
     const applyCopyBlocks = useCallback(
@@ -2049,36 +1622,743 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           ?.writeText(text)
           .then(() => {
             onToastRef.current(
-              format === "markdown" ? t("editor.toast.copiedMarkdown") : t("editor.toast.copiedText"),
+              translate(
+                langRef.current,
+                format === "markdown" ? "editor.toast.copiedMarkdown" : "editor.toast.copiedText",
+              ),
               "success",
             );
           })
           .catch(() => {
-            onToastRef.current(t("object.toast.clipboardCopyFailed"), "error");
+            onToastRef.current(translate(langRef.current, "object.toast.clipboardCopyFailed"), "error");
           });
       },
-      [t],
+      [],
     );
 
-    const groupSelectedBlocks = () => {
-      if (selectedIds.size < 2) return;
-      applyGroupBlocks(selectedIds);
-    };
+    const insertAdjacentBlock = useCallback(
+      (blockId: string, position: "above" | "below") => {
+        setBlockMenu(null);
+        setSelectedIds(new Set());
+        runImmediateStructuralAction((v) => {
+          insertAdjacentParagraph(v, blockId, position);
+        });
+      },
+      [runImmediateStructuralAction],
+    );
+
+    // ---------- Open Link Editor inside Selection Toolbar ----------
+    const openLinkEditor = useCallback(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      const { state } = view;
+      const { from, to, empty } = state.selection;
+      const existing = getActiveLinkRange(state);
+      if (empty && !existing) return;
+
+      const targetFrom = empty && existing ? existing.from : from;
+      const targetTo = empty && existing ? existing.to : to;
+      if (empty && existing) {
+        view.dispatch(state.tr.setSelection(TextSelection.create(state.doc, existing.from, existing.to)));
+      }
+      setTurnIntoOpen(false);
+      setCollapsedLinkPill(null);
+      setLinkEditState({
+        url: existing?.href || "https://",
+        from: targetFrom,
+        to: targetTo,
+      });
+      requestAnimationFrame(() => {
+        linkInputRef.current?.focus();
+        linkInputRef.current?.select();
+      });
+    }, []);
+
+    const commitLinkEditor = useCallback(() => {
+      const view = viewRef.current;
+      const edit = linkEditStateRef.current;
+      if (!view || !edit) return;
+      const trimmed = edit.url.trim();
+      if (!trimmed) {
+        runImmediateStructuralAction((v) => {
+          v.dispatch(
+            v.state.tr.setSelection(
+              TextSelection.create(
+                v.state.doc,
+                Math.min(edit.from, v.state.doc.content.size),
+                Math.min(edit.to, v.state.doc.content.size),
+              ),
+            ),
+          );
+          removeLink(v);
+        });
+        setLinkEditState(null);
+        view.focus();
+        return;
+      }
+      const normalized = /^https?:\/\//i.test(trimmed) || /^mailto:/i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      if (!sanitizeLinkHref(normalized)) {
+        onToastRef.current(translate(langRef.current, "editor.link.invalidUrl"), "error");
+        return;
+      }
+      runImmediateStructuralAction((v) => {
+        v.dispatch(
+          v.state.tr.setSelection(
+            TextSelection.create(
+              v.state.doc,
+              Math.min(edit.from, v.state.doc.content.size),
+              Math.min(edit.to, v.state.doc.content.size),
+            ),
+          ),
+        );
+        setOrUpdateLink(v, normalized);
+      });
+      setLinkEditState(null);
+      view.focus();
+    }, [runImmediateStructuralAction]);
+
+    // ---------- Build ProseMirror Plugins ----------
+    const createEditorPlugins = useCallback(() => {
+      return [
+        history({ depth: 150, newGroupDelay: 450 }),
+        buildGapacitiesInputRulesPlugin(() => editorPrefsRef.current),
+        ...buildGapacitiesKeymapPlugins({
+          onFocusTitle: () => onFocusTitleRef.current?.(),
+          onRequestLinkEdit: openLinkEditor,
+          defaultGroupLabel: () => translate(langRef.current, "editor.blockGroupDefault"),
+        }),
+        gapCursor(),
+        createUniqueBlockIdPlugin(),
+        createBlockDecorationsPlugin(placeholdersRef.current),
+      ];
+    }, [openLinkEditor]);
+
+    // ---------- Mount Unified ProseMirror EditorView ----------
+    useEffect(() => {
+      const mountEl = pmMountRef.current;
+      if (!mountEl) return;
+
+      const initialDoc = parseBlocksToDoc(latestBlocksRef.current);
+      const state = EditorState.create({
+        doc: initialDoc,
+        plugins: createEditorPlugins(),
+      });
+
+      const nodeViews = createGapacitiesNodeViews({
+        getTags: () => tagsRef.current,
+        getTranslation: (key) => translate(langRef.current, key as TranslationKey),
+        mountPortal: (entry) => {
+          setPortals((prev) => {
+            const next = new Map(prev);
+            next.set(entry.key, entry);
+            return next;
+          });
+        },
+        updatePortal: (key, node) => {
+          setPortals((prev) => {
+            const cur = prev.get(key);
+            if (!cur) return prev;
+            const next = new Map(prev);
+            next.set(key, { ...cur, node });
+            return next;
+          });
+        },
+        unmountPortal: (key) => {
+          setPortals((prev) => {
+            if (!prev.has(key)) return prev;
+            const next = new Map(prev);
+            next.delete(key);
+            return next;
+          });
+        },
+      });
+
+      const view = new EditorView(mountEl, {
+        state,
+        nodeViews,
+        attributes: () => ({
+          class: "pm-editor-content",
+          spellcheck: editorPrefsRef.current?.disableSpellcheck ? "false" : "true",
+        }),
+        dispatchTransaction(tr: Transaction) {
+          const nextState = view.state.apply(tr);
+          view.updateState(nextState);
+
+          if (tr.docChanged) {
+            setIsTypingInEditor(true);
+            const serialized = serializeDocToLocalBlocks(nextState.doc);
+            latestBlocksRef.current = serialized;
+            setBlocksSnapshot(serialized);
+
+            const prompt = urlPastePromptRef.current;
+            if (prompt) {
+              const blk = serialized.find((b) => b.id === prompt.blockId);
+              if (!blk || !blk.content.includes(prompt.url)) {
+                setUrlPastePrompt(null);
+              }
+            }
+
+            if (!view.composing) {
+              scheduleSave(serialized, nextImmediateSaveRef.current);
+            }
+          }
+
+          syncUiFromView(view);
+        },
+        handleKeyDown(v, event) {
+          // CRITICAL: Japanese IME composition safety on Windows WebView2!
+          if (event.isComposing || event.keyCode === 229 || v.composing) {
+            return false;
+          }
+
+          if (event.key === "Escape" && urlPastePromptRef.current) {
+            event.preventDefault();
+            setUrlPastePrompt(null);
+            return true;
+          }
+
+          if (popoverRef.current && popoverKeyHandlerRef.current(event)) {
+            return true;
+          }
+
+          if (event.key === "Escape") {
+            if (linkEditStateRef.current) {
+              event.preventDefault();
+              setLinkEditState(null);
+              return true;
+            }
+            if (toolbarSnapRef.current?.visible) {
+              event.preventDefault();
+              toolbarDismissedRangeRef.current = `${v.state.selection.from}:${v.state.selection.to}`;
+              setToolbarSnap(null);
+              setTurnIntoOpen(false);
+              return true;
+            }
+          }
+
+          // Ctrl+G groups multi-selected blocks
+          if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "g" && selectedIdsRef.current.size >= 2) {
+            event.preventDefault();
+            applyGroupBlocks(selectedIdsRef.current);
+            return true;
+          }
+
+          return false;
+        },
+        handlePaste(v, event) {
+          const clipboard = event.clipboardData;
+          if (!clipboard) return false;
+
+          const topBlock = findTopLevelBlockByPos(v.state.doc, v.state.selection.from);
+          const activeBlockId = topBlock?.id || latestBlocksRef.current[latestBlocksRef.current.length - 1]?.id || "";
+
+          // 1. Image paste (screenshots / copied images)
+          if (clipboard.items) {
+            for (let i = 0; i < clipboard.items.length; i++) {
+              const item = clipboard.items[i];
+              if (item.type.startsWith("image/")) {
+                const file = item.getAsFile();
+                if (file) {
+                  event.preventDefault();
+                  void insertImageFile(activeBlockId, file);
+                  return true;
+                }
+              }
+            }
+          }
+
+          const plain = clipboard.getData("text/plain") || "";
+          const html = clipboard.getData("text/html") || "";
+          const trimmed = plain.trim();
+          const inCodeBlock = v.state.selection.$from.parent.type.spec.code;
+
+          // 2. Strict HTTP(S) URL paste -> link selected text OR insert linked URL + Weblink card banner
+          if (!inCodeBlock && looksLikeStrictHttpUrl(trimmed)) {
+            const safeHref = sanitizeLinkHref(trimmed);
+            if (safeHref) {
+              event.preventDefault();
+              if (!v.state.selection.empty) {
+                nextImmediateSaveRef.current = true;
+                try {
+                  setOrUpdateLink(v, safeHref);
+                } finally {
+                  nextImmediateSaveRef.current = false;
+                }
+                return true;
+              }
+              const linkMark = gapacitiesSchema.marks.link.create({ href: safeHref });
+              const tr = v.state.tr.replaceSelectionWith(gapacitiesSchema.text(trimmed, [linkMark]), false);
+              tr.removeStoredMark(gapacitiesSchema.marks.link);
+              v.dispatch(tr.scrollIntoView());
+              setUrlPastePrompt({ blockId: activeBlockId, url: trimmed, converting: false });
+              return true;
+            }
+          }
+
+          // 3. Plain-text Markdown / multi-line paste (when no rich HTML is present and outside code block)
+          if (!inCodeBlock && plain && !html && (plain.includes("\n") || MARKDOWN_PASTE_HINT_RE.test(plain))) {
+            event.preventDefault();
+            if (!plain.includes("\n") && !/^(#{1,3}\s|[-*+]\s|\d+\.\s|\[[ xX]\]\s|>\s|```|---$)/.test(plain)) {
+              const inlineNodes = parseInlineMarkdownToNodes(plain);
+              if (inlineNodes.length > 0) {
+                const slice = new Slice(Fragment.fromArray(inlineNodes), 0, 0);
+                v.dispatch(v.state.tr.replaceSelection(slice).scrollIntoView());
+                return true;
+              }
+            }
+            const parsedBlocks = parseMarkdownTextToBlockNodes(plain);
+            if (parsedBlocks.length > 0) {
+              const slice = new Slice(Fragment.fromArray(parsedBlocks), 1, 1);
+              nextImmediateSaveRef.current = true;
+              try {
+                v.dispatch(v.state.tr.replaceSelection(slice).scrollIntoView());
+              } finally {
+                nextImmediateSaveRef.current = false;
+              }
+              return true;
+            }
+          }
+
+          return false;
+        },
+        handleDOMEvents: {
+          mousedown(_v, event) {
+            if ((event.ctrlKey || event.metaKey) && event.shiftKey) {
+              event.preventDefault();
+              return true;
+            }
+            if (event.button === 0) {
+              isPointerSelectingRef.current = true;
+              setToolbarSnap(null);
+              setTurnIntoOpen(false);
+              if (!linkEditStateRef.current) {
+                setCollapsedLinkPill(null);
+              }
+            }
+            return false;
+          },
+          click(_v, event) {
+            const target = event.target as HTMLElement | null;
+            const anchor = target?.closest("a.inline-url-link") as HTMLAnchorElement | null;
+            if (anchor) {
+              event.preventDefault();
+              const href = sanitizeLinkHref(anchor.getAttribute("href") || "");
+              if (href && (event.ctrlKey || event.metaKey)) {
+                event.stopPropagation();
+                api.openExternalUrl(href).catch(() => {});
+                return true;
+              }
+            }
+            return false;
+          },
+          focus(v) {
+            if (blockMenuRef.current) setBlockMenu(null);
+            if (selectedIdsRef.current.size > 0) setSelectedIds(new Set());
+            syncUiFromView(v);
+            return false;
+          },
+          blur(v) {
+            // Defer blur cleanup slightly so clicks on toolbar/popovers keep state intact
+            requestAnimationFrame(() => {
+              const active = document.activeElement;
+              if (
+                active &&
+                (active.closest(".selection-toolbar") ||
+                  active.closest(".floating-popover") ||
+                  active.closest(".pm-link-pill"))
+              ) {
+                return;
+              }
+              if (!v.hasFocus()) {
+                focusedBlockIdRef.current = null;
+                setFocusedBlockId(null);
+                setPopover(null);
+                setToolbarSnap(null);
+                setTurnIntoOpen(false);
+                setLinkEditState(null);
+                setCollapsedLinkPill(null);
+              }
+            });
+            return false;
+          },
+          compositionstart(v) {
+            v.dom.classList.add("is-composing");
+            setPopover(null);
+            setToolbarSnap(null);
+            setCollapsedLinkPill(null);
+            return false;
+          },
+          compositionend(v) {
+            v.dom.classList.remove("is-composing");
+            requestAnimationFrame(() => {
+              if (!viewRef.current) return;
+              const serialized = serializeDocToLocalBlocks(v.state.doc);
+              latestBlocksRef.current = serialized;
+              setBlocksSnapshot(serialized);
+              scheduleSave(serialized, false);
+              syncUiFromView(v);
+            });
+            return false;
+          },
+        },
+      });
+
+      viewRef.current = view;
+      return () => {
+        viewRef.current = null;
+        view.destroy();
+      };
+    }, [applyGroupBlocks, createEditorPlugins, insertImageFile, scheduleSave, syncUiFromView]);
+
+    // ---------- Push Decoration & Spellcheck Metadata to ProseMirror ----------
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      const draggingIds = dragState ? dragState.draggingIds : new Set<string>();
+      const tr = view.state.tr.setMeta(blockDecorationsKey, {
+        selectedIds,
+        draggingIds,
+        menuBlockId: blockMenu?.blockId ?? null,
+        focusedBlockId,
+        placeholders,
+      });
+      view.dispatch(tr);
+    }, [selectedIds, dragState, blockMenu, focusedBlockId, placeholders]);
+
+    useEffect(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      view.dom.setAttribute("spellcheck", editorPrefs?.disableSpellcheck ? "false" : "true");
+    }, [editorPrefs?.disableSpellcheck]);
+
+    // Keep inline #tag chip colors synced live when tags change
+    useEffect(() => {
+      const mountEl = pmMountRef.current;
+      if (!mountEl) return;
+      mountEl.querySelectorAll<HTMLElement>(".inline-tag-chip[data-tag-name]").forEach((el) => {
+        const name = (el.getAttribute("data-tag-name") || "").toLowerCase();
+        const matched = tags.find((tg) => tg.name.toLowerCase() === name);
+        if (matched) {
+          const st = getTagBadgeStyle(matched.color);
+          el.style.background = String(st.background || "");
+          el.style.color = String(st.color || "");
+          el.style.borderColor = String(st.borderColor || "");
+        } else {
+          el.style.background = "";
+          el.style.color = "";
+          el.style.borderColor = "";
+        }
+      });
+    }, [tags]);
+
+    // Complete pointer drag selection on window mouseup (Capacities hides toolbar mid-drag, shows on release)
+    useEffect(() => {
+      const handleWindowMouseUp = () => {
+        if (!isPointerSelectingRef.current) return;
+        isPointerSelectingRef.current = false;
+        if (mouseupRafRef.current !== null) cancelAnimationFrame(mouseupRafRef.current);
+        mouseupRafRef.current = requestAnimationFrame(() => {
+          mouseupRafRef.current = null;
+          if (viewRef.current) {
+            syncUiFromView(viewRef.current);
+          }
+        });
+      };
+      window.addEventListener("mouseup", handleWindowMouseUp, true);
+      return () => {
+        window.removeEventListener("mouseup", handleWindowMouseUp, true);
+        if (mouseupRafRef.current !== null) {
+          cancelAnimationFrame(mouseupRafRef.current);
+          mouseupRafRef.current = null;
+        }
+      };
+    }, [syncUiFromView]);
+
+    // ---------- Imperative Handle & Global Flush Registration ----------
+    const handleUndo = useCallback(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      nextImmediateSaveRef.current = true;
+      try {
+        undo(view.state, view.dispatch);
+      } finally {
+        nextImmediateSaveRef.current = false;
+      }
+      view.focus();
+    }, []);
+
+    const handleRedo = useCallback(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      nextImmediateSaveRef.current = true;
+      try {
+        redo(view.state, view.dispatch);
+      } finally {
+        nextImmediateSaveRef.current = false;
+      }
+      view.focus();
+    }, []);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        focusFirstBlock: () => {
+          const view = viewRef.current;
+          if (!view) return;
+          const entries = listTopLevelBlocks(view.state.doc);
+          if (entries[0]) {
+            focusBlockById(view, entries[0].id, "end");
+          }
+        },
+        flush: flushPending,
+        undo: handleUndo,
+        redo: handleRedo,
+      }),
+      [flushPending, handleUndo, handleRedo],
+    );
+
+    useEffect(() => {
+      return registerFlushHandler(editorInstanceKeyRef.current, flushPending);
+    }, [flushPending]);
+
+    useEffect(() => {
+      return () => {
+        dragCleanupRef.current?.();
+        void flushPending();
+      };
+    }, [flushPending]);
+
+    // ---------- Reset State when Switching Object ----------
+    const resetDocInView = useCallback(
+      (nextBlocks: Block[]) => {
+        const view = viewRef.current;
+        const freshDoc = parseBlocksToDoc(nextBlocks);
+        const serialized = serializeDocToLocalBlocks(freshDoc);
+        latestBlocksRef.current = serialized;
+        setBlocksSnapshot(serialized);
+        if (view) {
+          const nextState = EditorState.create({
+            doc: freshDoc,
+            plugins: createEditorPlugins(),
+          });
+          view.updateState(nextState);
+        }
+      },
+      [createEditorPlugins],
+    );
+
+    useEffect(() => {
+      if (mountedObjectIdRef.current === objectId) return;
+      mountedObjectIdRef.current = objectId;
+      dragCleanupRef.current?.();
+      void flushPending();
+      objectIdRef.current = objectId;
+      revisionRef.current = revision;
+      ownSavedRevisionsRef.current.clear();
+      resetDocInView(initialBlocks);
+      setFocusedBlockId(null);
+      setSelectedIds(new Set());
+      setPopover(null);
+      setBlockMenu(null);
+      setDragState(null);
+      setHoveredHandle(null);
+      setIsTypingInEditor(false);
+      setUrlPastePrompt(null);
+      setToolbarSnap(null);
+      setLinkEditState(null);
+      setCollapsedLinkPill(null);
+    }, [objectId, revision, initialBlocks, flushPending, resetDocInView]);
+
+    // Sync external updates (revision restore, SidePanel edit, TasksView toggle)
+    useEffect(() => {
+      return subscribeObjectUpdated((updated) => {
+        if (updated.object.id !== objectIdRef.current) return;
+        const incomingRev = updated.object.revision;
+        if (revisionRef.current !== undefined && incomingRev < revisionRef.current) return;
+        revisionRef.current = incomingRev;
+        if (ownSavedRevisionsRef.current.delete(incomingRev)) return;
+
+        const view = viewRef.current;
+        if (!dirtyTargetRef.current && view && !view.composing && blocksDifferFromDoc(view.state.doc, updated.blocks)) {
+          resetDocInView(updated.blocks);
+        }
+      });
+    }, [resetDocInView]);
+
+    useEffect(() => {
+      if (revision === undefined) return;
+      if (objectIdRef.current !== objectId) return;
+      if (revisionRef.current !== undefined && revision <= revisionRef.current) return;
+      revisionRef.current = revision;
+      if (ownSavedRevisionsRef.current.delete(revision)) return;
+
+      const view = viewRef.current;
+      if (!dirtyTargetRef.current && view && !view.composing && blocksDifferFromDoc(view.state.doc, initialBlocks)) {
+        resetDocInView(initialBlocks);
+      }
+    }, [revision, initialBlocks, objectId, resetDocInView]);
+
+    // Clear block multi-selection when clicking outside handles / menu / selection rail
+    useEffect(() => {
+      if (selectedIds.size === 0) return;
+      const onPointerDown = (e: PointerEvent) => {
+        const target = e.target as HTMLElement | null;
+        if (!target) return;
+        if (target.closest(".cap-block-menu")) return;
+        if (target.closest(".block-selection-rail")) return;
+        if (target.closest(".block-handle-btn")) return;
+        if ((e.ctrlKey || e.metaKey) && e.shiftKey && target.closest(".block-row")) return;
+        setBlockMenu(null);
+        setSelectedIds(new Set());
+      };
+      document.addEventListener("pointerdown", onPointerDown, true);
+      return () => document.removeEventListener("pointerdown", onPointerDown, true);
+    }, [selectedIds.size]);
+
+    // ---------- Floating Selection Toolbar Positioning ----------
+    const showSelectionToolbar = Boolean(
+      (toolbarSnap?.visible || linkEditState) && !popover && !dragState,
+    );
+
+    const repositionSelectionToolbar = useCallback(() => {
+      const toolbarEl = toolbarRef.current;
+      const view = viewRef.current;
+      if (!toolbarEl || !view) return;
+
+      let fallbackCoords: {
+        from: { left: number; right: number; top: number; bottom: number };
+        to: { left: number; right: number; top: number; bottom: number };
+      } | null = null;
+
+      const targetFrom = linkEditStateRef.current?.from ?? toolbarSnapRef.current?.from ?? view.state.selection.from;
+      const targetTo = linkEditStateRef.current?.to ?? toolbarSnapRef.current?.to ?? view.state.selection.to;
+
+      try {
+        fallbackCoords = {
+          from: view.coordsAtPos(Math.min(targetFrom, view.state.doc.content.size)),
+          to: view.coordsAtPos(Math.min(targetTo, view.state.doc.content.size)),
+        };
+      } catch {
+        fallbackCoords = null;
+      }
+
+      const lineRects = measureDomSelectionRects(view.dom, fallbackCoords);
+      const tbRect = toolbarEl.getBoundingClientRect();
+      const scrollContainer = findScrollContainer(editorRootRef.current);
+      const containerBounds = scrollContainer
+        ? scrollContainer.getBoundingClientRect()
+        : { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+
+      const pos = computeSelectionToolbarPosition(
+        lineRects,
+        { width: tbRect.width, height: tbRect.height },
+        containerBounds,
+        { width: window.innerWidth, height: window.innerHeight },
+      );
+
+      if (!pos.visible) {
+        toolbarEl.style.visibility = "hidden";
+        toolbarEl.style.pointerEvents = "none";
+        return;
+      }
+
+      toolbarEl.dataset.placement = pos.placement;
+      toolbarEl.style.left = `${pos.left}px`;
+      toolbarEl.style.top = `${pos.top}px`;
+      toolbarEl.style.visibility = "visible";
+      toolbarEl.style.pointerEvents = "auto";
+    }, []);
+
+    useLayoutEffect(() => {
+      if (!showSelectionToolbar) return;
+      repositionSelectionToolbar();
+    }, [showSelectionToolbar, toolbarSnap, linkEditState, turnIntoOpen, repositionSelectionToolbar]);
+
+    useEffect(() => {
+      if (!showSelectionToolbar) return;
+      const scheduleReposition = () => {
+        if (scrollRafRef.current !== null) return;
+        scrollRafRef.current = requestAnimationFrame(() => {
+          scrollRafRef.current = null;
+          repositionSelectionToolbar();
+        });
+      };
+      window.addEventListener("scroll", scheduleReposition, true);
+      window.addEventListener("resize", scheduleReposition);
+      return () => {
+        window.removeEventListener("scroll", scheduleReposition, true);
+        window.removeEventListener("resize", scheduleReposition);
+        if (scrollRafRef.current !== null) {
+          cancelAnimationFrame(scrollRafRef.current);
+          scrollRafRef.current = null;
+        }
+      };
+    }, [showSelectionToolbar, repositionSelectionToolbar]);
+
+    // ---------- Floating Gutter Handles & Block Menu / DnD ----------
+    const resolveHoveredHandleForY = useCallback((clientY: number) => {
+      const rootEl = editorRootRef.current;
+      const mountEl = pmMountRef.current;
+      if (!rootEl || !mountEl) return;
+      const rows = mountEl.querySelectorAll<HTMLElement>(".pm-editor-content > .block-row[data-block-id]");
+      let matchedRow: HTMLElement | null = null;
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i].getBoundingClientRect();
+        if (clientY >= r.top - 4 && clientY <= r.bottom + 4) {
+          matchedRow = rows[i];
+          break;
+        }
+      }
+      if (!matchedRow) return;
+      const id = matchedRow.getAttribute("data-block-id");
+      if (!id) return;
+      const view = viewRef.current;
+      const entry = view ? findTopLevelBlockById(view.state.doc, id) : null;
+      const blockType = entry ? entry.blockType : "paragraph";
+      const rootRect = rootEl.getBoundingClientRect();
+      const rowRect = matchedRow.getBoundingClientRect();
+      const top = Math.round(rowRect.top - rootRect.top + getHandleTopOffset(blockType));
+      const left = Math.round(rowRect.left - rootRect.left);
+      setHoveredHandle((prev) =>
+        prev && prev.blockId === id && prev.top === top && prev.left === left && prev.blockType === blockType
+          ? prev
+          : { blockId: id, blockType, top, left },
+      );
+    }, []);
+
+    const activeHandleState: HoveredHandleState | null = useMemo(() => {
+      if (blockMenu) {
+        const rootEl = editorRootRef.current;
+        const rowEl = pmMountRef.current?.querySelector<HTMLElement>(
+          `.block-row[data-block-id="${CSS.escape(blockMenu.blockId)}"]`,
+        );
+        const blk = blocksSnapshot.find((b) => b.id === blockMenu.blockId);
+        if (rootEl && rowEl && blk) {
+          const rootRect = rootEl.getBoundingClientRect();
+          const rowRect = rowEl.getBoundingClientRect();
+          const top = Math.round(rowRect.top - rootRect.top + getHandleTopOffset(blk.blockType));
+          const left = Math.round(rowRect.left - rootRect.left);
+          return { blockId: blk.id, blockType: blk.blockType, top, left };
+        }
+      }
+      return hoveredHandle;
+    }, [blockMenu, hoveredHandle, blocksSnapshot]);
 
     const openMenuForBlockHandle = useCallback(
       (blockId: string, anchorEl: HTMLElement, opts?: { shiftKey?: boolean; ctrlKey?: boolean }) => {
         setPopover(null);
-        setTextSelection(null);
+        setToolbarSnap(null);
+        setTurnIntoOpen(false);
+        setLinkEditState(null);
+        setCollapsedLinkPill(null);
 
-        // Blur active textarea cleanly so block-level shortcuts & selection bar take focus cleanly
         const activeEl = document.activeElement;
-        if (activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement) {
+        if (activeEl instanceof HTMLElement && activeEl.isContentEditable) {
           activeEl.blur();
         }
 
         const currentSelected = selectedIdsRef.current;
 
-        // Shift+Click: contiguous range selection from last anchor block
         if (opts?.shiftKey && lastSelectionAnchorIdRef.current) {
           const list = latestBlocksRef.current;
           const a = list.findIndex((b) => b.id === lastSelectionAnchorIdRef.current);
@@ -2093,27 +2373,21 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           }
         }
 
-        // Ctrl/Cmd+Click: toggle individual block in multi-selection
         if (opts?.ctrlKey) {
           const nextSel = new Set(currentSelected);
-          if (nextSel.has(blockId)) {
-            nextSel.delete(blockId);
-          } else {
-            nextSel.add(blockId);
-          }
+          if (nextSel.has(blockId)) nextSel.delete(blockId);
+          else nextSel.add(blockId);
           lastSelectionAnchorIdRef.current = blockId;
           setSelectedIds(nextSel);
           setBlockMenu(null);
           return;
         }
 
-        // Toggle closed if clicking the already-open block menu handle
         if (blockMenuRef.current?.blockId === blockId) {
           setBlockMenu(null);
           return;
         }
 
-        // Keep multi-selection intact if clicking a handle belonging to an active multi-selection
         if (currentSelected.size > 1 && currentSelected.has(blockId)) {
           setBlockMenu({ blockId, anchorEl });
           return;
@@ -2126,18 +2400,12 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       [],
     );
 
-    /**
-     * Pointer-Events custom block drag-and-drop engine (100% reliable in Tauri WebView2 & browsers).
-     * Cleanly separates short clicks (< 4px movement -> open Capacities block menu & select block)
-     * from drags (>= 4px -> live drop indicator, floating ghost preview, smooth auto-scroll, undoable commit).
-     */
     const handleGripPointerDown = useCallback(
       (blockId: string, e: React.PointerEvent<HTMLButtonElement>) => {
         if (e.button !== 0) return;
         e.preventDefault();
         e.stopPropagation();
 
-        // Tear down any stray prior session defensively
         dragCleanupRef.current?.();
 
         const anchorEl = e.currentTarget;
@@ -2155,19 +2423,15 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         let autoScrollRaf: number | null = null;
 
         const measureAndUpdateDrag = (clientX: number, clientY: number) => {
-          const list = latestBlocksRef.current;
+          const mountEl = pmMountRef.current;
+          if (!mountEl) return;
+          const rows = mountEl.querySelectorAll<HTMLElement>(".pm-editor-content > .block-row[data-block-id]");
           const rects: BlockRectEntry[] = [];
-          for (const b of list) {
-            const rowEl = blockRowRefsMap.current.get(b.id);
-            if (!rowEl) continue;
-            const r = rowEl.getBoundingClientRect();
-            rects.push({
-              id: b.id,
-              top: r.top,
-              bottom: r.bottom,
-              left: r.left,
-              right: r.right,
-            });
+          for (let i = 0; i < rows.length; i++) {
+            const id = rows[i].getAttribute("data-block-id");
+            if (!id) continue;
+            const r = rows[i].getBoundingClientRect();
+            rects.push({ id, top: r.top, bottom: r.bottom, left: r.left, right: r.right });
           }
           const target = computeBlockDropTarget(clientY, rects, draggingIds);
           if (!target) return;
@@ -2247,9 +2511,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           lastClientX = me.clientX;
           lastClientY = me.clientY;
           if (!isDragging) {
-            if (Math.hypot(me.clientX - startX, me.clientY - startY) < 4) {
-              return;
-            }
+            if (Math.hypot(me.clientX - startX, me.clientY - startY) < 4) return;
             isDragging = true;
             const currentSel = selectedIdsRef.current;
             draggingIds =
@@ -2263,9 +2525,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
               });
             } else {
               const blk = latestBlocksRef.current.find((b) => b.id === blockId);
-              const rawText = blk
-                ? blk.content.replace(/@\[\[[^|\]]+\|([^\]]+)\]\]/g, "$1").trim()
-                : "";
+              const rawText = blk ? stripInlineFormattingToPlainText(blk.content).trim() : "";
               previewLabel =
                 rawText.length > 48
                   ? `${rawText.slice(0, 48)}…`
@@ -2273,11 +2533,11 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             }
 
             isPointerSelectingRef.current = false;
-            setTextSelection(null);
+            setToolbarSnap(null);
             setPopover(null);
             setBlockMenu(null);
             const activeEl = document.activeElement;
-            if (activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement) {
+            if (activeEl instanceof HTMLElement && activeEl.isContentEditable) {
               activeEl.blur();
             }
             document.body.classList.add("is-dragging-blocks");
@@ -2294,24 +2554,20 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             dragStateRef.current = null;
             setDragState(null);
             if (finalDrag && !finalDrag.isNoOp) {
-              commitBlocks(
-                (prev) => reorderBlocksByIds(prev, finalDrag.draggingIds, finalDrag.insertIndex),
-                true,
-              );
+              runImmediateStructuralAction((v) => {
+                reorderBlocksInView(v, finalDrag.draggingIds, finalDrag.insertIndex);
+              });
             }
             return;
           }
 
-          // Short click (< 4px movement): open block menu / adjust selection
           openMenuForBlockHandle(blockId, anchorEl, {
             shiftKey: ue.shiftKey || shiftKey,
             ctrlKey: ue.ctrlKey || ue.metaKey || ctrlKey,
           });
         };
 
-        const onCancel = () => {
-          cancelDrag();
-        };
+        const onCancel = () => cancelDrag();
 
         dragCleanupRef.current = cleanup;
         window.addEventListener("pointermove", onPointerMove, true);
@@ -2320,17 +2576,15 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         window.addEventListener("blur", onCancel);
         window.addEventListener("keydown", onKeyDown, true);
       },
-      [commitBlocks, openMenuForBlockHandle],
+      [openMenuForBlockHandle, runImmediateStructuralAction],
     );
 
-    // Keyboard shortcuts while one or more blocks are selected (only when no text field or modal is active)
+    // Keyboard shortcuts when blocks are selected outside text editing
     useEffect(() => {
       if (selectedIds.size === 0 && !blockMenu) return;
       const onKeyDown = (e: KeyboardEvent) => {
         if (e.isComposing || e.keyCode === 229) return;
         if (dragStateRef.current) return;
-
-        // Ignore if a modal or command palette overlay is open above the editor
         if (document.querySelector(".modal-backdrop")) return;
 
         const active = document.activeElement;
@@ -2342,11 +2596,8 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
 
         if (e.key === "Escape") {
           e.preventDefault();
-          if (blockMenuRef.current) {
-            setBlockMenu(null);
-          } else {
-            setSelectedIds(new Set());
-          }
+          if (blockMenuRef.current) setBlockMenu(null);
+          else setSelectedIds(new Set());
           return;
         }
 
@@ -2375,15 +2626,10 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         } else if (e.altKey && e.key === "ArrowDown") {
           e.preventDefault();
           applyMoveBlocks(targetIds, 1);
-        } else if (ctrl && !e.altKey && k === "z" && !e.shiftKey && historyRef.current.past.length > 0) {
+        } else if (ctrl && !e.altKey && k === "z" && !e.shiftKey) {
           e.preventDefault();
           handleUndo();
-        } else if (
-          ctrl &&
-          !e.altKey &&
-          ((k === "z" && e.shiftKey) || k === "y") &&
-          historyRef.current.future.length > 0
-        ) {
+        } else if (ctrl && !e.altKey && ((k === "z" && e.shiftKey) || k === "y")) {
           e.preventDefault();
           handleRedo();
         }
@@ -2402,667 +2648,43 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       handleRedo,
     ]);
 
-    const slashOptions = SLASH_OPTION_DEFS.map((o) => ({
-      type: o.type,
-      label: t(o.labelKey),
-      desc: t(o.descKey),
-      keywords: o.keywords,
-      icon: o.icon,
-    }));
-
-    const filteredSlash =
-      popover?.kind === "slash"
-        ? slashOptions.filter(
-            (o) =>
-              o.label.toLowerCase().includes(popover.query) ||
-              o.keywords.toLowerCase().includes(popover.query) ||
-              o.desc.toLowerCase().includes(popover.query),
-          )
-        : [];
-
-    const filteredSlashTypes =
-      popover?.kind === "slash"
-        ? objectTypes.filter(
-            (ot) =>
-              ot.slug !== "daily_note" &&
-              (popover.query === "" ||
-                ot.name.toLowerCase().includes(popover.query) ||
-                ot.pluralName.toLowerCase().includes(popover.query) ||
-                typeName(ot).toLowerCase().includes(popover.query) ||
-                typePlural(ot).toLowerCase().includes(popover.query) ||
-                ot.slug.includes(popover.query)),
-          )
-        : [];
-
-    const filteredQuickTypes =
-      popover?.kind === "quick_create"
-        ? objectTypes.filter(
-            (ot) =>
-              ot.slug !== "daily_note" &&
-              (popover.query === "" ||
-                ot.name.toLowerCase().includes(popover.query) ||
-                ot.pluralName.toLowerCase().includes(popover.query) ||
-                typeName(ot).toLowerCase().includes(popover.query) ||
-                typePlural(ot).toLowerCase().includes(popover.query)),
-          )
-        : [];
-
-    const inlineCreateTypes =
-      popover?.kind === "mention" && popover.query.trim().length > 0
-        ? objectTypes.filter((t) => ["page", "concept", "project", "book", "person", "task"].includes(t.slug)).slice(0, 4)
-        : [];
-
-    const filteredInlineTags =
-      popover?.kind === "tag"
-        ? tags.filter((t) => t.name.toLowerCase().includes(popover.query.toLowerCase()))
-        : [];
-    const exactInlineTagMatch =
-      popover?.kind === "tag" &&
-      tags.some((t) => t.name.toLowerCase() === popover.query.trim().toLowerCase());
-
-    const textSelectionRef = useRef(textSelection);
-    textSelectionRef.current = textSelection;
-
-    const syncSelectionFromElement = useCallback((blockId: string, el: HTMLTextAreaElement) => {
-      if (isComposingRef.current || isPointerSelectingRef.current || pendingSelectionRef.current) {
+    const handleTailClick = useCallback(() => {
+      const view = viewRef.current;
+      if (!view) return;
+      const entries = listTopLevelBlocks(view.state.doc);
+      const last = entries[entries.length - 1];
+      if (last && last.blockType === "paragraph") {
+        focusBlockById(view, last.id, "end");
         return;
       }
-      // Fast-path: collapsed caret with no active toolbar skips array lookup & setState completely!
-      if (document.activeElement !== el || el.selectionEnd <= el.selectionStart) {
-        if (textSelectionRef.current?.blockId === blockId) {
-          setTextSelection(null);
-        }
-        return;
+      runImmediateStructuralAction((v) => {
+        const newId = makeBlockId();
+        const newPara = gapacitiesSchema.nodes.paragraph.create({ id: newId, width: "standard" });
+        const tr = v.state.tr.insert(v.state.doc.content.size, newPara);
+        tr.setSelection(TextSelection.create(tr.doc, tr.doc.content.size - 1));
+        v.dispatch(tr.scrollIntoView());
+        v.focus();
+      });
+    }, [runImmediateStructuralAction]);
+
+    const applyToolbarMark = useCallback((markName: Exclude<InlineMarkName, "link">) => {
+      const view = viewRef.current;
+      if (!view) return;
+      nextImmediateSaveRef.current = true;
+      try {
+        createToggleMarkCommand(markName)(view.state, view.dispatch);
+      } finally {
+        nextImmediateSaveRef.current = false;
       }
-      const blk = latestBlocksRef.current.find((b) => b.id === blockId);
-      if (!blk || blk.blockType === "code") {
-        if (textSelectionRef.current?.blockId === blockId) {
-          setTextSelection(null);
-        }
-        return;
-      }
-      const start = el.selectionStart;
-      const end = el.selectionEnd;
-      const cur = textSelectionRef.current;
-      if (!cur || cur.blockId !== blockId || cur.start !== start || cur.end !== end) {
-        setTextSelection({ blockId, start, end });
-      }
+      view.focus();
     }, []);
 
-    // Complete pointer drag selection on window mouseup (Capacities hides toolbar mid-drag, shows on release)
-    useEffect(() => {
-      const finishPointerSelection = () => {
-        if (!isPointerSelectingRef.current) return;
-        isPointerSelectingRef.current = false;
-        const targetBlockId = pointerSelectBlockIdRef.current || focusedBlockIdRef.current;
-        pointerSelectBlockIdRef.current = null;
-        if (!targetBlockId) return;
-        if (mouseupRafRef.current !== null) {
-          cancelAnimationFrame(mouseupRafRef.current);
-        }
-        mouseupRafRef.current = requestAnimationFrame(() => {
-          mouseupRafRef.current = null;
-          if (isPointerSelectingRef.current || isComposingRef.current) return;
-          const el = refsMap.current.get(targetBlockId);
-          if (!el) return;
-          syncSelectionFromElement(targetBlockId, el);
-        });
-      };
-
-      const cancelPointerSelection = () => {
-        isPointerSelectingRef.current = false;
-        pointerSelectBlockIdRef.current = null;
-      };
-
-      const handleSelectionChange = () => {
-        if (isPointerSelectingRef.current || isComposingRef.current || pendingSelectionRef.current) {
-          return;
-        }
-        const bid = focusedBlockIdRef.current;
-        if (!bid) return;
-        const el = refsMap.current.get(bid);
-        if (!el || document.activeElement !== el) return;
-        syncSelectionFromElement(bid, el);
-      };
-
-      window.addEventListener("mouseup", finishPointerSelection);
-      window.addEventListener("pointercancel", cancelPointerSelection);
-      window.addEventListener("blur", cancelPointerSelection);
-      document.addEventListener("selectionchange", handleSelectionChange);
-      return () => {
-        window.removeEventListener("mouseup", finishPointerSelection);
-        window.removeEventListener("pointercancel", cancelPointerSelection);
-        window.removeEventListener("blur", cancelPointerSelection);
-        document.removeEventListener("selectionchange", handleSelectionChange);
-        if (mouseupRafRef.current !== null) {
-          cancelAnimationFrame(mouseupRafRef.current);
-          mouseupRafRef.current = null;
-        }
-      };
-    }, [syncSelectionFromElement]);
-
-    // Synchronously restore selection after inline format toggle so browser never paints a collapsed caret
-    useLayoutEffect(() => {
-      const pending = pendingSelectionRef.current;
-      if (!pending) return;
-      const el = refsMap.current.get(pending.blockId);
-      pendingSelectionRef.current = null;
-      if (el) {
-        el.focus();
-        const max = el.value.length;
-        const s = Math.max(0, Math.min(pending.start, max));
-        const e = Math.max(s, Math.min(pending.end, max));
-        el.setSelectionRange(s, e);
-      }
-    }, [blocks]);
-
-    const applyInlineFormat = (block: LocalBlock, el: HTMLTextAreaElement, format: InlineFormat) => {
-      const start = el.selectionStart;
-      const end = el.selectionEnd;
-      if (end <= start) return;
-      const res = toggleInlineFormat(block.content, start, end, format);
-      pendingSelectionRef.current = {
-        blockId: block.id,
-        start: res.selectionStart,
-        end: res.selectionEnd,
-      };
-      commitBlocks((prev) => prev.map((b) => (b.id === block.id ? { ...b, content: res.content } : b)), true);
-      setTextSelection({
-        blockId: block.id,
-        start: res.selectionStart,
-        end: res.selectionEnd,
-      });
-    };
-
-    const handleTextareaMouseDown = (blockId: string, e: React.MouseEvent<HTMLTextAreaElement>) => {
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey) {
-        e.preventDefault();
-        return;
-      }
-      if (e.button === 0) {
-        isPointerSelectingRef.current = true;
-        pointerSelectBlockIdRef.current = blockId;
-        setTextSelection(null);
-      }
-    };
-
-    const handleTextareaSelect = (blockId: string, e: React.SyntheticEvent<HTMLTextAreaElement>) => {
-      syncSelectionFromElement(blockId, e.currentTarget);
-    };
-
-    const handleTextareaKeyUp = (blockId: string, e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      if (e.key === "Escape") return;
-      syncSelectionFromElement(blockId, e.currentTarget);
-    };
-
-    const handleTextareaFocus = (blockId: string) => {
-      focusedBlockIdRef.current = blockId;
-      setFocusedBlockId(blockId);
-      if (blockMenuRef.current) setBlockMenu(null);
-      if (selectedIdsRef.current.size > 0) setSelectedIds(new Set());
-    };
-
-    const handleTextareaBlur = (blockId: string) => {
-      setFocusedBlockId((cur) => (cur === blockId ? null : cur));
-      setTextSelection((cur) => (cur?.blockId === blockId ? null : cur));
-    };
-
-    const handleCompositionStart = () => {
-      isComposingRef.current = true;
-      setTextSelection(null);
-    };
-
-    const handleCompositionEnd = (blockId?: string, e?: React.CompositionEvent<HTMLTextAreaElement>) => {
-      isComposingRef.current = false;
-      if (blockId && e) {
-        handleContentChange(blockId, e.currentTarget.value, true);
-      }
-    };
-
-    const applyToolbarFormat = (format: InlineFormat) => {
-      if (!textSelection) return;
-      const blk = blocks.find((b) => b.id === textSelection.blockId);
-      const el = refsMap.current.get(textSelection.blockId);
-      if (!blk || !el || blk.blockType === "code") return;
-      applyInlineFormat(blk, el, format);
-    };
-
-    const activeSelectionBlock =
-      textSelection &&
-      textSelection.blockId === focusedBlockId &&
-      textSelection.end > textSelection.start &&
-      !popover
-        ? blocks.find((b) => b.id === textSelection.blockId) ?? null
-        : null;
-
-    const showSelectionToolbar = Boolean(
-      activeSelectionBlock &&
-        activeSelectionBlock.blockType !== "code" &&
-        textSelection &&
-        textSelection.end <= activeSelectionBlock.content.length,
-    );
-
-    const activeFormats =
-      showSelectionToolbar && activeSelectionBlock && textSelection
-        ? detectActiveInlineFormats(activeSelectionBlock.content, textSelection.start, textSelection.end)
-        : { bold: false, italic: false, strike: false, code: false };
-
-    const repositionSelectionToolbar = useCallback(() => {
-      const toolbarEl = toolbarRef.current;
-      if (!toolbarEl || !textSelection) return;
-      const el = refsMap.current.get(textSelection.blockId);
-      if (!el || !el.isConnected) {
-        toolbarEl.style.visibility = "hidden";
-        toolbarEl.style.pointerEvents = "none";
-        return;
-      }
-      const lineRects = measureTextareaSelectionRects(el, textSelection.start, textSelection.end);
-      const tbRect = toolbarEl.getBoundingClientRect();
-      const scrollContainer = findScrollContainer(el);
-      const containerBounds = scrollContainer
-        ? scrollContainer.getBoundingClientRect()
-        : { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
-
-      const pos = computeSelectionToolbarPosition(
-        lineRects,
-        { width: tbRect.width, height: tbRect.height },
-        containerBounds,
-        { width: window.innerWidth, height: window.innerHeight },
-      );
-
-      if (!pos.visible) {
-        toolbarEl.style.visibility = "hidden";
-        toolbarEl.style.pointerEvents = "none";
-        return;
-      }
-
-      toolbarEl.dataset.placement = pos.placement;
-      toolbarEl.style.left = `${pos.left}px`;
-      toolbarEl.style.top = `${pos.top}px`;
-      toolbarEl.style.visibility = "visible";
-      toolbarEl.style.pointerEvents = "auto";
-    }, [textSelection]);
-
-    // Measure & position synchronously before first paint (zero flash/jump)
-    useLayoutEffect(() => {
-      if (!showSelectionToolbar) return;
-      repositionSelectionToolbar();
-    }, [showSelectionToolbar, repositionSelectionToolbar, activeSelectionBlock?.content]);
-
-    // Smoothly track selection while scrolling or resizing (zero React re-renders during scroll)
-    useEffect(() => {
-      if (!showSelectionToolbar) return;
-      const scheduleReposition = () => {
-        if (scrollRafRef.current !== null) return;
-        scrollRafRef.current = requestAnimationFrame(() => {
-          scrollRafRef.current = null;
-          repositionSelectionToolbar();
-        });
-      };
-
-      window.addEventListener("scroll", scheduleReposition, true);
-      window.addEventListener("resize", scheduleReposition);
-      return () => {
-        window.removeEventListener("scroll", scheduleReposition, true);
-        window.removeEventListener("resize", scheduleReposition);
-        if (scrollRafRef.current !== null) {
-          cancelAnimationFrame(scrollRafRef.current);
-          scrollRafRef.current = null;
-        }
-      };
-    }, [showSelectionToolbar, repositionSelectionToolbar]);
-
-    const handleKeyDown = (block: LocalBlock, idx: number, e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      // CRITICAL: Japanese IME composition safety!
-      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-
-      if (e.key === "Escape" && urlPastePrompt) {
-        e.preventDefault();
-        setUrlPastePrompt(null);
-        return;
-      }
-
-      const el = e.currentTarget;
-
-      // Popover navigation
-      if (popover && popover.blockId === block.id) {
-        const count =
-          popover.kind === "slash"
-            ? filteredSlash.length + filteredSlashTypes.length
-            : popover.kind === "mention"
-              ? mentionHits.length + inlineCreateTypes.length
-              : popover.kind === "tag"
-                ? filteredInlineTags.length + (popover.query.trim() && !exactInlineTagMatch ? 1 : 0)
-                : filteredQuickTypes.length;
-
-        if (e.key === "ArrowDown" && count > 0) {
-          e.preventDefault();
-          setPopover({ ...popover, index: (popover.index + 1) % count });
-          return;
-        }
-        if (e.key === "ArrowUp" && count > 0) {
-          e.preventDefault();
-          setPopover({ ...popover, index: (popover.index - 1 + count) % count });
-          return;
-        }
-        if (e.key === "Escape") {
-          e.preventDefault();
-          setPopover(null);
-          return;
-        }
-        if (e.key === "Enter" && count > 0) {
-          e.preventDefault();
-          if (popover.kind === "slash") {
-            if (popover.index < filteredSlash.length) {
-              applySlashAction(block.id, filteredSlash[popover.index].type);
-            } else {
-              const ot = filteredSlashTypes[popover.index - filteredSlash.length];
-              if (ot) applyQuickCreate(block.id, ot);
-            }
-          } else if (popover.kind === "mention") {
-            if (popover.index < mentionHits.length) {
-              applyMentionPick(block.id, mentionHits[popover.index], popover.mode, popover.trigger);
-            } else {
-              const ot = inlineCreateTypes[popover.index - mentionHits.length];
-              if (ot) {
-                applyInlineCreateFromMention(block.id, popover.query, ot, popover.mode, popover.trigger);
-              }
-            }
-          } else if (popover.kind === "tag") {
-            if (popover.index < filteredInlineTags.length) {
-              applyInlineTagPick(block.id, filteredInlineTags[popover.index], filteredInlineTags[popover.index].name);
-            } else {
-              applyInlineTagPick(block.id, null, popover.query);
-            }
-          } else if (popover.kind === "quick_create") {
-            applyQuickCreate(block.id, filteredQuickTypes[popover.index]);
-          }
-          return;
-        }
-      }
-
-      // Escape dismisses the floating selection toolbar (matching Capacities)
-      if (e.key === "Escape" && textSelection && textSelection.blockId === block.id) {
-        e.preventDefault();
-        setTextSelection(null);
-        return;
-      }
-
-      // Cross-block Undo / Redo (Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y)
-      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
-        const k = e.key.toLowerCase();
-        if (k === "z" && !e.shiftKey) {
-          if (historyRef.current.past.length > 0) {
-            e.preventDefault();
-            handleUndo();
-            return;
-          }
-        }
-        if ((k === "z" && e.shiftKey) || k === "y") {
-          if (historyRef.current.future.length > 0) {
-            e.preventDefault();
-            handleRedo();
-            return;
-          }
-        }
-      }
-
-      // Inline formatting shortcuts (Ctrl+B, Ctrl+I, Ctrl+Shift+S, Ctrl+E)
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && block.blockType !== "code") {
-        const k = e.key.toLowerCase();
-        if (k === "b" && !e.shiftKey) {
-          e.preventDefault();
-          applyInlineFormat(block, el, "bold");
-          return;
-        }
-        if (k === "i" && !e.shiftKey) {
-          e.preventDefault();
-          applyInlineFormat(block, el, "italic");
-          return;
-        }
-        if (k === "s" && e.shiftKey) {
-          e.preventDefault();
-          applyInlineFormat(block, el, "strike");
-          return;
-        }
-        if (k === "e" && !e.shiftKey) {
-          e.preventDefault();
-          applyInlineFormat(block, el, "code");
-          return;
-        }
-      }
-
-      // Tab / Shift+Tab indentation for lists & todos
-      if (
-        e.key === "Tab" &&
-        (block.blockType === "bullet" || block.blockType === "numbered" || block.blockType === "todo")
-      ) {
-        e.preventDefault();
-        const curIndent = Number(block.props.indent || 0);
-        const nextIndent = e.shiftKey ? Math.max(0, curIndent - 1) : Math.min(3, curIndent + 1);
-        commitBlocks(
-          (prev) =>
-            prev.map((b) =>
-              b.id === block.id ? { ...b, props: { ...b.props, indent: nextIndent } } : b,
-            ),
-          true,
-        );
-        return;
-      }
-
-      // Alt + ArrowUp / ArrowDown: Move block
-      if (e.altKey && e.key === "ArrowUp") {
-        e.preventDefault();
-        moveBlock(block.id, -1);
-        return;
-      }
-      if (e.altKey && e.key === "ArrowDown") {
-        e.preventDefault();
-        moveBlock(block.id, 1);
-        return;
-      }
-
-      // Natural ArrowUp / ArrowDown movement across blocks (respecting soft-wrapped multi-line paragraphs!)
-      if (!e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowUp") {
-        const beforeCaret = el.value.slice(0, el.selectionStart);
-        const lineHeight = parseFloat(window.getComputedStyle(el).lineHeight) || 24;
-        const isSoftWrapped = el.scrollHeight > lineHeight * 1.65;
-        const atTop = isSoftWrapped ? el.selectionStart === 0 : !beforeCaret.includes("\n");
-        if (atTop) {
-          e.preventDefault();
-          if (idx === 0) {
-            onFocusTitle?.();
-            return;
-          }
-          for (let j = idx - 1; j >= 0; j--) {
-            if (TEXT_BLOCK_TYPES.has(blocks[j].blockType) || blocks[j].blockType === "code" || blocks[j].blockType === "group") {
-              focusBlock(blocks[j].id, "end");
-              return;
-            }
-          }
-          onFocusTitle?.();
-          return;
-        }
-      }
-      if (!e.altKey && !e.shiftKey && !e.ctrlKey && e.key === "ArrowDown") {
-        const afterCaret = el.value.slice(el.selectionEnd);
-        const lineHeight = parseFloat(window.getComputedStyle(el).lineHeight) || 24;
-        const isSoftWrapped = el.scrollHeight > lineHeight * 1.65;
-        const atBottom = isSoftWrapped ? el.selectionEnd === el.value.length : !afterCaret.includes("\n");
-        if (atBottom) {
-          for (let j = idx + 1; j < blocks.length; j++) {
-            if (TEXT_BLOCK_TYPES.has(blocks[j].blockType) || blocks[j].blockType === "code" || blocks[j].blockType === "group") {
-              e.preventDefault();
-              focusBlock(blocks[j].id, 0);
-              return;
-            }
-          }
-        }
-      }
-
-      // Ctrl + G: Group selected blocks
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "g" && selectedIds.size >= 2) {
-        e.preventDefault();
-        groupSelectedBlocks();
-        return;
-      }
-
-      // Ctrl + Enter: Toggle todo checked or toggle open/close
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-        if (block.blockType === "todo") {
-          e.preventDefault();
-          commitBlocks(
-            (prev) =>
-              prev.map((b) =>
-                b.id === block.id ? { ...b, props: { ...b.props, checked: !b.props.checked } } : b,
-              ),
-            true,
-          );
-          return;
-        }
-        if (block.blockType === "toggle") {
-          e.preventDefault();
-          commitBlocks(
-            (prev) =>
-              prev.map((b) =>
-                b.id === block.id ? { ...b, props: { ...b.props, collapsed: !b.props.collapsed } } : b,
-              ),
-            true,
-          );
-          return;
-        }
-      }
-
-      // Enter (without Shift, outside code/group): Split block cleanly at caret!
-      if (e.key === "Enter" && !e.shiftKey && block.blockType !== "code" && block.blockType !== "group") {
-        e.preventDefault();
-        const isList =
-          block.blockType === "bullet" ||
-          block.blockType === "numbered" ||
-          block.blockType === "todo";
-        if (isList && block.content.trim().length === 0) {
-          const curIndent = Number(block.props.indent || 0);
-          if (curIndent > 0) {
-            commitBlocks(
-              (prev) =>
-                prev.map((b) =>
-                  b.id === block.id ? { ...b, props: { ...b.props, indent: curIndent - 1 } } : b,
-                ),
-              true,
-            );
-          } else {
-            commitBlocks(
-              (prev) => prev.map((b) => (b.id === block.id ? { ...b, blockType: "paragraph", props: {} } : b)),
-              true,
-            );
-          }
-          return;
-        }
-
-        const before = block.content.slice(0, el.selectionStart);
-        const after = block.content.slice(el.selectionEnd);
-        const nextId = makeClientId();
-        const nextType: BlockType = isList ? block.blockType : "paragraph";
-        const nextProps: Record<string, unknown> =
-          nextType === "todo"
-            ? { checked: false, priority: "medium", indent: block.props.indent || 0 }
-            : isList && block.props.indent
-              ? { indent: block.props.indent }
-              : {};
-
-        commitBlocks((prev) => {
-          const copy = [...prev];
-          copy[idx] = { ...copy[idx], content: before };
-          copy.splice(idx + 1, 0, {
-            id: nextId,
-            blockType: nextType,
-            content: after,
-            props: nextProps,
-          });
-          return copy;
-        }, true);
-        focusBlock(nextId, 0);
-        return;
-      }
-
-      // Backspace at position 0 -> revert non-paragraph OR merge cleanly with previous text block!
-      if (e.key === "Backspace" && el.selectionStart === 0 && el.selectionEnd === 0) {
-        if (block.blockType !== "paragraph") {
-          e.preventDefault();
-          const curIndent = Number(block.props.indent || 0);
-          if (curIndent > 0) {
-            commitBlocks(
-              (prev) =>
-                prev.map((b) =>
-                  b.id === block.id ? { ...b, props: { ...b.props, indent: curIndent - 1 } } : b,
-                ),
-              true,
-            );
-          } else {
-            // Preserve toggle details text instead of silently discarding it when reverting to paragraph!
-            const preservedDetails =
-              block.blockType === "toggle" && typeof block.props.details === "string" && block.props.details.trim()
-                ? `\n${block.props.details}`
-                : "";
-            commitBlocks(
-              (prev) =>
-                prev.map((b) =>
-                  b.id === block.id
-                    ? { ...b, blockType: "paragraph", content: `${b.content}${preservedDetails}`, props: {} }
-                    : b,
-                ),
-              true,
-            );
-          }
-          return;
-        }
-        if (idx > 0) {
-          const prevBlock = blocks[idx - 1];
-          if (TEXT_BLOCK_TYPES.has(prevBlock.blockType)) {
-            e.preventDefault();
-            const joinOffset = prevBlock.content.length;
-            commitBlocks((prev) => {
-              const copy = prev.filter((b) => b.id !== block.id);
-              copy[idx - 1] = { ...copy[idx - 1], content: prevBlock.content + block.content };
-              return copy;
-            }, true);
-            focusBlock(prevBlock.id, joinOffset);
-            return;
-          }
-          if (block.content === "" && blocks.length > 1) {
-            e.preventDefault();
-            commitBlocks((prev) => prev.filter((b) => b.id !== block.id), true);
-            focusBlock(prevBlock.id, "end");
-          }
-        }
-      }
-    };
-
-    const handleTailClick = () => {
-      const last = blocks[blocks.length - 1];
-      if (last && last.blockType === "paragraph") {
-        focusBlock(last.id, "end");
-        return;
-      }
-      const nid = makeClientId();
-      commitBlocks(
-        (prev) => [
-          ...prev,
-          { id: nid, blockType: "paragraph", content: "", props: {} },
-        ],
-        true,
-      );
-      focusBlock(nid, 0);
-    };
-
-    const allowSpellCheck = !editorPrefs?.disableSpellcheck;
+    // ---------- Derived Block Menu / Selection Flags ----------
     const showInlineIcons = editorPrefs?.showInlineTypeIcons ?? true;
-
-    // Resolve live selected blocks & context menu targets safely against current `blocks`
     const selectedBlocksList =
-      selectedIds.size > 0 ? blocks.filter((b) => selectedIds.has(b.id)) : [];
+      selectedIds.size > 0 ? blocksSnapshot.filter((b) => selectedIds.has(b.id)) : [];
     const activeMenuPrimaryBlock = blockMenu
-      ? blocks.find((b) => b.id === blockMenu.blockId) ?? null
+      ? blocksSnapshot.find((b) => b.id === blockMenu.blockId) ?? null
       : null;
     const menuTargetIds: Set<string> = blockMenu
       ? selectedIds.size > 1 && selectedIds.has(blockMenu.blockId)
@@ -3070,27 +2692,27 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         : new Set([blockMenu.blockId])
       : selectedIds;
     const menuTargetBlocks =
-      menuTargetIds.size > 0 ? blocks.filter((b) => menuTargetIds.has(b.id)) : [];
+      menuTargetIds.size > 0 ? blocksSnapshot.filter((b) => menuTargetIds.has(b.id)) : [];
 
     const computeMoveAndIndentFlags = (ids: ReadonlySet<string>) => {
       let firstIdx = -1;
       let lastIdx = -1;
       let canIndent = false;
       let canOutdent = false;
-      for (let i = 0; i < blocks.length; i++) {
-        const b = blocks[i];
+      for (let i = 0; i < blocksSnapshot.length; i++) {
+        const b = blocksSnapshot[i];
         if (!ids.has(b.id)) continue;
         if (firstIdx === -1) firstIdx = i;
         lastIdx = i;
         if (b.blockType === "bullet" || b.blockType === "numbered" || b.blockType === "todo") {
-          const ind = Number(b.props.indent || 0);
+          const ind = normalizeIndent(b.props.indent);
           if (ind < 3) canIndent = true;
           if (ind > 0) canOutdent = true;
         }
       }
       return {
         canMoveUp: firstIdx > 0,
-        canMoveDown: lastIdx >= 0 && lastIdx < blocks.length - 1,
+        canMoveDown: lastIdx >= 0 && lastIdx < blocksSnapshot.length - 1,
         canIndent,
         canOutdent,
       };
@@ -3106,8 +2728,99 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
 
     const scrollContainerEl = findScrollContainer(editorRootRef.current);
 
-    // Compute numbered list ordinal per block
-    let listOrdinal = 0;
+    // Popover viewport-clamped position
+    const popoverStyle = useMemo<React.CSSProperties | undefined>(() => {
+      if (!popover || typeof window === "undefined") return undefined;
+      const popWidth = 296;
+      const maxHeight = 320;
+      const left = Math.max(12, Math.min(window.innerWidth - popWidth - 12, popover.coords.left));
+      const spaceBelow = window.innerHeight - popover.coords.bottom - 12;
+      if (spaceBelow >= 190 || spaceBelow >= popover.coords.top) {
+        return {
+          position: "fixed",
+          left: Math.round(left),
+          top: Math.round(popover.coords.bottom + 6),
+          maxHeight: Math.min(maxHeight, Math.max(160, spaceBelow)),
+        };
+      }
+      return {
+        position: "fixed",
+        left: Math.round(left),
+        bottom: Math.round(window.innerHeight - popover.coords.top + 6),
+        maxHeight: Math.min(maxHeight, Math.max(160, popover.coords.top - 14)),
+      };
+    }, [popover]);
+
+    const currentTurnIntoDef =
+      TURN_INTO_TOOLBAR_TYPES.find((item) => item.type === toolbarSnap?.blockType) ??
+      TURN_INTO_TOOLBAR_TYPES[0];
+
+    const canTurnIntoSelection = Boolean(
+      toolbarSnap && !NON_TEXT_BLOCK_TYPES.has(toolbarSnap.blockType),
+    );
+
+    // ---------- Render React Portals for Image, ObjectRef, and Mention NodeViews ----------
+    const portalElements: React.ReactNode[] = [];
+    portals.forEach((entry) => {
+      if (!entry.container.isConnected) return;
+      if (entry.kind === "mention") {
+        portalElements.push(
+          createPortal(
+            <InlineMentionChip
+              key={`${entry.key}_${mentionCacheTick}`}
+              objectId={String(entry.node.attrs.objectId || "")}
+              label={String(entry.node.attrs.label || "")}
+              showInlineTypeIcons={showInlineIcons}
+              onOpenObject={onOpenObject}
+            />,
+            entry.container,
+            entry.key,
+          ),
+        );
+      } else if (entry.kind === "image") {
+        portalElements.push(
+          createPortal(
+            <LocalImageBlock
+              key={entry.key}
+              mediaId={String(entry.node.attrs.mediaId || "")}
+              caption={String(entry.node.attrs.caption || "")}
+              onCaptionChange={(cap) => {
+                const view = viewRef.current;
+                const pos = entry.getPos();
+                if (!view || pos === undefined) return;
+                const cur = view.state.doc.nodeAt(pos);
+                if (!cur || cur.type.name !== "image") return;
+                view.dispatch(view.state.tr.setNodeMarkup(pos, undefined, { ...cur.attrs, caption: cap }));
+              }}
+            />,
+            entry.container,
+            entry.key,
+          ),
+        );
+      } else if (entry.kind === "object_ref") {
+        portalElements.push(
+          createPortal(
+            <EmbeddedObjectCard
+              key={entry.key}
+              refObjectId={String(entry.node.attrs.refObjectId || "")}
+              display={normalizeEmbedDisplay(entry.node.attrs.display)}
+              onChangeDisplay={(d) => {
+                runImmediateStructuralAction((v) => {
+                  const pos = entry.getPos();
+                  if (pos === undefined) return;
+                  const cur = v.state.doc.nodeAt(pos);
+                  if (!cur || cur.type.name !== "object_ref") return;
+                  v.dispatch(v.state.tr.setNodeMarkup(pos, undefined, { ...cur.attrs, display: d }));
+                });
+              }}
+              onOpen={onOpenObject}
+            />,
+            entry.container,
+            entry.key,
+          ),
+        );
+      }
+    });
 
     return (
       <div
@@ -3121,6 +2834,31 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             lastMousePosRef.current = { x: e.clientX, y: e.clientY };
             if (isTypingInEditor) setIsTypingInEditor(false);
           }
+          if (!dragStateRef.current) {
+            resolveHoveredHandleForY(e.clientY);
+          }
+        }}
+        onMouseLeave={() => {
+          if (!blockMenuRef.current && !dragStateRef.current) {
+            setHoveredHandle(null);
+          }
+        }}
+        onClick={(e) => {
+          if ((e.ctrlKey || e.metaKey) && e.shiftKey) {
+            const row = (e.target as HTMLElement | null)?.closest<HTMLElement>(".block-row[data-block-id]");
+            const blockId = row?.getAttribute("data-block-id");
+            if (blockId) {
+              e.preventDefault();
+              setBlockMenu(null);
+              lastSelectionAnchorIdRef.current = blockId;
+              setSelectedIds((prev) => {
+                const next = new Set(prev);
+                if (next.has(blockId)) next.delete(blockId);
+                else next.add(blockId);
+                return next;
+              });
+            }
+          }
         }}
         onDragOver={(e) => {
           if (e.dataTransfer.types.includes("Files")) {
@@ -3131,12 +2869,108 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           const file = Array.from(e.dataTransfer.files || []).find((f) => f.type.startsWith("image/"));
           if (file) {
             e.preventDefault();
-            const targetId = focusedBlockId || blocks[blocks.length - 1]?.id;
-            if (targetId) insertImageFile(targetId, file);
+            const targetId =
+              focusedBlockIdRef.current || latestBlocksRef.current[latestBlocksRef.current.length - 1]?.id;
+            if (targetId) void insertImageFile(targetId, file);
           }
         }}
       >
-        {/* Capacities Floating Selection Formatting Toolbar (viewport-fixed portal, zero layout shift) */}
+        {/* Unified Floating Left Gutter Handles (+ insert above/below, 6-dot drag/options) */}
+        {activeHandleState && !dragState && (
+          <div
+            className={`block-controls block-controls-floating ${
+              blockMenu?.blockId === activeHandleState.blockId ? "visible-pinned" : ""
+            }`}
+            style={{ top: activeHandleState.top, left: activeHandleState.left }}
+          >
+            <button
+              type="button"
+              className="block-handle-btn block-handle-plus"
+              aria-label={t("editor.addBlockBelow")}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                insertAdjacentBlock(activeHandleState.blockId, e.shiftKey ? "above" : "below");
+              }}
+            >
+              <CapacitiesPlusIcon size={15} />
+            </button>
+            <button
+              ref={gripBtnRef}
+              type="button"
+              className={`block-handle-btn block-handle-grip ${
+                blockMenu?.blockId === activeHandleState.blockId ? "active" : ""
+              }`}
+              aria-label={t("editor.dragOrMenu")}
+              aria-haspopup="menu"
+              aria-expanded={blockMenu?.blockId === activeHandleState.blockId}
+              onPointerDown={(e) => handleGripPointerDown(activeHandleState.blockId, e)}
+              onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  openMenuForBlockHandle(activeHandleState.blockId, e.currentTarget);
+                }
+              }}
+            >
+              <CapacitiesSixDotsIcon size={15} />
+            </button>
+          </div>
+        )}
+
+        {/* Unified ProseMirror WYSIWYG Document Surface */}
+        <div ref={pmMountRef} className="pm-editor-host" />
+
+        {/* React Portals mounted into ProseMirror Image, ObjectRef, and Mention NodeViews */}
+        {portalElements}
+
+        {/* Capacities Smart URL Paste Action Bar */}
+        {urlPastePrompt && (
+          <div className="paste-url-bar" style={{ marginTop: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+              <Globe size={14} style={{ color: "var(--text-primary)", flexShrink: 0 }} />
+              <span
+                style={{
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                {t("editor.urlDetectedBanner")}
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={urlPastePrompt.converting}
+                onClick={handleConvertPastedUrlToWeblink}
+              >
+                {urlPastePrompt.converting ? (
+                  <Loader2 size={12} className="spin" />
+                ) : (
+                  <Sparkles size={12} />
+                )}
+                <span>{urlPastePrompt.converting ? t("editor.urlParsing") : t("editor.urlConvertBtn")}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                disabled={urlPastePrompt.converting}
+                onClick={() => setUrlPastePrompt(null)}
+              >
+                {t("editor.urlKeepPlain")}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Capacities Floating WYSIWYG Selection Formatting Toolbar */}
         {showSelectionToolbar &&
           typeof document !== "undefined" &&
           createPortal(
@@ -3149,71 +2983,497 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
               style={{ visibility: "hidden", left: 0, top: 0 }}
               onClick={(e) => e.stopPropagation()}
               onMouseDown={(e) => {
-                // Keep focus & selection intact in the active textarea
-                e.preventDefault();
+                if ((e.target as HTMLElement).tagName !== "INPUT") {
+                  e.preventDefault();
+                }
               }}
             >
-              <div className="selection-toolbar-group">
-                <button
-                  type="button"
-                  className={`selection-toolbar-btn ${activeFormats.bold ? "active" : ""}`}
-                  aria-pressed={activeFormats.bold}
-                  title={t("editor.format.bold")}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applyToolbarFormat("bold");
-                  }}
-                >
-                  <Bold size={14} />
-                </button>
-                <button
-                  type="button"
-                  className={`selection-toolbar-btn ${activeFormats.italic ? "active" : ""}`}
-                  aria-pressed={activeFormats.italic}
-                  title={t("editor.format.italic")}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applyToolbarFormat("italic");
-                  }}
-                >
-                  <Italic size={14} />
-                </button>
-                <button
-                  type="button"
-                  className={`selection-toolbar-btn ${activeFormats.strike ? "active" : ""}`}
-                  aria-pressed={activeFormats.strike}
-                  title={t("editor.format.strike")}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applyToolbarFormat("strike");
-                  }}
-                >
-                  <Strikethrough size={14} />
-                </button>
-              </div>
+              {linkEditState ? (
+                <div className="selection-toolbar-link-editor">
+                  <Link2 size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                  <input
+                    ref={linkInputRef}
+                    type="text"
+                    className="selection-toolbar-link-input"
+                    value={linkEditState.url}
+                    placeholder={t("editor.link.placeholder")}
+                    onChange={(e) => setLinkEditState({ ...linkEditState, url: e.target.value })}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        commitLinkEditor();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        setLinkEditState(null);
+                        viewRef.current?.focus();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="selection-toolbar-btn active"
+                    title={t("editor.link.apply")}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      commitLinkEditor();
+                    }}
+                  >
+                    <Check size={13} />
+                  </button>
+                  {toolbarSnap?.formats.link && (
+                    <button
+                      type="button"
+                      className="selection-toolbar-btn"
+                      title={t("editor.link.remove")}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        runImmediateStructuralAction((v) => {
+                          v.dispatch(
+                            v.state.tr.setSelection(
+                              TextSelection.create(
+                                v.state.doc,
+                                Math.min(linkEditState.from, v.state.doc.content.size),
+                                Math.min(linkEditState.to, v.state.doc.content.size),
+                              ),
+                            ),
+                          );
+                          removeLink(v);
+                        });
+                        setLinkEditState(null);
+                        viewRef.current?.focus();
+                      }}
+                    >
+                      <Unlink size={13} />
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <>
+                  {canTurnIntoSelection && toolbarSnap && (
+                    <>
+                      <div className="selection-toolbar-turninto-wrap">
+                        <button
+                          type="button"
+                          className={`selection-toolbar-turninto-btn ${turnIntoOpen ? "active" : ""}`}
+                          title={t("editor.format.turnInto")}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            setTurnIntoOpen((o) => !o);
+                          }}
+                        >
+                          {currentTurnIntoDef.icon}
+                          <span>{t(currentTurnIntoDef.labelKey)}</span>
+                          <ChevronDown size={11} />
+                        </button>
+                        {turnIntoOpen && (
+                          <div className="selection-toolbar-turninto-menu">
+                            {TURN_INTO_TOOLBAR_TYPES.map((opt) => (
+                              <button
+                                key={opt.type}
+                                type="button"
+                                className={`selection-toolbar-turninto-item ${
+                                  toolbarSnap.blockType === opt.type ? "active" : ""
+                                }`}
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  setTurnIntoOpen(false);
+                                  const v = viewRef.current;
+                                  if (!v) return;
+                                  // Collect all blocks touched by selection
+                                  const ids = new Set<string>();
+                                  const entries = listTopLevelBlocks(v.state.doc);
+                                  for (const entry of entries) {
+                                    if (entry.endPos > toolbarSnap.from && entry.pos < toolbarSnap.to) {
+                                      ids.add(entry.id);
+                                    }
+                                  }
+                                  if (ids.size === 0) ids.add(toolbarSnap.blockId);
+                                  applyTurnBlocksInto(ids, opt.type);
+                                }}
+                              >
+                                {opt.icon}
+                                <span>{t(opt.labelKey)}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <div className="selection-toolbar-divider" aria-hidden="true" />
+                    </>
+                  )}
+
+                  <div className="selection-toolbar-group">
+                    <button
+                      type="button"
+                      className={`selection-toolbar-btn ${toolbarSnap?.formats.bold ? "active" : ""}`}
+                      aria-pressed={Boolean(toolbarSnap?.formats.bold)}
+                      title={t("editor.format.bold")}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyToolbarMark("bold");
+                      }}
+                    >
+                      <Bold size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`selection-toolbar-btn ${toolbarSnap?.formats.italic ? "active" : ""}`}
+                      aria-pressed={Boolean(toolbarSnap?.formats.italic)}
+                      title={t("editor.format.italic")}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyToolbarMark("italic");
+                      }}
+                    >
+                      <Italic size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`selection-toolbar-btn ${toolbarSnap?.formats.underline ? "active" : ""}`}
+                      aria-pressed={Boolean(toolbarSnap?.formats.underline)}
+                      title={t("editor.format.underline")}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyToolbarMark("underline");
+                      }}
+                    >
+                      <Underline size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`selection-toolbar-btn ${toolbarSnap?.formats.strike ? "active" : ""}`}
+                      aria-pressed={Boolean(toolbarSnap?.formats.strike)}
+                      title={t("editor.format.strike")}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyToolbarMark("strike");
+                      }}
+                    >
+                      <Strikethrough size={14} />
+                    </button>
+                  </div>
+
+                  <div className="selection-toolbar-divider" aria-hidden="true" />
+
+                  <div className="selection-toolbar-group">
+                    <button
+                      type="button"
+                      className={`selection-toolbar-btn ${toolbarSnap?.formats.code ? "active" : ""}`}
+                      aria-pressed={Boolean(toolbarSnap?.formats.code)}
+                      title={t("editor.format.code")}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyToolbarMark("code");
+                      }}
+                    >
+                      <Code size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`selection-toolbar-btn ${toolbarSnap?.formats.highlight ? "active" : ""}`}
+                      aria-pressed={Boolean(toolbarSnap?.formats.highlight)}
+                      title={t("editor.format.highlight")}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyToolbarMark("highlight");
+                      }}
+                    >
+                      <Highlighter size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`selection-toolbar-btn ${toolbarSnap?.formats.link ? "active" : ""}`}
+                      aria-pressed={Boolean(toolbarSnap?.formats.link)}
+                      title={t("editor.format.link")}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        openLinkEditor();
+                      }}
+                    >
+                      <Link2 size={14} />
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>,
+            document.body,
+          )}
+
+        {/* Collapsed-Caret Link Action Pill (Open / Edit / Unlink) */}
+        {collapsedLinkPill &&
+          !showSelectionToolbar &&
+          !popover &&
+          typeof document !== "undefined" &&
+          createPortal(
+            <div
+              className="pm-link-pill"
+              style={{
+                left: Math.max(12, Math.min(window.innerWidth - 260, Math.round(collapsedLinkPill.rect.left))),
+                top: Math.round(collapsedLinkPill.rect.bottom + 6),
+              }}
+              onMouseDown={(e) => e.preventDefault()}
+            >
+              <a
+                className="pm-link-pill-url"
+                title={collapsedLinkPill.href}
+                onClick={(e) => {
+                  e.preventDefault();
+                  api.openExternalUrl(collapsedLinkPill.href).catch(() => {});
+                }}
+              >
+                <ExternalLink size={12} />
+                <span>{extractHostname(collapsedLinkPill.href) || collapsedLinkPill.href}</span>
+              </a>
               <div className="selection-toolbar-divider" aria-hidden="true" />
-              <div className="selection-toolbar-group">
-                <button
-                  type="button"
-                  className={`selection-toolbar-btn ${activeFormats.code ? "active" : ""}`}
-                  aria-pressed={activeFormats.code}
-                  title={t("editor.format.code")}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applyToolbarFormat("code");
-                  }}
-                >
-                  <Code size={14} />
-                </button>
+              <button
+                type="button"
+                className="pm-link-pill-btn"
+                title={t("editor.format.link")}
+                onClick={() => openLinkEditor()}
+              >
+                <Link2 size={12} />
+              </button>
+              <button
+                type="button"
+                className="pm-link-pill-btn"
+                title={t("editor.link.remove")}
+                onClick={() => {
+                  runImmediateStructuralAction((v) => {
+                    removeLink(v);
+                  });
+                  setCollapsedLinkPill(null);
+                  viewRef.current?.focus();
+                }}
+              >
+                <Unlink size={12} />
+              </button>
+            </div>,
+            document.body,
+          )}
+
+        {/* Caret-Anchored Floating Popovers (/, @, [[, #, +) */}
+        {popover &&
+          popoverStyle &&
+          typeof document !== "undefined" &&
+          createPortal(
+            <div
+              className="floating-popover pm-floating-popover"
+              style={popoverStyle}
+              onMouseDown={(e) => e.preventDefault()}
+            >
+              {popover.kind === "slash" && (
+                <>
+                  {filteredSlash.length > 0 && (
+                    <>
+                      <div className="popover-heading">{t("editor.popover.createBlock")}</div>
+                      {filteredSlash.map((opt, i) => (
+                        <button
+                          key={opt.type}
+                          className={`popover-item ${popover.index === i ? "active" : ""}`}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            void applySlashAction(popover, opt.type);
+                          }}
+                        >
+                          {opt.icon}
+                          <div style={{ flex: 1 }}>
+                            <div style={{ fontWeight: 500 }}>{opt.label}</div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{opt.desc}</div>
+                          </div>
+                        </button>
+                      ))}
+                    </>
+                  )}
+
+                  {filteredSlashTypes.length > 0 && (
+                    <>
+                      {filteredSlash.length > 0 && <div className="popover-sep" />}
+                      <div className="popover-heading">{t("editor.popover.createObject")}</div>
+                      {filteredSlashTypes.map((ot, oi) => {
+                        const flatIdx = filteredSlash.length + oi;
+                        return (
+                          <button
+                            key={ot.id}
+                            className={`popover-item ${popover.index === flatIdx ? "active" : ""}`}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              void applyQuickCreate(popover, ot);
+                            }}
+                          >
+                            <span className="type-icon-pill" style={getTypeBadgeStyle(ot.color)}>
+                              <StudioIcon name={ot.icon} size={12} color={ot.color} />
+                            </span>
+                            <div style={{ flex: 1 }}>
+                              <div style={{ fontWeight: 500 }}>{typeName(ot)}</div>
+                              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                {ot.slug === "weblink"
+                                  ? t("editor.popover.openAddWeblink")
+                                  : t("editor.popover.createAndEmbed", { name: typeName(ot) })}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
+
+                  {filteredSlash.length === 0 && filteredSlashTypes.length === 0 && (
+                    <div style={{ padding: 10, fontSize: 12.5, color: "var(--text-muted)" }}>
+                      {t("editor.popover.noMatchingCmd")}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {popover.kind === "mention" && (
+                <>
+                  <div className="popover-heading">
+                    {popover.mode === "card"
+                      ? t("editor.popover.embedCard")
+                      : t("editor.popover.linkObject", { trigger: popover.trigger })}
+                  </div>
+                  {mentionHits.map((hit, i) => (
+                    <button
+                      key={hit.objectId}
+                      className={`popover-item ${popover.index === i ? "active" : ""}`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyMentionPick(popover, hit);
+                      }}
+                    >
+                      <StudioIcon name={hit.typeIcon} size={14} color={hit.typeColor} />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div
+                          style={{
+                            fontWeight: 500,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {hit.title}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{typeName(hit.typeName)}</div>
+                      </div>
+                    </button>
+                  ))}
+
+                  {inlineCreateTypes.length > 0 && (
+                    <>
+                      {mentionHits.length > 0 && <div className="popover-sep" />}
+                      <div className="popover-heading">
+                        {t("editor.popover.createNow", { query: popover.query.trim() })}
+                      </div>
+                      {inlineCreateTypes.map((ot, ci) => {
+                        const flatIdx = mentionHits.length + ci;
+                        return (
+                          <button
+                            key={ot.id}
+                            className={`popover-item ${popover.index === flatIdx ? "active" : ""}`}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              void applyInlineCreateFromMention(popover, ot);
+                            }}
+                          >
+                            <span className="type-icon-pill" style={getTypeBadgeStyle(ot.color)}>
+                              <StudioIcon name={ot.icon} size={12} color={ot.color} />
+                            </span>
+                            <span style={{ fontSize: 12.5 }}>
+                              {t("editor.popover.createAndLinkAs")}
+                              <strong>{typeName(ot)}</strong>
+                              {t("editor.popover.createAndLinkAsSuffix")}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
+
+                  {mentionHits.length === 0 && inlineCreateTypes.length === 0 && (
+                    <div style={{ padding: 10, fontSize: 12.5, color: "var(--text-muted)" }}>
+                      {t("editor.popover.typeObjectName")}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {popover.kind === "tag" && (
+                <>
+                  <div className="popover-heading">{t("editor.popover.inlineTag")}</div>
+                  {filteredInlineTags.map((tg, i) => (
+                    <button
+                      key={tg.id}
+                      className={`popover-item ${popover.index === i ? "active" : ""}`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        void applyInlineTagPick(popover, tg, tg.name);
+                      }}
+                    >
+                      <span className="tag-pill-dot" style={{ background: tg.color }} />
+                      <span style={{ flex: 1, fontWeight: 500 }}>#{tg.name}</span>
+                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{tg.objectCount}</span>
+                    </button>
+                  ))}
+                  {popover.query.trim() && !exactInlineTagMatch && (
+                    <>
+                      {filteredInlineTags.length > 0 && <div className="popover-sep" />}
+                      <button
+                        className={`popover-item ${popover.index === filteredInlineTags.length ? "active" : ""}`}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          void applyInlineTagPick(popover, null, popover.query);
+                        }}
+                      >
+                        <Hash size={13} />
+                        <span>
+                          {t("editor.popover.createAndAttachTagPrefix")}
+                          <strong>#{popover.query.trim()}</strong>
+                          {t("editor.popover.createAndAttachTagSuffix")}
+                        </span>
+                      </button>
+                    </>
+                  )}
+                </>
+              )}
+
+              {popover.kind === "quick_create" && (
+                <>
+                  <div className="popover-heading">{t("editor.popover.quickCreateEmbed")}</div>
+                  {filteredQuickTypes.map((ot, i) => (
+                    <button
+                      key={ot.id}
+                      className={`popover-item ${popover.index === i ? "active" : ""}`}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        void applyQuickCreate(popover, ot);
+                      }}
+                    >
+                      <span className="type-icon-pill" style={getTypeBadgeStyle(ot.color)}>
+                        <StudioIcon name={ot.icon} size={12} color={ot.color} />
+                      </span>
+                      <span>
+                        {t("editor.popover.quickCreateItemPrefix")}
+                        <strong>{typeName(ot)}</strong>
+                        {t("editor.popover.quickCreateItemSuffix")}
+                      </span>
+                    </button>
+                  ))}
+                </>
+              )}
+
+              <div className="popover-footer">
+                <span>{t("common.popoverNav")}</span>
+                <span>{t("common.popoverEsc")}</span>
+                <span>{t("common.popoverSelect")}</span>
               </div>
             </div>,
             document.body,
           )}
 
-        {/* Authentic Capacities Block Context Menu (viewport-fixed portal with flyout submenus) */}
+        {/* Authentic Capacities Block Context Menu */}
         {blockMenu && activeMenuPrimaryBlock && menuTargetBlocks.length > 0 && (
           <BlockContextMenu
-            anchorEl={gripBtnRefsMap.current.get(blockMenu.blockId) ?? blockMenu.anchorEl}
+            anchorEl={gripBtnRef.current ?? blockMenu.anchorEl}
             containerEl={scrollContainerEl}
             primaryBlock={activeMenuPrimaryBlock}
             targetBlocks={menuTargetBlocks}
@@ -3293,798 +3553,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             </>,
             document.body,
           )}
-
-        {blocks.map((block, idx) => {
-          if (block.blockType === "numbered") {
-            listOrdinal += 1;
-          } else {
-            listOrdinal = 0;
-          }
-          const currentOrdinal = listOrdinal;
-          const widthMode = (block.props.width as string) || "standard";
-          const indentLevel = Math.min(3, Math.max(0, Number(block.props.indent || 0)));
-          const isFocused = focusedBlockId === block.id;
-          const isSelected = selectedIds.has(block.id);
-          const isMenuOpen = blockMenu?.blockId === block.id;
-          const isDraggingSource = Boolean(dragState?.draggingIds.has(block.id));
-          const showRich = !isFocused && hasRichMarkup(block.content);
-
-          return (
-            <div
-              key={block.id}
-              ref={(el) => {
-                if (el) blockRowRefsMap.current.set(block.id, el);
-                else blockRowRefsMap.current.delete(block.id);
-              }}
-              data-block-id={block.id}
-              className={`block-row block-type-${block.blockType} ${isFocused ? "focused" : ""} ${
-                isSelected ? "selected" : ""
-              } ${isMenuOpen ? "menu-open" : ""} ${isDraggingSource ? "is-dragging-source" : ""} ${
-                widthMode === "wide" ? "width-wide" : widthMode === "full" ? "width-full" : ""
-              } ${indentLevel > 0 ? `indent-${indentLevel}` : ""}`}
-              onClick={(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.shiftKey) {
-                  e.preventDefault();
-                  setBlockMenu(null);
-                  lastSelectionAnchorIdRef.current = block.id;
-                  setSelectedIds((prev) => {
-                    const next = new Set(prev);
-                    if (next.has(block.id)) next.delete(block.id);
-                    else next.add(block.id);
-                    return next;
-                  });
-                }
-              }}
-            >
-              {/* Authentic Capacities Left Hover Handles (+ insert above/below, 6-dot drag/options) */}
-              <div className="block-controls">
-                <button
-                  type="button"
-                  className="block-handle-btn block-handle-plus"
-                  aria-label={t("editor.addBlockBelow")}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                  }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    insertAdjacentBlock(block.id, e.shiftKey ? "above" : "below");
-                  }}
-                >
-                  <CapacitiesPlusIcon size={15} />
-                </button>
-                <button
-                  ref={(el) => {
-                    if (el) gripBtnRefsMap.current.set(block.id, el);
-                    else gripBtnRefsMap.current.delete(block.id);
-                  }}
-                  type="button"
-                  className={`block-handle-btn block-handle-grip ${isMenuOpen ? "active" : ""}`}
-                  aria-label={t("editor.dragOrMenu")}
-                  aria-haspopup="menu"
-                  aria-expanded={isMenuOpen}
-                  onPointerDown={(e) => handleGripPointerDown(block.id, e)}
-                  onClick={(e) => e.stopPropagation()}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      openMenuForBlockHandle(block.id, e.currentTarget);
-                    }
-                  }}
-                >
-                  <CapacitiesSixDotsIcon size={15} />
-                </button>
-              </div>
-
-              {/* Main Block Renderer */}
-              <div className="block-content-wrap">
-                {block.blockType === "divider" ? (
-                  <hr className="block-divider" />
-                ) : block.blockType === "object_ref" ? (
-                  <EmbeddedObjectCard
-                    refObjectId={String(block.props.refObjectId || "")}
-                    display={
-                      (block.props.display as "inline" | "small_card" | "wide_card" | "embed") ||
-                      "wide_card"
-                    }
-                    onChangeDisplay={(d) =>
-                      commitBlocks(
-                        (prev) =>
-                          prev.map((b) =>
-                            b.id === block.id ? { ...b, props: { ...b.props, display: d } } : b,
-                          ),
-                        true,
-                      )
-                    }
-                    onOpen={onOpenObject}
-                  />
-                ) : block.blockType === "image" ? (
-                  <LocalImageBlock
-                    mediaId={String(block.props.mediaId || "")}
-                    caption={String(block.props.caption || "")}
-                    onCaptionChange={(cap) =>
-                      commitBlocks((prev) =>
-                        prev.map((b) =>
-                          b.id === block.id ? { ...b, props: { ...b.props, caption: cap } } : b,
-                        ),
-                      )
-                    }
-                  />
-                ) : block.blockType === "todo" ? (
-                  <div className="block-todo-wrap">
-                    <input
-                      type="checkbox"
-                      className="todo-checkbox"
-                      checked={Boolean(block.props.checked)}
-                      onChange={(e) =>
-                        commitBlocks(
-                          (prev) =>
-                            prev.map((b) =>
-                              b.id === block.id
-                                ? { ...b, props: { ...b.props, checked: e.target.checked } }
-                                : b,
-                            ),
-                          true,
-                        )
-                      }
-                    />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      {showRich ? (
-                        <RichInlineText
-                          text={block.content}
-                          tags={tags}
-                          showInlineTypeIcons={showInlineIcons}
-                          className={block.props.checked ? "todo-done" : ""}
-                          onActivateEdit={() => focusBlock(block.id, "end")}
-                          onOpenObject={onOpenObject}
-                        />
-                      ) : (
-                        <AutoTextarea
-                          value={block.content}
-                          spellCheck={allowSpellCheck}
-                          placeholder={t("editor.placeholder.todo")}
-                          className={`block-textarea ${block.props.checked ? "todo-done" : ""}`}
-                          onChange={(v) => handleContentChange(block.id, v)}
-                          onKeyDown={(e) => handleKeyDown(block, idx, e)}
-                          onKeyUp={(e) => handleTextareaKeyUp(block.id, e)}
-                          onMouseDown={(e) => handleTextareaMouseDown(block.id, e)}
-                          onPaste={(e) => handleBlockPaste(block.id, e)}
-                          onSelect={(e) => handleTextareaSelect(block.id, e)}
-                          onCompositionStart={handleCompositionStart}
-                          onCompositionEnd={(e) => handleCompositionEnd(block.id, e)}
-                          onFocus={() => handleTextareaFocus(block.id)}
-                          onBlur={() => handleTextareaBlur(block.id)}
-                          inputRef={getInputRefCallback(block.id)}
-                        />
-                      )}
-                    </div>
-                  </div>
-                ) : block.blockType === "bullet" || block.blockType === "numbered" ? (
-                  <div className="block-list-wrap">
-                    <span className="list-marker">
-                      {block.blockType === "bullet" ? "•" : `${currentOrdinal}.`}
-                    </span>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      {showRich ? (
-                        <RichInlineText
-                          text={block.content}
-                          tags={tags}
-                          showInlineTypeIcons={showInlineIcons}
-                          onActivateEdit={() => focusBlock(block.id, "end")}
-                          onOpenObject={onOpenObject}
-                        />
-                      ) : (
-                        <AutoTextarea
-                          value={block.content}
-                          spellCheck={allowSpellCheck}
-                          placeholder={t("editor.placeholder.list")}
-                          className="block-textarea"
-                          onChange={(v) => handleContentChange(block.id, v)}
-                          onKeyDown={(e) => handleKeyDown(block, idx, e)}
-                          onKeyUp={(e) => handleTextareaKeyUp(block.id, e)}
-                          onMouseDown={(e) => handleTextareaMouseDown(block.id, e)}
-                          onPaste={(e) => handleBlockPaste(block.id, e)}
-                          onSelect={(e) => handleTextareaSelect(block.id, e)}
-                          onCompositionStart={handleCompositionStart}
-                          onCompositionEnd={(e) => handleCompositionEnd(block.id, e)}
-                          onFocus={() => handleTextareaFocus(block.id)}
-                          onBlur={() => handleTextareaBlur(block.id)}
-                          inputRef={getInputRefCallback(block.id)}
-                        />
-                      )}
-                    </div>
-                  </div>
-                ) : block.blockType === "callout" ? (
-                  <div className={`block-callout ${String(block.props.tone || "info")}`}>
-                    <button
-                      className="icon-btn"
-                      style={{ width: 24, height: 24, marginTop: 1 }}
-                      title={t("editor.calloutSwitchTone")}
-                      onClick={() => {
-                        const tones = ["info", "tip", "warning", "note"];
-                        const cur = tones.indexOf(String(block.props.tone || "info"));
-                        const nextTone = tones[(cur + 1) % tones.length];
-                        commitBlocks(
-                          (prev) =>
-                            prev.map((b) =>
-                              b.id === block.id ? { ...b, props: { ...b.props, tone: nextTone } } : b,
-                            ),
-                          true,
-                        );
-                      }}
-                    >
-                      {block.props.tone === "warning" ? (
-                        <AlertTriangle size={15} style={{ color: "var(--warning)" }} />
-                      ) : block.props.tone === "tip" ? (
-                        <Lightbulb size={15} style={{ color: "var(--success)" }} />
-                      ) : (
-                        <Info size={15} style={{ color: "var(--info)" }} />
-                      )}
-                    </button>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      {showRich ? (
-                        <RichInlineText
-                          text={block.content}
-                          tags={tags}
-                          showInlineTypeIcons={showInlineIcons}
-                          onActivateEdit={() => focusBlock(block.id, "end")}
-                          onOpenObject={onOpenObject}
-                        />
-                      ) : (
-                        <AutoTextarea
-                          value={block.content}
-                          spellCheck={allowSpellCheck}
-                          placeholder={t("editor.placeholder.callout")}
-                          className="block-textarea"
-                          onChange={(v) => handleContentChange(block.id, v)}
-                          onKeyDown={(e) => handleKeyDown(block, idx, e)}
-                          onKeyUp={(e) => handleTextareaKeyUp(block.id, e)}
-                          onMouseDown={(e) => handleTextareaMouseDown(block.id, e)}
-                          onPaste={(e) => handleBlockPaste(block.id, e)}
-                          onSelect={(e) => handleTextareaSelect(block.id, e)}
-                          onCompositionStart={handleCompositionStart}
-                          onCompositionEnd={(e) => handleCompositionEnd(block.id, e)}
-                          onFocus={() => handleTextareaFocus(block.id)}
-                          onBlur={() => handleTextareaBlur(block.id)}
-                          inputRef={getInputRefCallback(block.id)}
-                        />
-                      )}
-                    </div>
-                  </div>
-                ) : block.blockType === "quote" ? (
-                  <div className="block-quote">
-                    {showRich ? (
-                      <RichInlineText
-                        text={block.content}
-                        tags={tags}
-                        showInlineTypeIcons={showInlineIcons}
-                        onActivateEdit={() => focusBlock(block.id, "end")}
-                        onOpenObject={onOpenObject}
-                      />
-                    ) : (
-                      <AutoTextarea
-                        value={block.content}
-                        spellCheck={allowSpellCheck}
-                        placeholder={t("editor.placeholder.quote")}
-                        className="block-textarea"
-                        onChange={(v) => handleContentChange(block.id, v)}
-                        onKeyDown={(e) => handleKeyDown(block, idx, e)}
-                        onKeyUp={(e) => handleTextareaKeyUp(block.id, e)}
-                        onMouseDown={(e) => handleTextareaMouseDown(block.id, e)}
-                        onPaste={(e) => handleBlockPaste(block.id, e)}
-                        onSelect={(e) => handleTextareaSelect(block.id, e)}
-                        onCompositionStart={handleCompositionStart}
-                        onCompositionEnd={(e) => handleCompositionEnd(block.id, e)}
-                        onFocus={() => handleTextareaFocus(block.id)}
-                        onBlur={() => handleTextareaBlur(block.id)}
-                        inputRef={getInputRefCallback(block.id)}
-                      />
-                    )}
-                  </div>
-                ) : block.blockType === "code" ? (
-                  <div className="block-code-card">
-                    <div className="block-code-header">
-                      <select
-                        value={String(block.props.language || "plaintext")}
-                        onChange={(e) =>
-                          commitBlocks(
-                            (prev) =>
-                              prev.map((b) =>
-                                b.id === block.id
-                                  ? { ...b, props: { ...b.props, language: e.target.value } }
-                                  : b,
-                              ),
-                            true,
-                          )
-                        }
-                        style={{
-                          border: "none",
-                          background: "transparent",
-                          fontSize: 11.5,
-                          color: "var(--text-secondary)",
-                          outline: "none",
-                        }}
-                      >
-                        {["plaintext", "rust", "typescript", "sql", "json", "powershell", "python", "markdown"].map(
-                          (codeLang) => (
-                            <option key={codeLang} value={codeLang}>
-                              {codeLang}
-                            </option>
-                          ),
-                        )}
-                      </select>
-                      <button
-                        className="btn btn-sm btn-ghost"
-                        style={{ height: 22, fontSize: 11 }}
-                        onClick={() => {
-                          navigator.clipboard?.writeText(block.content);
-                          setCopiedBlockId(block.id);
-                          setTimeout(() => setCopiedBlockId(null), 1500);
-                        }}
-                      >
-                        {copiedBlockId === block.id ? <Check size={12} /> : <Copy size={12} />}
-                        <span>{copiedBlockId === block.id ? t("common.copied") : t("common.copy")}</span>
-                      </button>
-                    </div>
-                    <div className="code-body-grid">
-                      <div className="code-line-numbers" aria-hidden="true">
-                        {Array.from(
-                          { length: Math.max(1, block.content.split("\n").length) },
-                          (_, li) => (
-                            <div key={li}>{li + 1}</div>
-                          ),
-                        )}
-                      </div>
-                      <AutoTextarea
-                        value={block.content}
-                        placeholder={t("editor.placeholder.code")}
-                        className="block-code-textarea"
-                        noWrap
-                        spellCheck={false}
-                        onChange={(v) => handleContentChange(block.id, v)}
-                        onKeyDown={(e) => handleKeyDown(block, idx, e)}
-                        onFocus={() => setFocusedBlockId(block.id)}
-                        onBlur={() => setFocusedBlockId((cur) => (cur === block.id ? null : cur))}
-                        inputRef={getInputRefCallback(block.id)}
-                      />
-                    </div>
-                  </div>
-                ) : block.blockType === "toggle" ? (
-                  <div className="block-toggle-card">
-                    <div style={{ display: "flex", alignItems: "flex-start", gap: 6 }}>
-                      <button
-                        className="icon-btn"
-                        style={{ width: 22, height: 22, marginTop: 3 }}
-                        onClick={() =>
-                          commitBlocks(
-                            (prev) =>
-                              prev.map((b) =>
-                                b.id === block.id
-                                  ? { ...b, props: { ...b.props, collapsed: !b.props.collapsed } }
-                                  : b,
-                              ),
-                            true,
-                          )
-                        }
-                      >
-                        {block.props.collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
-                      </button>
-                      <AutoTextarea
-                        value={block.content}
-                        spellCheck={allowSpellCheck}
-                        placeholder={t("editor.placeholder.toggleHeading")}
-                        className="block-textarea"
-                        onChange={(v) => handleContentChange(block.id, v)}
-                        onKeyDown={(e) => handleKeyDown(block, idx, e)}
-                        onKeyUp={(e) => handleTextareaKeyUp(block.id, e)}
-                        onMouseDown={(e) => handleTextareaMouseDown(block.id, e)}
-                        onSelect={(e) => handleTextareaSelect(block.id, e)}
-                        onCompositionStart={handleCompositionStart}
-                        onCompositionEnd={(e) => handleCompositionEnd(block.id, e)}
-                        onFocus={() => handleTextareaFocus(block.id)}
-                        onBlur={() => handleTextareaBlur(block.id)}
-                        inputRef={getInputRefCallback(block.id)}
-                      />
-                    </div>
-                    {!block.props.collapsed && (
-                      <div style={{ paddingLeft: 28, paddingTop: 4 }}>
-                        <AutoTextarea
-                          value={String(block.props.details || "")}
-                          spellCheck={allowSpellCheck}
-                          placeholder={t("editor.placeholder.toggleDetails")}
-                          className="block-textarea"
-                          onCompositionStart={handleCompositionStart}
-                          onCompositionEnd={(e) => {
-                            isComposingRef.current = false;
-                            const nextVal = e.currentTarget.value;
-                            commitBlocks((prev) =>
-                              prev.map((b) =>
-                                b.id === block.id ? { ...b, props: { ...b.props, details: nextVal } } : b,
-                              ),
-                            );
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                            if ((e.ctrlKey || e.metaKey) && !e.altKey) {
-                              const k = e.key.toLowerCase();
-                              if (k === "z" && !e.shiftKey && historyRef.current.past.length > 0) {
-                                e.preventDefault();
-                                handleUndo();
-                              } else if (((k === "z" && e.shiftKey) || k === "y") && historyRef.current.future.length > 0) {
-                                e.preventDefault();
-                                handleRedo();
-                              }
-                            }
-                          }}
-                          onChange={(v) =>
-                            commitBlocks(
-                              (prev) =>
-                                prev.map((b) =>
-                                  b.id === block.id ? { ...b, props: { ...b.props, details: v } } : b,
-                                ),
-                              false,
-                              isComposingRef.current ? { skipHistory: true, skipSave: true } : undefined,
-                            )
-                          }
-                        />
-                      </div>
-                    )}
-                  </div>
-                ) : block.blockType === "group" ? (
-                  <div className="block-group-box">
-                    <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text-muted)", marginBottom: 4 }}>
-                      {String(block.props.label || t("editor.blockGroupDefault"))}
-                    </div>
-                    <AutoTextarea
-                      value={block.content}
-                      spellCheck={allowSpellCheck}
-                      placeholder={t("editor.placeholder.groupContent")}
-                      className="block-textarea"
-                      onChange={(v) => handleContentChange(block.id, v)}
-                      onKeyDown={(e) => handleKeyDown(block, idx, e)}
-                      onKeyUp={(e) => handleTextareaKeyUp(block.id, e)}
-                      onMouseDown={(e) => handleTextareaMouseDown(block.id, e)}
-                      onSelect={(e) => handleTextareaSelect(block.id, e)}
-                      onCompositionStart={handleCompositionStart}
-                      onCompositionEnd={(e) => handleCompositionEnd(block.id, e)}
-                      onFocus={() => handleTextareaFocus(block.id)}
-                      onBlur={() => handleTextareaBlur(block.id)}
-                      inputRef={getInputRefCallback(block.id)}
-                    />
-                  </div>
-                ) : showRich ? (
-                  <RichInlineText
-                    text={block.content}
-                    tags={tags}
-                    showInlineTypeIcons={showInlineIcons}
-                    className={
-                      block.blockType === "heading1"
-                        ? "block-h1"
-                        : block.blockType === "heading2"
-                          ? "block-h2"
-                          : block.blockType === "heading3"
-                            ? "block-h3"
-                            : ""
-                    }
-                    onActivateEdit={() => focusBlock(block.id, "end")}
-                    onOpenObject={onOpenObject}
-                  />
-                ) : (
-                  <AutoTextarea
-                    value={block.content}
-                    spellCheck={allowSpellCheck}
-                    placeholder={
-                      block.blockType === "heading1"
-                        ? t("editor.placeholder.h1")
-                        : block.blockType === "heading2"
-                          ? t("editor.placeholder.h2")
-                          : block.blockType === "heading3"
-                            ? t("editor.placeholder.h3")
-                            : idx === 0
-                              ? t("editor.placeholder.firstBlock")
-                              : isFocused
-                                ? t("editor.placeholder.focusedBlock")
-                                : ""
-                    }
-                    className={`block-textarea ${
-                      block.blockType === "heading1"
-                        ? "block-h1"
-                        : block.blockType === "heading2"
-                          ? "block-h2"
-                          : block.blockType === "heading3"
-                            ? "block-h3"
-                            : ""
-                    }`}
-                    onChange={(v) => handleContentChange(block.id, v)}
-                    onKeyDown={(e) => handleKeyDown(block, idx, e)}
-                    onKeyUp={(e) => handleTextareaKeyUp(block.id, e)}
-                    onMouseDown={(e) => handleTextareaMouseDown(block.id, e)}
-                    onPaste={(e) => handleBlockPaste(block.id, e)}
-                    onSelect={(e) => handleTextareaSelect(block.id, e)}
-                    onCompositionStart={handleCompositionStart}
-                    onCompositionEnd={(e) => handleCompositionEnd(block.id, e)}
-                    onFocus={() => handleTextareaFocus(block.id)}
-                    onBlur={() => handleTextareaBlur(block.id)}
-                    inputRef={getInputRefCallback(block.id)}
-                  />
-                )}
-
-                {/* Capacities Smart URL Paste Action Bar */}
-                {urlPastePrompt && urlPastePrompt.blockId === block.id && (
-                  <div className="paste-url-bar">
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                      <Globe size={14} style={{ color: "var(--text-primary)", flexShrink: 0 }} />
-                      <span
-                        style={{
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                          color: "var(--text-secondary)",
-                        }}
-                      >
-                        {t("editor.urlDetectedBanner")}
-                      </span>
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        disabled={urlPastePrompt.converting}
-                        onClick={handleConvertPastedUrlToWeblink}
-                      >
-                        {urlPastePrompt.converting ? (
-                          <Loader2 size={12} className="spin" />
-                        ) : (
-                          <Sparkles size={12} />
-                        )}
-                        <span>{urlPastePrompt.converting ? t("editor.urlParsing") : t("editor.urlConvertBtn")}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        disabled={urlPastePrompt.converting}
-                        onClick={() => setUrlPastePrompt(null)}
-                      >
-                        {t("editor.urlKeepPlain")}
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Floating Slash / Mention (@ / [[) / Tag (#) / Quick-Create (+) Popovers */}
-                {popover && popover.blockId === block.id && (
-                  <div className="floating-popover" style={{ left: 0, top: "100%" }}>
-                    {popover.kind === "slash" && (
-                      <>
-                        {filteredSlash.length > 0 && (
-                          <>
-                            <div className="popover-heading">{t("editor.popover.createBlock")}</div>
-                            {filteredSlash.map((opt, i) => (
-                              <button
-                                key={opt.type}
-                                className={`popover-item ${popover.index === i ? "active" : ""}`}
-                                onMouseDown={(e) => {
-                                  e.preventDefault();
-                                  applySlashAction(block.id, opt.type);
-                                }}
-                              >
-                                {opt.icon}
-                                <div style={{ flex: 1 }}>
-                                  <div style={{ fontWeight: 500 }}>{opt.label}</div>
-                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{opt.desc}</div>
-                                </div>
-                              </button>
-                            ))}
-                          </>
-                        )}
-
-                        {filteredSlashTypes.length > 0 && (
-                          <>
-                            {filteredSlash.length > 0 && <div className="popover-sep" />}
-                            <div className="popover-heading">{t("editor.popover.createObject")}</div>
-                            {filteredSlashTypes.map((ot, oi) => {
-                              const flatIdx = filteredSlash.length + oi;
-                              return (
-                                <button
-                                  key={ot.id}
-                                  className={`popover-item ${popover.index === flatIdx ? "active" : ""}`}
-                                  onMouseDown={(e) => {
-                                    e.preventDefault();
-                                    applyQuickCreate(block.id, ot);
-                                  }}
-                                >
-                                  <span
-                                    className="type-icon-pill"
-                                    style={getTypeBadgeStyle(ot.color)}
-                                  >
-                                    <StudioIcon name={ot.icon} size={12} color={ot.color} />
-                                  </span>
-                                  <div style={{ flex: 1 }}>
-                                    <div style={{ fontWeight: 500 }}>{typeName(ot)}</div>
-                                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                      {ot.slug === "weblink"
-                                        ? t("editor.popover.openAddWeblink")
-                                        : t("editor.popover.createAndEmbed", { name: typeName(ot) })}
-                                    </div>
-                                  </div>
-                                </button>
-                              );
-                            })}
-                          </>
-                        )}
-
-                        {filteredSlash.length === 0 && filteredSlashTypes.length === 0 && (
-                          <div style={{ padding: 10, fontSize: 12.5, color: "var(--text-muted)" }}>
-                            {t("editor.popover.noMatchingCmd")}
-                          </div>
-                        )}
-                      </>
-                    )}
-
-                    {popover.kind === "mention" && (
-                      <>
-                        <div className="popover-heading">
-                          {popover.mode === "card"
-                            ? t("editor.popover.embedCard")
-                            : t("editor.popover.linkObject", { trigger: popover.trigger })}
-                        </div>
-                        {mentionHits.map((hit, i) => (
-                          <button
-                            key={hit.objectId}
-                            className={`popover-item ${popover.index === i ? "active" : ""}`}
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              applyMentionPick(block.id, hit, popover.mode, popover.trigger);
-                            }}
-                          >
-                            <StudioIcon name={hit.typeIcon} size={14} color={hit.typeColor} />
-                            <div style={{ flex: 1, minWidth: 0 }}>
-                              <div
-                                style={{
-                                  fontWeight: 500,
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                }}
-                              >
-                                {hit.title}
-                              </div>
-                              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{typeName(hit.typeName)}</div>
-                            </div>
-                          </button>
-                        ))}
-
-                        {/* Capacities Signature From-the-Flow Inline Creation */}
-                        {inlineCreateTypes.length > 0 && (
-                          <>
-                            {mentionHits.length > 0 && <div className="popover-sep" />}
-                            <div className="popover-heading">
-                              {t("editor.popover.createNow", { query: popover.query.trim() })}
-                            </div>
-                            {inlineCreateTypes.map((ot, ci) => {
-                              const flatIdx = mentionHits.length + ci;
-                              return (
-                                <button
-                                  key={ot.id}
-                                  className={`popover-item ${popover.index === flatIdx ? "active" : ""}`}
-                                  onMouseDown={(e) => {
-                                    e.preventDefault();
-                                    applyInlineCreateFromMention(
-                                      block.id,
-                                      popover.query,
-                                      ot,
-                                      popover.mode,
-                                      popover.trigger,
-                                    );
-                                  }}
-                                >
-                                  <span
-                                    className="type-icon-pill"
-                                    style={getTypeBadgeStyle(ot.color)}
-                                  >
-                                    <StudioIcon name={ot.icon} size={12} color={ot.color} />
-                                  </span>
-                                  <span style={{ fontSize: 12.5 }}>
-                                    {t("editor.popover.createAndLinkAs")}
-                                    <strong>{typeName(ot)}</strong>
-                                    {t("editor.popover.createAndLinkAsSuffix")}
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </>
-                        )}
-
-                        {mentionHits.length === 0 && inlineCreateTypes.length === 0 && (
-                          <div style={{ padding: 10, fontSize: 12.5, color: "var(--text-muted)" }}>
-                            {t("editor.popover.typeObjectName")}
-                          </div>
-                        )}
-                      </>
-                    )}
-
-                    {popover.kind === "tag" && (
-                      <>
-                        <div className="popover-heading">{t("editor.popover.inlineTag")}</div>
-                        {filteredInlineTags.map((tg, i) => (
-                          <button
-                            key={tg.id}
-                            className={`popover-item ${popover.index === i ? "active" : ""}`}
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              applyInlineTagPick(block.id, tg, tg.name);
-                            }}
-                          >
-                            <span className="tag-pill-dot" style={{ background: tg.color }} />
-                            <span style={{ flex: 1, fontWeight: 500 }}>#{tg.name}</span>
-                            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{tg.objectCount}</span>
-                          </button>
-                        ))}
-                        {popover.query.trim() && !exactInlineTagMatch && (
-                          <>
-                            {filteredInlineTags.length > 0 && <div className="popover-sep" />}
-                            <button
-                              className={`popover-item ${
-                                popover.index === filteredInlineTags.length ? "active" : ""
-                              }`}
-                              onMouseDown={(e) => {
-                                e.preventDefault();
-                                applyInlineTagPick(block.id, null, popover.query);
-                              }}
-                            >
-                              <Hash size={13} />
-                              <span>
-                                {t("editor.popover.createAndAttachTagPrefix")}
-                                <strong>#{popover.query.trim()}</strong>
-                                {t("editor.popover.createAndAttachTagSuffix")}
-                              </span>
-                            </button>
-                          </>
-                        )}
-                      </>
-                    )}
-
-                    {popover.kind === "quick_create" && (
-                      <>
-                        <div className="popover-heading">{t("editor.popover.quickCreateEmbed")}</div>
-                        {filteredQuickTypes.map((ot, i) => (
-                          <button
-                            key={ot.id}
-                            className={`popover-item ${popover.index === i ? "active" : ""}`}
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              applyQuickCreate(block.id, ot);
-                            }}
-                          >
-                            <span
-                              className="type-icon-pill"
-                              style={getTypeBadgeStyle(ot.color)}
-                            >
-                              <StudioIcon name={ot.icon} size={12} color={ot.color} />
-                            </span>
-                            <span>
-                              {t("editor.popover.quickCreateItemPrefix")}
-                              <strong>{typeName(ot)}</strong>
-                              {t("editor.popover.quickCreateItemSuffix")}
-                            </span>
-                          </button>
-                        ))}
-                      </>
-                    )}
-
-                    {/* Capacities Signature Keyboard Hint Footer */}
-                    <div className="popover-footer">
-                      <span>{t("common.popoverNav")}</span>
-                      <span>{t("common.popoverEsc")}</span>
-                      <span>{t("common.popoverSelect")}</span>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          );
-        })}
 
         {/* Click anywhere below blocks to continue typing effortlessly */}
         <div className="editor-tail-catcher" onClick={handleTailClick} />

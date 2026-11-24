@@ -50,6 +50,7 @@ import type {
   SpaceBootstrap,
 } from "../types/models";
 import { BlockEditor, type BlockEditorHandle } from "../components/BlockEditor";
+import { stripInlineFormattingToPlainText } from "../editor/serializer";
 import { CURATED_COLORS, StudioIcon } from "../components/Icon";
 import { MediaImage } from "../components/MediaImage";
 import { isUntitledTitle, useI18n } from "../i18n";
@@ -2346,7 +2347,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
                       style={{ height: 24, fontSize: 12 }}
                       onClick={() => scrollToBlock(h.id)}
                     >
-                      • {h.content.replace(/@\[\[[^|\]]+\|([^\]]+)\]\]/g, "@$1")}
+                      • {stripInlineFormattingToPlainText(h.content)}
                     </button>
                   ))}
                 </div>
