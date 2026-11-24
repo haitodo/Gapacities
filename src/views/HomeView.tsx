@@ -70,6 +70,7 @@ interface HoveredTooltipState {
   dateLabel: string;
   breakdown: string;
   xPct: number;
+  align: "start" | "center" | "end";
   placeBelow: boolean;
 }
 
@@ -162,11 +163,14 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
     const weekCount = Math.max(1, heatmap.weeks.length);
     const handleCellEnter = (item: PreparedHeatmapCell) => {
       // Pure column-math positioning eliminates forced synchronous layout reflow from getBoundingClientRect()
-      const xPct = Math.max(12, Math.min(88, ((item.colIdx + 0.5) / weekCount) * 100));
+      const xPct = ((item.colIdx + 0.5) / weekCount) * 100;
+      const align: HoveredTooltipState["align"] =
+        item.colIdx <= 6 ? "start" : item.colIdx >= weekCount - 7 ? "end" : "center";
       setHoveredTooltip({
         dateLabel: item.dateLabel,
         breakdown: item.breakdown,
         xPct,
+        align,
         placeBelow: item.rowIdx <= 1,
       });
     };
@@ -219,7 +223,7 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
                   type="button"
                   role="tab"
                   aria-selected={heatmapMode === m.id}
-                  className={heatmapMode === m.id ? "active" : ""}
+                  className={`seg-btn ${heatmapMode === m.id ? "active" : ""}`}
                   onClick={() => onChangeHomePrefs({ heatmapMode: m.id })}
                 >
                   {m.label}
@@ -283,8 +287,12 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
         <div className="home-heatmap-body" onMouseLeave={() => setHoveredTooltip(null)}>
           {hoveredTooltip && (
             <div
-              className={`home-hm-tooltip ${hoveredTooltip.placeBelow ? "is-below" : ""}`}
-              style={{ left: `${hoveredTooltip.xPct}%` }}
+              className={`home-hm-tooltip align-${hoveredTooltip.align} ${hoveredTooltip.placeBelow ? "is-below" : ""}`}
+              style={
+                hoveredTooltip.align === "center"
+                  ? { left: `${hoveredTooltip.xPct}%` }
+                  : undefined
+              }
               role="tooltip"
             >
               <div className="home-hm-tooltip-date">{hoveredTooltip.dateLabel}</div>
@@ -809,7 +817,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       type="button"
                       role="tab"
                       aria-selected={homePrefs.recentTab === tab.id}
-                      className={homePrefs.recentTab === tab.id ? "active" : ""}
+                      className={`seg-btn ${homePrefs.recentTab === tab.id ? "active" : ""}`}
                       onClick={() => handleSelectRecentTab(tab.id)}
                     >
                       {tab.label}
@@ -820,7 +828,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 <div className="segmented home-view-toggle" role="group">
                   <button
                     type="button"
-                    className={homePrefs.recentViewMode === "grid" ? "active" : ""}
+                    className={`seg-btn ${homePrefs.recentViewMode === "grid" ? "active" : ""}`}
                     onClick={() => onChangeHomePrefs({ recentViewMode: "grid" })}
                     title={t("home.recent.viewGrid")}
                     aria-label={t("home.recent.viewGrid")}
@@ -829,7 +837,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    className={homePrefs.recentViewMode === "list" ? "active" : ""}
+                    className={`seg-btn ${homePrefs.recentViewMode === "list" ? "active" : ""}`}
                     onClick={() => onChangeHomePrefs({ recentViewMode: "list" })}
                     title={t("home.recent.viewList")}
                     aria-label={t("home.recent.viewList")}

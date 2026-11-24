@@ -4576,6 +4576,7 @@ body.is-dragging-blocks * {
   transform: translate(-50%, -100%);
   z-index: 30;
   pointer-events: none;
+  max-width: 100%;
   padding: 7px 11px;
   border-radius: var(--radius-md);
   background: var(--bg-front);
@@ -4585,9 +4586,27 @@ body.is-dragging-blocks * {
   text-align: center;
 }
 
+.home-hm-tooltip.align-start {
+  left: 0;
+  transform: translate(0, -100%);
+  text-align: left;
+}
+
+.home-hm-tooltip.align-end {
+  right: 0;
+  left: auto;
+  transform: translate(0, -100%);
+  text-align: right;
+}
+
 .home-hm-tooltip.is-below {
   top: calc(100% + 6px);
   transform: translate(-50%, 0);
+}
+
+.home-hm-tooltip.align-start.is-below,
+.home-hm-tooltip.align-end.is-below {
+  transform: translate(0, 0);
 }
 
 .home-hm-tooltip-date {
@@ -4610,12 +4629,16 @@ body.is-dragging-blocks * {
 
 .home-heatmap-scroll {
   overflow-x: auto;
-  overflow-y: visible;
-  padding: 2px 1px;
+  overflow-y: hidden;
+  /* Compensate for matrix-wrap hover breathing room without shifting layout */
+  margin: -4px -7px -6px;
+  padding: 0;
 }
 
 .home-heatmap-matrix-wrap {
-  min-width: 680px;
+  min-width: 696px;
+  /* Reserve space inside scroll area for .hm-cell:hover scale + ring on all edges */
+  padding: 6px 8px 8px;
   display: flex;
   flex-direction: column;
   gap: 5px;
