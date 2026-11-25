@@ -2134,7 +2134,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
           {activePopover === "settings" && (
             <>
               <div className="popover-backdrop" onClick={() => setActivePopover(null)} />
-              <div className="floating-popover" style={{ top: 36, right: 32, width: 282 }}>
+              <div className="floating-popover topbar-popover" style={{ top: 36, right: 32, width: 282 }}>
                 <div className="popover-heading">
                   {t("object.settings.pageLayout", { type: displayTypePlural })}
                 </div>
@@ -2307,7 +2307,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
                   setChangeTypeOpen(false);
                 }}
               />
-              <div className="floating-popover" style={{ top: 36, right: 0, minWidth: 248 }}>
+              <div className="floating-popover topbar-popover" style={{ top: 36, right: 0, minWidth: 248 }}>
                 <button
                   className="popover-item"
                   onClick={() => {

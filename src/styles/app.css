@@ -2481,6 +2481,12 @@ body.is-dragging-blocks * {
   animation: popoverIn 115ms ease-out;
 }
 
+/* Topbar-anchored popovers sit high enough to show all items without unnecessary inner scrollbars,
+ * while still clamping within the inset sheet frame on shorter windows. */
+.floating-popover.topbar-popover {
+  max-height: calc(100vh - 96px);
+}
+
 .popover-search-box {
   display: flex;
   align-items: center;
