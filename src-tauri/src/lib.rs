@@ -9,6 +9,7 @@ pub mod models;
 pub mod security;
 pub mod vault_crypto;
 pub mod weblink;
+pub mod window_state;
 
 #[cfg(test)]
 mod integration_tests;
@@ -60,6 +61,22 @@ pub fn run() {
             let webview_dir = app_data_dir.join("webview");
             let initial_bg = commands::read_saved_theme_color(&app_data_dir);
 
+            let saved_window_state = window_state::load_saved_window_state(&app_data_dir);
+            let available_monitors = window_state::collect_app_monitors(app);
+            let restore_plan = saved_window_state
+                .as_ref()
+                .and_then(|s| window_state::resolve_restore_plan(s, &available_monitors));
+            let initial_tracked_state = restore_plan
+                .as_ref()
+                .map(window_state::SavedWindowState::from_restore_plan);
+            let already_persisted =
+                initial_tracked_state.is_some() && initial_tracked_state == saved_window_state;
+            let window_state_ctrl = window_state::WindowStateController::new(
+                &app_data_dir,
+                initial_tracked_state,
+                already_persisted,
+            );
+
             let shared: Arc<Mutex<Option<VaultRuntime>>> = Arc::new(Mutex::new(None));
             let read_pool: Arc<Mutex<ReadPool>> = Arc::new(Mutex::new(ReadPool::default()));
             let init_gate: Arc<(Mutex<RuntimeInitState>, Condvar)> =
@@ -73,6 +90,7 @@ pub fn run() {
                 read_pool: Arc::clone(&read_pool),
                 init_gate: Arc::clone(&init_gate),
                 first_presentation: Mutex::new(Some(tx_present)),
+                window_state: Arc::clone(&window_state_ctrl),
             });
 
             // Open the encrypted vault in parallel with WebView2 creation so cold startup overlaps I/O and browser init
@@ -118,25 +136,44 @@ pub fn run() {
 
             // Build hardened main WebView window cloaked with saved theme background (zero white flash).
             // WebView2 user-data sits cleanly outside `vault/` in `app_data_dir/webview`.
-            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("Gapacities")
-                .inner_size(1400.0, 900.0)
-                .min_inner_size(960.0, 640.0)
-                .resizable(true)
-                .decorations(false)
-                .transparent(false)
-                .visible(false)
-                .background_color(initial_bg)
-                .center()
-                .shadow(true)
-                .data_directory(webview_dir)
-                .browser_extensions_enabled(false)
-                .additional_browser_args("--disable-background-networking --disable-sync --disable-breakpad --disable-features=msEdgeSidebarV2,msEdgeShoppingAssistant,msEdgeTranslate,msEdgeAutofill")
-                .devtools(cfg!(debug_assertions))
-                .on_navigation(is_allowed_webview_url)
-                .on_new_window(|_url, _features| NewWindowResponse::Deny)
-                .on_download(|_webview, _event| false)
-                .build()?;
+            let (initial_w, initial_h) = restore_plan
+                .as_ref()
+                .map(|p| p.initial_logical_size())
+                .unwrap_or((
+                    window_state::DEFAULT_LOGICAL_WIDTH,
+                    window_state::DEFAULT_LOGICAL_HEIGHT,
+                ));
+            let mut builder =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("Gapacities")
+                    .inner_size(initial_w, initial_h)
+                    .min_inner_size(
+                        window_state::MIN_LOGICAL_WIDTH,
+                        window_state::MIN_LOGICAL_HEIGHT,
+                    )
+                    .resizable(true)
+                    .decorations(false)
+                    .transparent(false)
+                    .visible(false)
+                    .background_color(initial_bg)
+                    .shadow(true)
+                    .data_directory(webview_dir)
+                    .browser_extensions_enabled(false)
+                    .additional_browser_args("--disable-background-networking --disable-sync --disable-breakpad --disable-features=msEdgeSidebarV2,msEdgeShoppingAssistant,msEdgeTranslate,msEdgeAutofill")
+                    .devtools(cfg!(debug_assertions))
+                    .on_navigation(is_allowed_webview_url)
+                    .on_new_window(|_url, _features| NewWindowResponse::Deny)
+                    .on_download(|_webview, _event| false);
+            if restore_plan.is_none() {
+                builder = builder.center();
+            }
+            let window = builder.build()?;
+
+            if let Some(plan) = restore_plan.as_ref() {
+                window_state::apply_restore_plan_before_show(&window, plan);
+            }
+
+            let should_maximize = restore_plan.as_ref().is_some_and(|p| p.maximized);
 
             #[cfg(target_os = "windows")]
             {
@@ -144,10 +181,33 @@ pub fn run() {
                     DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED,
                 };
                 commands::set_dwm_flag(&window, DWMWA_TRANSITIONS_FORCEDISABLED, true);
-                if commands::set_dwm_flag(&window, DWMWA_CLOAK, true) {
+                let cloaked = commands::set_dwm_flag(&window, DWMWA_CLOAK, true);
+                if cloaked {
                     let _ = window.show();
+                    if let Some(plan) = restore_plan.as_ref() {
+                        window_state::verify_restore_plan_after_show(&window, plan);
+                    }
+                }
+                if should_maximize {
+                    let _ = window.maximize();
                 }
             }
+            #[cfg(not(target_os = "windows"))]
+            {
+                if should_maximize {
+                    let _ = window.maximize();
+                }
+            }
+
+            if restore_plan.is_none() {
+                window_state_ctrl.seed_from_window_if_empty(&window);
+            }
+
+            let ws_ctrl = Arc::clone(&window_state_ctrl);
+            let ws_win = window.clone();
+            window.on_window_event(move |event| {
+                ws_ctrl.on_window_event(&ws_win, event);
+            });
 
             // Failsafe: guarantee window reveal even if renderer fails to invoke `present_window`
             let failsafe_win = window.clone();

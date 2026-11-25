@@ -650,6 +650,7 @@ pub struct AppState {
     pub read_pool: Arc<Mutex<ReadPool>>,
     pub init_gate: Arc<(Mutex<RuntimeInitState>, Condvar)>,
     pub first_presentation: Mutex<Option<mpsc::Sender<()>>>,
+    pub window_state: Arc<crate::window_state::WindowStateController>,
 }
 
 const UI_THEME_FILE: &str = "ui_theme.txt";
@@ -697,6 +698,9 @@ pub fn reveal_window(window: &WebviewWindow) -> tauri::Result<()> {
         use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED};
         set_dwm_flag(window, DWMWA_CLOAK, false);
         set_dwm_flag(window, DWMWA_TRANSITIONS_FORCEDISABLED, false);
+    }
+    if let Some(app_state) = window.try_state::<AppState>() {
+        app_state.window_state.enable_tracking();
     }
     Ok(())
 }
