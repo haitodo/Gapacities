@@ -12,6 +12,7 @@ use super::helpers::{
     strip_mention_markup, truncate_snippet,
 };
 use super::search::rebuild_object_fts_conn;
+use super::templates::sync_template_tag_mutation_conn;
 use super::Database;
 
 impl Database {
@@ -175,7 +176,17 @@ impl Database {
         })?;
 
         if next_name != existing.name {
+            let hlc = self.hlc.tick();
             rewrite_inline_tag_mentions_conn(&tx, &existing.space_id, &existing.name, &next_name, dek)?;
+            sync_template_tag_mutation_conn(
+                &tx,
+                &existing.space_id,
+                None,
+                None,
+                Some(&existing.name),
+                Some(&next_name),
+                &hlc,
+            )?;
         }
 
         let updated = get_tag_conn(&tx, &existing.id)?
@@ -234,6 +245,26 @@ impl Database {
             rewrite_inline_tag_mentions_conn(&tx, &source.space_id, &source.name, &target.name, dek)?;
         }
 
+        // Keep `object_templates` tag arrays and inline #tags synchronized with merged tag
+        let hlc = self.hlc.tick();
+        sync_template_tag_mutation_conn(
+            &tx,
+            &source.space_id,
+            Some(&source.id),
+            Some(&target.id),
+            if source.name != target.name {
+                Some(source.name.as_str())
+            } else {
+                None
+            },
+            if source.name != target.name {
+                Some(target.name.as_str())
+            } else {
+                None
+            },
+            &hlc,
+        )?;
+
         // Remove source tag (cascades remaining object_tags rows)
         tx.execute("DELETE FROM tags WHERE id = ?1", params![&source.id])?;
 
@@ -251,6 +282,9 @@ impl Database {
             .optional()?;
         let hlc = self.hlc.tick();
         let sp = self.conn.savepoint()?;
+        if let Some(ref sid) = space_id {
+            sync_template_tag_mutation_conn(&sp, sid, Some(tag_id), None, None, None, &hlc)?;
+        }
         sp.execute("DELETE FROM tags WHERE id = ?1", params![tag_id])?;
         crate::sync_primitives::record_sync_change_conn(
             &sp,

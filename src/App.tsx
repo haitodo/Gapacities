@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CircleDashed, Languages, ListTree, Network, PanelRight, Paperclip, Search } from "lucide-react";
 import { api, extractErrorCode, extractErrorMessage } from "./api/client";
-import { localizeTypePlural, translate, useI18n, type Language } from "./i18n";
+import { localizeTypeName, localizeTypePlural, translate, useI18n, type Language } from "./i18n";
 import { flushAllPendingSaves } from "./utils/flushRegistry";
 import { getActiveEditorFileDropHandler } from "./utils/fileDropBus";
 import { clearImageAssetCache } from "./utils/mediaCache";
@@ -94,6 +94,9 @@ const TrashView = lazy(() =>
 const TagsView = lazy(() =>
   import("./views/TagsView").then((m) => ({ default: m.TagsView })),
 );
+const TemplateEditorView = lazy(() =>
+  import("./views/TemplateEditorView").then((m) => ({ default: m.TemplateEditorView })),
+);
 const TagEditModal = lazy(() =>
   import("./components/TagModals").then((m) => ({ default: m.TagEditModal })),
 );
@@ -130,6 +133,15 @@ function describeRoute(
       title: ot ? localizeTypePlural(ot, lang) : translate(lang, "app.route.objectType"),
       icon: ot?.icon || "file-text",
       color: ot?.color,
+    };
+  }
+  if (route.kind === "template") {
+    const tpl = boot?.templates?.find((x) => x.id === route.templateId);
+    const ot = tpl ? boot?.objectTypes.find((t) => t.id === tpl.typeId) : undefined;
+    return {
+      title: tpl?.name || translate(lang, "template.studio.badge"),
+      icon: tpl?.icon || ot?.icon || "sparkles",
+      color: tpl?.coverColor || ot?.color || "#6366F1",
     };
   }
   if (route.kind === "tags") {
@@ -788,6 +800,13 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     [navigate],
   );
 
+  const openTemplateEditor = useCallback(
+    (templateId: string, opts?: { newTab?: boolean }) => {
+      navigate({ kind: "template", templateId }, opts);
+    },
+    [navigate],
+  );
+
   // Capacities 1-Click Object Creation:
   // - Weblink -> Opens dedicated Add Weblink dialog (auto URL parser & thumbnail preview!)
   // - All other types -> Instantly creates & opens with Title focused! Zero intermediate modal!
@@ -840,6 +859,75 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
       }
     },
     [bootstrap, lang, refreshBootstrap, openObject, pushToast],
+  );
+
+  const handleInstantCreateBlankType = useCallback(
+    async (ot: ObjectType) => {
+      if (!bootstrap) return;
+      try {
+        const detail = await api.createObject(
+          {
+            spaceId: bootstrap.activeSpace.id,
+            typeId: ot.id,
+            title: translate(lang, "common.untitled"),
+          },
+          { skipDefaultTemplate: true },
+        );
+        void refreshBootstrap(bootstrap.activeSpace.id);
+        openObject(detail.object.id);
+      } catch (e) {
+        pushToast(extractErrorMessage(e), "error");
+      }
+    },
+    [bootstrap, lang, refreshBootstrap, openObject, pushToast],
+  );
+
+  const handleCreateFromTemplateId = useCallback(
+    async (templateId: string) => {
+      if (!bootstrap) return;
+      try {
+        const tpl = (bootstrap.templates || []).find((x) => x.id === templateId);
+        const detail = await api.createObjectFromTemplate(templateId, null, null);
+        void refreshBootstrap(bootstrap.activeSpace.id);
+        if (tpl) {
+          pushToast(
+            translate(lang, "db.toast.createdFromTemplate", { name: tpl.name }),
+            "success",
+          );
+        }
+        openObject(detail.object.id);
+      } catch (e) {
+        pushToast(extractErrorMessage(e), "error");
+      }
+    },
+    [bootstrap, lang, refreshBootstrap, openObject, pushToast],
+  );
+
+  const handleCreateNewTemplateForType = useCallback(
+    async (ot: ObjectType) => {
+      if (!bootstrap) return;
+      try {
+        const created = await api.upsertTemplate({
+          spaceId: bootstrap.activeSpace.id,
+          typeId: ot.id,
+          name: translate(lang, "template.studio.newDefaultName", {
+            type: localizeTypeName(ot, lang),
+          }),
+          description: "",
+          icon: ot.icon,
+          defaultTitle: "",
+          subtitle: "",
+          coverColor: ot.color,
+          properties: {},
+          blocks: [{ blockType: "paragraph", content: "", props: {} }],
+        });
+        await refreshBootstrap(bootstrap.activeSpace.id);
+        openTemplateEditor(created.id);
+      } catch (e) {
+        pushToast(extractErrorMessage(e), "error");
+      }
+    },
+    [bootstrap, lang, refreshBootstrap, openTemplateEditor, pushToast],
   );
 
   const handleUpdateObjectTypeLayout = useCallback(
@@ -1341,6 +1429,10 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               onSwitchSpace={handleSwitchSpace}
               onOpenNewSpace={handleOpenNewSpace}
               onQuickCreateType={handleInstantCreateType}
+              onQuickCreateBlankType={handleInstantCreateBlankType}
+              onCreateFromTemplate={(tpl) => void handleCreateFromTemplateId(tpl.id)}
+              onOpenTemplateEditor={(tid) => openTemplateEditor(tid)}
+              onCreateTemplateForType={(ot) => void handleCreateNewTemplateForType(ot)}
               onOpenAddWeblink={handleOpenAddWeblink}
               onOpenCommandPalette={handleOpenCommandPalette}
               onJumpToday={jumpToday}
@@ -1365,7 +1457,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         <div className="main-sheet-frame">
           <main className="main-canvas">
           <ErrorBoundary
-            resetKey={`${activeSpaceId ?? ""}:${activeTabId}:${currentRoute.kind}:${"objectId" in currentRoute ? currentRoute.objectId : ""}`}
+            resetKey={`${activeSpaceId ?? ""}:${activeTabId}:${currentRoute.kind}:${"objectId" in currentRoute ? currentRoute.objectId : "templateId" in currentRoute ? currentRoute.templateId : ""}`}
             onGoHome={() => navigate({ kind: "home" })}
           >
           {currentRoute.kind === "home" && (
@@ -1400,6 +1492,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               onOpenObject={openObject}
               onOpenType={(tid) => navigate({ kind: "object_type", typeId: tid })}
               onOpenTypeSettings={(tid) => openSettings("object_types", tid)}
+              onOpenTemplateEditor={(tid) => openTemplateEditor(tid)}
               onOpenTag={(tid) => navigate({ kind: "tag", tagId: tid })}
               onOpenLocalGraph={(oid) => navigate({ kind: "graph", centerObjectId: oid })}
               onOpenInSidePanel={(oid) =>
@@ -1413,6 +1506,22 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           )}
 
           <Suspense fallback={null}>
+          {currentRoute.kind === "template" && (
+            <TemplateEditorView
+              key={currentRoute.templateId}
+              templateId={currentRoute.templateId}
+              bootstrap={bootstrap}
+              editorPrefs={editorPrefs}
+              onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+              onOpenObject={openObject}
+              onOpenType={(tid) => navigate({ kind: "object_type", typeId: tid })}
+              onOpenTypeSettings={(tid) => openSettings("object_types", tid)}
+              onOpenTemplate={(tid) => openTemplateEditor(tid)}
+              onDeleted={(tid) => navigate({ kind: "object_type", typeId: tid })}
+              onToast={pushToast}
+            />
+          )}
+
           {currentRoute.kind === "object_type" && (() => {
             const ot = bootstrap.objectTypes.find((t) => t.id === currentRoute.typeId);
             if (!ot) return <div className="empty-state">{t("app.empty.objectTypeNotFound")}</div>;
@@ -1430,6 +1539,9 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
                 initialViewMode={ot.slug === "book" || ot.slug === "weblink" ? "gallery" : "wall"}
                 onConfigureType={() => openSettings("object_types", ot.id)}
                 onCreateNew={() => handleInstantCreateType(ot)}
+                onCreateBlank={() => void handleInstantCreateBlankType(ot)}
+                onOpenTemplateEditor={(tid) => openTemplateEditor(tid)}
+                onCreateNewTemplate={() => void handleCreateNewTemplateForType(ot)}
                 onOpenAddWeblink={() => setAddWeblinkState({ open: true })}
                 onCreateCollection={() => setSimpleModal("collection")}
                 onSaveAsQuery={() => navigate({ kind: "queries" })}
@@ -1514,6 +1626,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               initialSubTab={currentRoute.subTab}
               editorPrefs={editorPrefs}
               onOpenObject={openObject}
+              onOpenTypeSettings={(tid) => openSettings("object_types", tid)}
               onDailyDetailLoaded={(d) => setActiveObjectDetail(d)}
               onOpenAddWeblink={(initialUrl) => setAddWeblinkState({ open: true, initialUrl })}
               onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
@@ -1676,6 +1789,8 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           onOpenTag={(tid, opts) => navigate({ kind: "tag", tagId: tid }, opts)}
           onOpenAddWeblink={(initialUrl) => setAddWeblinkState({ open: true, initialUrl })}
           onCreateWithTitle={handleCreateWithTitle}
+          onCreateFromTemplate={(tid) => void handleCreateFromTemplateId(tid)}
+          onOpenTemplate={(tid, opts) => openTemplateEditor(tid, opts)}
           onAction={handlePaletteAction}
         />
       )}
@@ -1767,6 +1882,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
             void loadBootstrap(null);
           }}
           onOpenTagsView={() => navigate({ kind: "tags" })}
+          onOpenTemplateEditor={(tid) => openTemplateEditor(tid)}
           onClose={() => setSettingsState((s) => ({ ...s, open: false }))}
           onToast={pushToast}
         />

@@ -520,7 +520,7 @@ impl Database {
         let _today_note = self.create_object(
             CreateObjectInput {
                 space_id: space_id.clone(),
-                type_id: t_daily,
+                type_id: t_daily.clone(),
                 title: format_daily_title(&today),
                 subtitle: Some("今日の思考・タスク・出来事を迷わず記録するキャプチャノート".into()),
                 icon: Some("calendar".into()),
@@ -585,6 +585,247 @@ impl Database {
                 "sortBy": "updated_at",
                 "sortDir": "desc"
             }),
+        })?;
+
+        // Starter Templates (Capacities-inspired out-of-the-box blueprints)
+        self.upsert_template(UpsertTemplateInput {
+            id: None,
+            space_id: space_id.clone(),
+            type_id: t_daily.clone(),
+            name: "日次ジャーナル".into(),
+            description: "今日のフォーカス・主要タスク・振り返りログを整える日次テンプレート".into(),
+            icon: "calendar".into(),
+            default_title: String::new(),
+            subtitle: "{{date:YYYY/MM/DD (ddd)}} — Daily Studio".into(),
+            cover_color: Some(Some("#D97706".into())),
+            cover_media_id: None,
+            wide_mode: Some(false),
+            properties: json!({ "mood": "Focused" }),
+            tag_ids: Some(vec![]),
+            collection_ids: Some(vec![]),
+            blocks: vec![
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "heading2".into(),
+                    content: "今日のフォーカス".into(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "todo".into(),
+                    content: "最優先で完了させるタスクを1つ書く".into(),
+                    props: json!({ "checked": false, "priority": "high", "dueDate": "$today" }),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "heading2".into(),
+                    content: "ログ & 気づき".into(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "paragraph".into(),
+                    content: String::new(),
+                    props: json!({}),
+                },
+            ],
+            sort_order: Some(0),
+            set_as_default: Some(true),
+        })?;
+
+        self.upsert_template(UpsertTemplateInput {
+            id: None,
+            space_id: space_id.clone(),
+            type_id: t_meeting.clone(),
+            name: "定例議事録".into(),
+            description: "アジェンダ・決定事項・ネクストアクションを標準化するミーティング型".into(),
+            icon: "users".into(),
+            default_title: "{{date:YYYY-MM-DD}} ミーティング".into(),
+            subtitle: "議題・合意事項・アクションアイテム".into(),
+            cover_color: Some(Some("#8B5CF6".into())),
+            cover_media_id: None,
+            wide_mode: Some(false),
+            properties: json!({
+                "meetingDate": "$today",
+                "status": "Scheduled"
+            }),
+            tag_ids: Some(vec![]),
+            collection_ids: Some(vec![]),
+            blocks: vec![
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "heading2".into(),
+                    content: "アジェンダ".into(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "bullet".into(),
+                    content: String::new(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "heading2".into(),
+                    content: "決定事項".into(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "callout".into(),
+                    content: "合意した方針・背景理由を記録".into(),
+                    props: json!({ "tone": "info" }),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "heading2".into(),
+                    content: "ネクストアクション".into(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "todo".into(),
+                    content: "次回までのフォローアップ項目".into(),
+                    props: json!({ "checked": false, "priority": "medium", "dueDate": "$next_week" }),
+                },
+            ],
+            sort_order: Some(0),
+            set_as_default: Some(true),
+        })?;
+
+        self.upsert_template(UpsertTemplateInput {
+            id: None,
+            space_id: space_id.clone(),
+            type_id: t_project.clone(),
+            name: "プロジェクト企画書".into(),
+            description: "目的・成功指標・マイルストーンを整理するプロジェクト初期設計テンプレート".into(),
+            icon: "rocket".into(),
+            default_title: String::new(),
+            subtitle: "目的・スコープ・マイルストーン定義".into(),
+            cover_color: Some(Some("#F59E0B".into())),
+            cover_media_id: None,
+            wide_mode: Some(false),
+            properties: json!({
+                "status": "Planning",
+                "priority": "Medium",
+                "dueDate": "$next_month"
+            }),
+            tag_ids: Some(vec![tag_active]),
+            collection_ids: Some(vec![]),
+            blocks: vec![
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "callout".into(),
+                    content: "解決したい課題とゴールを1〜2文で定義します。".into(),
+                    props: json!({ "tone": "tip" }),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "heading2".into(),
+                    content: "背景とゴール".into(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "paragraph".into(),
+                    content: String::new(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "heading2".into(),
+                    content: "主要マイルストーン".into(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "todo".into(),
+                    content: "要件整理と初期スコープ確定".into(),
+                    props: json!({ "checked": false, "priority": "high", "dueDate": "$next_week" }),
+                },
+            ],
+            sort_order: Some(0),
+            set_as_default: Some(false),
+        })?;
+
+        self.upsert_template(UpsertTemplateInput {
+            id: None,
+            space_id: space_id.clone(),
+            type_id: t_book.clone(),
+            name: "読書インサイトノート".into(),
+            description: "核心メッセージ・印象的な引用・自分の実践メモを残す読書カード".into(),
+            icon: "book-open".into(),
+            default_title: String::new(),
+            subtitle: String::new(),
+            cover_color: Some(Some("#0D9488".into())),
+            cover_media_id: None,
+            wide_mode: Some(false),
+            properties: json!({
+                "status": "Reading"
+            }),
+            tag_ids: Some(vec![tag_reading]),
+            collection_ids: Some(vec![]),
+            blocks: vec![
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "heading2".into(),
+                    content: "本書のコア・メッセージ".into(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "paragraph".into(),
+                    content: String::new(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "heading2".into(),
+                    content: "印象に残った引用".into(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "quote".into(),
+                    content: String::new(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "heading2".into(),
+                    content: "自分の知識・行動への接続".into(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "bullet".into(),
+                    content: String::new(),
+                    props: json!({}),
+                },
+            ],
+            sort_order: Some(0),
+            set_as_default: Some(false),
         })?;
 
         Ok(())

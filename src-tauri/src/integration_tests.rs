@@ -1481,7 +1481,7 @@ fn clean_schema_v2_app_settings_ui_config_and_constraints() {
         .conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 2);
+    assert_eq!(ver, 3);
 
     let boot = rt.db().unwrap().get_bootstrap(None, None).unwrap();
     let space_id = boot.active_space.id.clone();
@@ -2024,7 +2024,7 @@ fn object_type_layout_single_source_of_truth() {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 2);
+        assert_eq!(ver, 3);
 
         let mut stmt = db.conn.prepare("PRAGMA table_info(objects)").unwrap();
         let obj_cols: Vec<String> = stmt
@@ -2928,6 +2928,685 @@ fn v2_delta_sync_fractional_sort_key_minimal_changelog_and_conflict_revision_pro
         .get_object_detail(&created.object.id, None)
         .unwrap();
     assert!(!after_dismiss.has_conflict_backups);
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn templates_variable_engine_and_code_block_isolation() {
+    use chrono::TimeZone;
+    use crate::db::{resolve_relative_date_token, resolve_template_variables, TemplateVarContext};
+
+    let fixed_dt = chrono::Local
+        .with_ymd_and_hms(2026, 11, 25, 14, 35, 9)
+        .single()
+        .unwrap();
+    let ctx_ja = TemplateVarContext {
+        now: fixed_dt,
+        target_date: chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap(),
+        lang: "ja".into(),
+    };
+
+    assert_eq!(
+        resolve_template_variables("Meeting {{date}} {{time}}", &ctx_ja),
+        "Meeting 2026-11-25 14:35"
+    );
+    assert_eq!(
+        resolve_template_variables("{date:YYYY年MM月DD日 (ddd) [定例]}", &ctx_ja),
+        "2026年11月25日 (水) 定例"
+    );
+    assert_eq!(
+        resolve_template_variables("Prev {{yesterday}} / Next {{tomorrow}} / {{week}}", &ctx_ja),
+        "Prev 2026-11-24 / Next 2026-11-26 / 2026-W48"
+    );
+    assert_eq!(
+        resolve_relative_date_token("$today", ctx_ja.target_date).as_deref(),
+        Some("2026-11-25")
+    );
+    assert_eq!(
+        resolve_relative_date_token("$next_week", ctx_ja.target_date).as_deref(),
+        Some("2026-12-02")
+    );
+    assert_eq!(
+        resolve_relative_date_token("@tomorrow", ctx_ja.target_date).as_deref(),
+        Some("2026-11-26")
+    );
+
+    let dir = temp_vault("tpl_vars_code_iso");
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+    let boot = rt.db().unwrap().get_bootstrap(None, None).unwrap();
+    let space_id = boot.active_space.id.clone();
+    let page_type = boot
+        .object_types
+        .iter()
+        .find(|t| t.slug == "page")
+        .unwrap()
+        .id
+        .clone();
+
+    // Template with empty default_title + code block containing `{{date}}`
+    let tpl = rt
+        .db_mut()
+        .unwrap()
+        .upsert_template(UpsertTemplateInput {
+            id: None,
+            space_id: space_id.clone(),
+            type_id: page_type,
+            name: "RFC Blueprint".into(),
+            description: "Technical RFC".into(),
+            icon: "file-text".into(),
+            default_title: String::new(),
+            subtitle: "Drafted on {{date}}".into(),
+            cover_color: Some(Some("#2563EB".into())),
+            cover_media_id: None,
+            wide_mode: Some(true),
+            properties: json!({ "status": "Draft" }),
+            tag_ids: Some(vec![]),
+            collection_ids: Some(vec![]),
+            blocks: vec![
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "paragraph".into(),
+                    content: "Created {{date}}".into(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "code".into(),
+                    content: "const tpl = \"{{date}} {date:YYYY}\";".into(),
+                    props: json!({ "language": "ts" }),
+                },
+            ],
+            sort_order: Some(0),
+            set_as_default: Some(false),
+        })
+        .unwrap();
+
+    let created = rt
+        .db_mut()
+        .unwrap()
+        .create_object_from_template(&tpl.id, None, None, None)
+        .unwrap();
+    assert_eq!(
+        created.object.title, "Untitled",
+        "Empty default_title must create an Untitled object instead of copying template name"
+    );
+    assert!(created.object.wide_mode);
+    assert!(created.blocks[0].content.starts_with("Created 20"));
+    assert_eq!(
+        created.blocks[1].content,
+        "const tpl = \"{{date}} {date:YYYY}\";",
+        "Code blocks must never expand template date variables"
+    );
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn templates_default_auto_apply_skip_daily_weekday_and_pre_apply_revision() {
+    let dir = temp_vault("tpl_default_daily_rev");
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+    let boot = rt.db().unwrap().get_bootstrap(None, None).unwrap();
+    let space_id = boot.active_space.id.clone();
+
+    // Seeded workspace includes starter templates and Meeting default template
+    assert!(boot.templates.len() >= 4);
+    let meeting_ot = boot.object_types.iter().find(|t| t.slug == "meeting").unwrap();
+    assert!(meeting_ot.default_template_id.is_some());
+
+    let page_type = boot
+        .object_types
+        .iter()
+        .find(|t| t.slug == "page")
+        .unwrap()
+        .id
+        .clone();
+    let daily_type = boot
+        .object_types
+        .iter()
+        .find(|t| t.slug == "daily_note")
+        .unwrap()
+        .id
+        .clone();
+
+    let tag_alpha = rt
+        .db_mut()
+        .unwrap()
+        .create_tag(CreateTagInput {
+            space_id: space_id.clone(),
+            name: "Alpha".into(),
+            color: "#6366F1".into(),
+            description: String::new(),
+            pinned: None,
+        })
+        .unwrap();
+    let tag_gamma = rt
+        .db_mut()
+        .unwrap()
+        .create_tag(CreateTagInput {
+            space_id: space_id.clone(),
+            name: "Gamma".into(),
+            color: "#10B981".into(),
+            description: String::new(),
+            pinned: None,
+        })
+        .unwrap();
+
+    let page_tpl = rt
+        .db_mut()
+        .unwrap()
+        .upsert_template(UpsertTemplateInput {
+            id: None,
+            space_id: space_id.clone(),
+            type_id: page_type.clone(),
+            name: "Standard Spec".into(),
+            description: String::new(),
+            icon: "sparkles".into(),
+            default_title: "Spec {{date}}".into(),
+            subtitle: "Auto Blueprint".into(),
+            cover_color: Some(Some("#9333EA".into())),
+            cover_media_id: None,
+            wide_mode: Some(true),
+            properties: json!({ "status": "Active" }),
+            tag_ids: Some(vec![tag_alpha.id.clone()]),
+            collection_ids: Some(vec![]),
+            blocks: vec![
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "heading2".into(),
+                    content: "Overview #Alpha".into(),
+                    props: json!({}),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "todo".into(),
+                    content: "Review spec".into(),
+                    props: json!({ "checked": false, "dueDate": "$next_week" }),
+                },
+            ],
+            sort_order: Some(0),
+            set_as_default: Some(true),
+        })
+        .unwrap();
+
+    // 1. Default 1-click create_object auto-expands default_template_id!
+    let auto_obj = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id: space_id.clone(),
+                type_id: page_type.clone(),
+                title: "Untitled".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: None,
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(auto_obj.object.title.starts_with("Spec 20"));
+    assert_eq!(auto_obj.object.subtitle, "Auto Blueprint");
+    assert!(auto_obj.object.wide_mode);
+    assert_eq!(auto_obj.object.properties["status"], "Active");
+    assert!(auto_obj.object.tag_ids.contains(&tag_alpha.id));
+    assert_eq!(auto_obj.blocks.len(), 2);
+    assert!(
+        auto_obj.blocks[1].props["dueDate"]
+            .as_str()
+            .unwrap()
+            .starts_with("20"),
+        "Relative $next_week dueDate in todo block must resolve to YYYY-MM-DD"
+    );
+
+    // 2. Explicit skip_default_template creates a genuinely blank object!
+    let blank_obj = rt
+        .db_mut()
+        .unwrap()
+        .create_object_with_options(
+            CreateObjectInput {
+                space_id: space_id.clone(),
+                type_id: page_type.clone(),
+                title: "Untitled".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: None,
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: None,
+            },
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(blank_obj.object.title, "Untitled");
+    assert_eq!(blank_obj.blocks.len(), 1);
+    assert!(blank_obj.blocks[0].content.is_empty());
+
+    // Applying template onto empty object replaces the single empty paragraph cleanly
+    let replaced_empty = rt
+        .db_mut()
+        .unwrap()
+        .apply_template_to_object(
+            ApplyTemplateInput {
+                object_id: blank_obj.object.id.clone(),
+                template_id: page_tpl.id.clone(),
+                mode: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(replaced_empty.blocks.len(), 2);
+
+    // Applying template onto non-empty object appends AND captures a pre-apply revision checkpoint!
+    let non_empty = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id: space_id.clone(),
+                type_id: page_type,
+                title: "Existing Doc".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: Some(json!({ "status": "Draft" })),
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: Some(vec![BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "paragraph".into(),
+                    content: "Pre-existing critical content".into(),
+                    props: json!({}),
+                }]),
+            },
+            None,
+        )
+        .unwrap();
+    let appended = rt
+        .db_mut()
+        .unwrap()
+        .apply_template_to_object(
+            ApplyTemplateInput {
+                object_id: non_empty.object.id.clone(),
+                template_id: page_tpl.id.clone(),
+                mode: Some("auto".into()),
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(appended.blocks.len(), 3);
+    assert_eq!(appended.blocks[0].content, "Pre-existing critical content");
+    assert_eq!(
+        appended.object.properties["status"], "Draft",
+        "Non-empty existing property must not be overwritten on template append"
+    );
+    let revs = rt
+        .db()
+        .unwrap()
+        .list_object_revisions(&non_empty.object.id, None)
+        .unwrap();
+    assert!(
+        revs.iter().any(|r| r.summary.contains("テンプレート適用前")),
+        "Applying a template onto a non-empty object must save a pre-apply revision checkpoint"
+    );
+
+    // 3. Daily Note weekdayTemplateIds + streak-safe autoApplyDailyTemplate toggle
+    let mon_tpl = rt
+        .db_mut()
+        .unwrap()
+        .upsert_template(UpsertTemplateInput {
+            id: None,
+            space_id: space_id.clone(),
+            type_id: daily_type.clone(),
+            name: "Monday Kickoff".into(),
+            description: String::new(),
+            icon: "calendar".into(),
+            default_title: String::new(),
+            subtitle: "Week Kickoff {{date}}".into(),
+            cover_color: None,
+            cover_media_id: None,
+            wide_mode: Some(false),
+            properties: json!({ "mood": "Energized" }),
+            tag_ids: Some(vec![]),
+            collection_ids: Some(vec![]),
+            blocks: vec![BlockInput {
+                id: None,
+                sort_key: None,
+                block_type: "heading2".into(),
+                content: "Weekly Goals ({{date}})".into(),
+                props: json!({}),
+            }],
+            sort_order: Some(1),
+            set_as_default: Some(false),
+        })
+        .unwrap();
+
+    // 2026-11-30 is Monday (`num_days_from_sunday() == 1`). With autoApplyDailyTemplate = false,
+    // get_or_create_daily_note stays empty (word_count == 0), while effective template resolves to Monday Kickoff.
+    rt.db_mut()
+        .unwrap()
+        .update_object_type_ui_config(
+            &daily_type,
+            json!({
+                "autoApplyDailyTemplate": false,
+                "weekdayTemplateIds": { "1": mon_tpl.id }
+            }),
+        )
+        .unwrap();
+    let resolved_mon = rt
+        .db()
+        .unwrap()
+        .resolve_effective_default_template_id(&space_id, &daily_type, Some("2026-11-30"))
+        .unwrap();
+    assert_eq!(resolved_mon.as_deref(), Some(mon_tpl.id.as_str()));
+
+    let daily_off = rt
+        .db_mut()
+        .unwrap()
+        .get_or_create_daily_note(&space_id, "2026-11-30", None)
+        .unwrap();
+    assert_eq!(daily_off.object.word_count, 0);
+
+    // Enable autoApplyDailyTemplate -> 2026-12-07 (Monday) auto-expands Monday Kickoff with date 2026-12-07!
+    rt.db_mut()
+        .unwrap()
+        .update_object_type_ui_config(
+            &daily_type,
+            json!({
+                "autoApplyDailyTemplate": true,
+                "weekdayTemplateIds": { "1": mon_tpl.id }
+            }),
+        )
+        .unwrap();
+    let daily_on = rt
+        .db_mut()
+        .unwrap()
+        .get_or_create_daily_note(&space_id, "2026-12-07", None)
+        .unwrap();
+    assert_eq!(daily_on.object.subtitle, "Week Kickoff 2026-12-07");
+    assert_eq!(daily_on.blocks[0].content, "Weekly Goals (2026-12-07)");
+
+    // 4. Tag rename -> merge -> delete keeps `object_templates` synchronized!
+    rt.db_mut()
+        .unwrap()
+        .update_tag(
+            UpdateTagInput {
+                id: tag_alpha.id.clone(),
+                name: Some("Beta".into()),
+                color: None,
+                description: None,
+                pinned: None,
+            },
+            None,
+        )
+        .unwrap();
+    let tpl_after_rename = rt.db().unwrap().get_template(&page_tpl.id).unwrap();
+    assert_eq!(tpl_after_rename.blocks[0].content, "Overview #Beta");
+
+    rt.db_mut()
+        .unwrap()
+        .merge_tags(
+            MergeTagsInput {
+                source_tag_id: tag_alpha.id,
+                target_tag_id: tag_gamma.id.clone(),
+            },
+            None,
+        )
+        .unwrap();
+    let tpl_after_merge = rt.db().unwrap().get_template(&page_tpl.id).unwrap();
+    assert_eq!(tpl_after_merge.tag_ids, vec![tag_gamma.id.clone()]);
+
+    rt.db_mut().unwrap().delete_tag(&tag_gamma.id).unwrap();
+    let tpl_after_del = rt.db().unwrap().get_template(&page_tpl.id).unwrap();
+    assert!(tpl_after_del.tag_ids.is_empty());
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn templates_confidential_boundary_asset_cloning_and_gc_protection() {
+    let dir = temp_vault("tpl_conf_boundary_gc");
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+    rt.enable_passphrase("TemplateVaultPass2026!", 15, Some("passphrase"))
+        .unwrap();
+    let dek = rt.crypto.dek().copied();
+
+    let boot = rt.db().unwrap().get_bootstrap(None, dek.as_ref()).unwrap();
+    let space_id = boot.active_space.id.clone();
+    let page_type = boot
+        .object_types
+        .iter()
+        .find(|t| t.slug == "page")
+        .unwrap()
+        .id
+        .clone();
+
+    // Create confidential object with a `protection = 1` attachment
+    let conf_asset = rt
+        .db_mut()
+        .unwrap()
+        .store_bytes_as_file_asset(
+            &space_id,
+            true,
+            "secret_spec.txt",
+            b"Confidential blueprint attachment",
+            OriginZone::LocalUntrusted,
+        )
+        .unwrap();
+    assert_eq!(conf_asset.protection, 1);
+
+    let conf_obj = rt
+        .db_mut()
+        .unwrap()
+        .create_object_with_options(
+            CreateObjectInput {
+                space_id: space_id.clone(),
+                type_id: page_type,
+                title: "Confidential Source".into(),
+                subtitle: Some("Internal".into()),
+                icon: Some("lock".into()),
+                cover_color: Some("#EF4444".into()),
+                cover_media_id: None,
+                daily_date: None,
+                properties: Some(json!({ "status": "Active" })),
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: Some(vec![BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "attachment".into(),
+                    content: String::new(),
+                    props: json!({ "assetId": conf_asset.id }),
+                }]),
+            },
+            true,
+            true,
+            dek.as_ref(),
+        )
+        .unwrap();
+
+    // 1. Saving confidential object as template WITHOUT explicit declassification flag MUST fail!
+    let denied = rt.db_mut().unwrap().save_object_as_template(
+        SaveObjectAsTemplateInput {
+            object_id: conf_obj.object.id.clone(),
+            name: "Should Fail".into(),
+            description: String::new(),
+            default_title: None,
+            include_properties: true,
+            include_tags: true,
+            include_collections: true,
+            include_cover: true,
+            set_as_default: false,
+            allow_declassify_confidential: false,
+        },
+        dek.as_ref(),
+    );
+    assert!(matches!(denied, Err(AppError::Validation(_))));
+
+    // 2. With `allow_declassify_confidential = true`, attachment is cloned into `protection = 0`!
+    let saved_tpl = rt
+        .db_mut()
+        .unwrap()
+        .save_object_as_template(
+            SaveObjectAsTemplateInput {
+                object_id: conf_obj.object.id.clone(),
+                name: "Declassified Blueprint".into(),
+                description: "Approved reusable template".into(),
+                default_title: None,
+                include_properties: true,
+                include_tags: true,
+                include_collections: true,
+                include_cover: true,
+                set_as_default: false,
+                allow_declassify_confidential: true,
+            },
+            dek.as_ref(),
+        )
+        .unwrap();
+    let tpl_asset_id = saved_tpl.blocks[0].props["assetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(tpl_asset_id, conf_asset.id);
+    let tpl_prot: i64 = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row(
+            "SELECT protection FROM file_assets WHERE id = ?1",
+            [&tpl_asset_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tpl_prot, 0);
+
+    // Template owner scope must authorize access
+    rt.db()
+        .unwrap()
+        .authorize_asset_access(
+            &AssetOwnerScope {
+                space_id: space_id.clone(),
+                owner_kind: "template".into(),
+                owner_id: Some(saved_tpl.id.clone()),
+                asset_id: tpl_asset_id.clone(),
+            },
+            false,
+        )
+        .unwrap();
+
+    // Purge source confidential object + run GC -> template's `protection = 0` blob MUST survive!
+    let tpl_blob_id: String = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row(
+            "SELECT blob_id FROM file_assets WHERE id = ?1",
+            [&tpl_asset_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let tpl_blob_path = blob_store::gblob_path(&dir, &tpl_blob_id).unwrap();
+    rt.db_mut()
+        .unwrap()
+        .purge_object(&conf_obj.object.id, dek.as_ref())
+        .unwrap();
+    let empty_set = HashSet::new();
+    let _ = rt
+        .db_mut()
+        .unwrap()
+        .run_gc_sweep(&empty_set, &empty_set)
+        .unwrap();
+    assert!(
+        tpl_blob_path.is_file(),
+        "Template-referenced blob must be protected from GC sweep"
+    );
+
+    // 3. Expanding / applying template onto a new confidential object clones `protection = 0 -> 1`!
+    let target_conf = rt
+        .db_mut()
+        .unwrap()
+        .create_object_with_options(
+            CreateObjectInput {
+                space_id: space_id.clone(),
+                type_id: saved_tpl.type_id.clone(),
+                title: "Target Confidential".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: None,
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: None,
+            },
+            true,
+            true,
+            dek.as_ref(),
+        )
+        .unwrap();
+    let applied_conf = rt
+        .db_mut()
+        .unwrap()
+        .apply_template_to_object(
+            ApplyTemplateInput {
+                object_id: target_conf.object.id.clone(),
+                template_id: saved_tpl.id.clone(),
+                mode: Some("replace".into()),
+            },
+            dek.as_ref(),
+        )
+        .unwrap();
+    let remapped_conf_aid = applied_conf.blocks[0].props["assetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(remapped_conf_aid, tpl_asset_id);
+    let remapped_prot: i64 = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row(
+            "SELECT protection FROM file_assets WHERE id = ?1",
+            [&remapped_conf_aid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remapped_prot, 1);
+
+    // Delete template + purge target object -> GC reclaims everything cleanly!
+    rt.db_mut().unwrap().delete_template(&saved_tpl.id).unwrap();
+    rt.db_mut()
+        .unwrap()
+        .purge_object(&target_conf.object.id, dek.as_ref())
+        .unwrap();
+    let _ = rt
+        .db_mut()
+        .unwrap()
+        .run_gc_sweep(&empty_set, &empty_set)
+        .unwrap();
+    assert!(!tpl_blob_path.exists());
 
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);

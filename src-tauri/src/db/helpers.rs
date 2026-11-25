@@ -259,26 +259,8 @@ pub(super) fn map_object_type_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<O
         sort_order: row.get(10)?,
         properties_schema: schema,
         ui_config,
-        object_count: row.get(13)?,
-    })
-}
-
-pub(super) fn map_template_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ObjectTemplate> {
-    let p_str: String = r.get(8)?;
-    let b_str: String = r.get(9)?;
-    Ok(ObjectTemplate {
-        id: r.get(0)?,
-        space_id: r.get(1)?,
-        type_id: r.get(2)?,
-        name: r.get(3)?,
-        description: r.get(4)?,
-        icon: r.get(5)?,
-        default_title: r.get(6)?,
-        subtitle: r.get(7)?,
-        properties: serde_json::from_str(&p_str).unwrap_or_else(|_| json!({})),
-        blocks: serde_json::from_str(&b_str).unwrap_or_default(),
-        created_at: r.get(10)?,
-        updated_at: r.get(11)?,
+        default_template_id: row.get(13)?,
+        object_count: row.get(14)?,
     })
 }
 

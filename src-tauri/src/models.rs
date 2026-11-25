@@ -52,6 +52,8 @@ pub struct ObjectType {
     pub properties_schema: Vec<PropertyDefinition>,
     #[serde(default = "default_json_object")]
     pub ui_config: Value,
+    #[serde(default)]
+    pub default_template_id: Option<String>,
     pub object_count: i64,
 }
 
@@ -281,6 +283,28 @@ pub struct ObjectRevision {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ObjectTemplateSummary {
+    pub id: String,
+    pub space_id: String,
+    pub type_id: String,
+    pub name: String,
+    pub description: String,
+    pub icon: String,
+    pub default_title: String,
+    pub subtitle: String,
+    pub cover_color: Option<String>,
+    pub has_cover_media: bool,
+    pub wide_mode: bool,
+    pub tag_ids: Vec<String>,
+    pub collection_ids: Vec<String>,
+    pub block_count: usize,
+    pub sort_order: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ObjectTemplate {
     pub id: String,
     pub space_id: String,
@@ -290,10 +314,34 @@ pub struct ObjectTemplate {
     pub icon: String,
     pub default_title: String,
     pub subtitle: String,
+    #[serde(default)]
+    pub cover_color: Option<String>,
+    #[serde(default)]
+    pub cover_media_id: Option<String>,
+    #[serde(default)]
+    pub wide_mode: bool,
     pub properties: Value,
+    #[serde(default)]
+    pub tag_ids: Vec<String>,
+    #[serde(default)]
+    pub collection_ids: Vec<String>,
     pub blocks: Vec<BlockInput>,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub asset_refs: HashMap<String, FileAssetSummary>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpandTemplateBlocksResult {
+    pub blocks: Vec<BlockInput>,
+    #[serde(default)]
+    pub asset_refs: HashMap<String, FileAssetSummary>,
+    #[serde(default)]
+    pub tag_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,6 +390,8 @@ pub struct SpaceBootstrap {
     pub object_types: Vec<ObjectType>,
     pub tags: Vec<Tag>,
     pub collections: Vec<Collection>,
+    #[serde(default)]
+    pub templates: Vec<ObjectTemplateSummary>,
     pub pinned_objects: Vec<ObjectSummary>,
     pub recent_objects: Vec<ObjectSummary>,
     pub saved_queries: Vec<SavedQuery>,
@@ -578,6 +628,8 @@ pub struct UpsertObjectTypeInput {
     pub properties_schema: Vec<PropertyDefinition>,
     #[serde(default)]
     pub ui_config: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub default_template_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -701,6 +753,56 @@ pub struct UpsertTemplateInput {
     pub icon: String,
     pub default_title: String,
     pub subtitle: String,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub cover_color: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub cover_media_id: Option<Option<String>>,
+    #[serde(default)]
+    pub wide_mode: Option<bool>,
     pub properties: Value,
+    #[serde(default)]
+    pub tag_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub collection_ids: Option<Vec<String>>,
     pub blocks: Vec<BlockInput>,
+    #[serde(default)]
+    pub sort_order: Option<i64>,
+    #[serde(default)]
+    pub set_as_default: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveObjectAsTemplateInput {
+    pub object_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub default_title: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_tags: bool,
+    #[serde(default = "default_true")]
+    pub include_collections: bool,
+    #[serde(default = "default_true")]
+    pub include_cover: bool,
+    #[serde(default = "default_true")]
+    pub include_properties: bool,
+    #[serde(default)]
+    pub set_as_default: bool,
+    #[serde(default)]
+    pub allow_declassify_confidential: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyTemplateInput {
+    pub object_id: String,
+    pub template_id: String,
+    #[serde(default)]
+    pub mode: Option<String>, // "auto" | "replace" | "append"
 }

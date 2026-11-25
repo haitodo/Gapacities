@@ -384,6 +384,20 @@ describe("dates & url & error utilities", () => {
     });
     expect(weblinkDefault.coverFit).toBe("contain");
 
+    const dailyWithTemplates = resolveObjectTypeUiConfig({
+      id: "ot_daily",
+      slug: "daily_note",
+      uiConfig: {
+        autoApplyDailyTemplate: true,
+        weekdayTemplateIds: { "1": "tpl_mon", "5": "tpl_fri" },
+      },
+    });
+    expect(dailyWithTemplates.autoApplyDailyTemplate).toBe(true);
+    expect(dailyWithTemplates.weekdayTemplateIds).toEqual({
+      "1": "tpl_mon",
+      "5": "tpl_fri",
+    });
+
     const editor = parseEditorPreferences({ disableSpellcheck: true, compactBacklinks: "bad" });
     expect(editor.disableSpellcheck).toBe(true);
     expect(editor.compactBacklinks).toBe(false);

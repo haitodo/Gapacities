@@ -127,6 +127,7 @@ impl Database {
         let object_types = self.list_object_types(sid)?;
         let tags = self.list_tags(sid)?;
         let collections = self.list_collections(sid)?;
+        let templates = self.list_template_summaries(sid)?;
         let pinned_objects = self.list_objects(
             ListObjectsFilter {
                 space_id: sid.clone(),
@@ -176,6 +177,7 @@ impl Database {
             object_types,
             tags,
             collections,
+            templates,
             pinned_objects,
             recent_objects,
             saved_queries,
@@ -229,7 +231,8 @@ impl Database {
         let mut stmt = self.conn.prepare_cached(
             "SELECT ot.id, ot.space_id, ot.slug, ot.name, ot.plural_name, ot.description,
                     ot.icon, ot.color, ot.layout, ot.is_builtin, ot.sort_order,
-                    ot.properties_schema, ot.ui_config_json, COALESCE(oc.cnt, 0) AS cnt
+                    ot.properties_schema, ot.ui_config_json, ot.default_template_id,
+                    COALESCE(oc.cnt, 0) AS cnt
              FROM object_types ot
              LEFT JOIN (
                  SELECT type_id, COUNT(*) AS cnt
@@ -295,12 +298,42 @@ impl Database {
         let now = now_iso();
 
         let id = if let Some(existing_id) = input.id {
+            let cur_default_tpl: Option<String> = self
+                .conn
+                .prepare_cached(
+                    "SELECT default_template_id FROM object_types WHERE id = ?1 AND space_id = ?2",
+                )?
+                .query_row(params![&existing_id, &input.space_id], |r| r.get(0))
+                .map_err(|_| AppError::NotFound("object type".into()))?;
+
+            let next_default_tpl = match input.default_template_id {
+                Some(Some(ref tid)) if !tid.trim().is_empty() => {
+                    let valid: bool = self
+                        .conn
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM object_templates WHERE id = ?1 AND space_id = ?2 AND type_id = ?3)",
+                        )?
+                        .query_row(params![tid.trim(), &input.space_id, &existing_id], |r| {
+                            Ok(r.get::<_, i64>(0)? != 0)
+                        })?;
+                    if !valid {
+                        return Err(AppError::Validation(
+                            "指定されたデフォルトテンプレートはこの Object Type に存在しません。".into(),
+                        ));
+                    }
+                    Some(tid.trim().to_string())
+                }
+                Some(_) => None,
+                None => cur_default_tpl,
+            };
+
             let changed = if let Some(ref ui_json) = ui_config_json {
                 self.conn.execute(
                     "UPDATE object_types
                      SET name = ?1, plural_name = ?2, description = ?3, icon = ?4, color = ?5,
-                         layout = ?6, properties_schema = ?7, ui_config_json = ?8, updated_at = ?9
-                     WHERE id = ?10 AND space_id = ?11",
+                         layout = ?6, properties_schema = ?7, ui_config_json = ?8,
+                         default_template_id = ?9, updated_at = ?10
+                     WHERE id = ?11 AND space_id = ?12",
                     params![
                         name,
                         plural,
@@ -310,6 +343,7 @@ impl Database {
                         layout,
                         schema_json,
                         ui_json,
+                        &next_default_tpl,
                         now,
                         existing_id,
                         input.space_id
@@ -319,8 +353,8 @@ impl Database {
                 self.conn.execute(
                     "UPDATE object_types
                      SET name = ?1, plural_name = ?2, description = ?3, icon = ?4, color = ?5,
-                         layout = ?6, properties_schema = ?7, updated_at = ?8
-                     WHERE id = ?9 AND space_id = ?10",
+                         layout = ?6, properties_schema = ?7, default_template_id = ?8, updated_at = ?9
+                     WHERE id = ?10 AND space_id = ?11",
                     params![
                         name,
                         plural,
@@ -329,6 +363,7 @@ impl Database {
                         color,
                         layout,
                         schema_json,
+                        &next_default_tpl,
                         now,
                         existing_id,
                         input.space_id
@@ -378,7 +413,7 @@ impl Database {
         let mut stmt = self.conn.prepare_cached(
             "SELECT ot.id, ot.space_id, ot.slug, ot.name, ot.plural_name, ot.description,
                     ot.icon, ot.color, ot.layout, ot.is_builtin, ot.sort_order,
-                    ot.properties_schema, ot.ui_config_json,
+                    ot.properties_schema, ot.ui_config_json, ot.default_template_id,
                     (SELECT COUNT(*) FROM objects o WHERE o.space_id = ot.space_id AND o.type_id = ot.id AND o.deleted_at IS NULL) AS cnt
              FROM object_types ot
              WHERE ot.id = ?1 AND ot.space_id = ?2",

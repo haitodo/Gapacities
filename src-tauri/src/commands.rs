@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{webview::Color, Manager, State, WebviewWindow};
@@ -1717,10 +1717,16 @@ pub async fn get_object_detail(
 pub async fn create_object(
     state: State<'_, AppState>,
     input: CreateObjectInput,
+    skip_default_template: Option<bool>,
 ) -> AppResult<ObjectDetail> {
     run_blocking(&state, move |rt| {
         let dek = rt.crypto.dek().copied();
-        rt.db_mut()?.create_object(input, dek.as_ref())
+        rt.db_mut()?.create_object_with_options(
+            input,
+            false,
+            skip_default_template.unwrap_or(false),
+            dek.as_ref(),
+        )
     })
     .await
 }
@@ -1862,7 +1868,18 @@ pub async fn list_templates(
     space_id: String,
     type_id: Option<String>,
 ) -> AppResult<Vec<ObjectTemplate>> {
-    run_blocking(&state, move |rt| rt.db()?.list_templates(&space_id, type_id.as_deref())).await
+    run_read_query(&state, move |db, _, _, _| {
+        db.list_templates(&space_id, type_id.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_template(
+    state: State<'_, AppState>,
+    template_id: String,
+) -> AppResult<ObjectTemplate> {
+    run_read_query(&state, move |db, _, _, _| db.get_template(&template_id)).await
 }
 
 #[tauri::command]
@@ -1874,8 +1891,42 @@ pub async fn upsert_template(
 }
 
 #[tauri::command]
+pub async fn duplicate_template(
+    state: State<'_, AppState>,
+    template_id: String,
+) -> AppResult<ObjectTemplate> {
+    run_blocking(&state, move |rt| rt.db_mut()?.duplicate_template(&template_id)).await
+}
+
+#[tauri::command]
+pub async fn set_default_template(
+    state: State<'_, AppState>,
+    space_id: String,
+    type_id: String,
+    template_id: Option<String>,
+) -> AppResult<ObjectType> {
+    run_blocking(&state, move |rt| {
+        rt.db_mut()?
+            .set_default_template(&space_id, &type_id, template_id.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn delete_template(state: State<'_, AppState>, template_id: String) -> AppResult<()> {
     run_blocking(&state, move |rt| rt.db_mut()?.delete_template(&template_id)).await
+}
+
+#[tauri::command]
+pub async fn save_object_as_template(
+    state: State<'_, AppState>,
+    input: SaveObjectAsTemplateInput,
+) -> AppResult<ObjectTemplate> {
+    run_blocking(&state, move |rt| {
+        let dek = rt.crypto.dek().copied();
+        rt.db_mut()?.save_object_as_template(input, dek.as_ref())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1883,11 +1934,38 @@ pub async fn create_object_from_template(
     state: State<'_, AppState>,
     template_id: String,
     title_override: Option<String>,
+    daily_date: Option<String>,
 ) -> AppResult<ObjectDetail> {
     run_blocking(&state, move |rt| {
         let dek = rt.crypto.dek().copied();
         rt.db_mut()?
-            .create_object_from_template(&template_id, title_override, dek.as_ref())
+            .create_object_from_template(&template_id, title_override, daily_date, dek.as_ref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn apply_template_to_object(
+    state: State<'_, AppState>,
+    input: ApplyTemplateInput,
+) -> AppResult<ObjectDetail> {
+    run_blocking(&state, move |rt| {
+        let dek = rt.crypto.dek().copied();
+        rt.db_mut()?.apply_template_to_object(input, dek.as_ref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn expand_template_for_editor(
+    state: State<'_, AppState>,
+    object_id: Option<String>,
+    template_id: String,
+) -> AppResult<ExpandTemplateBlocksResult> {
+    run_blocking(&state, move |rt| {
+        let dek = rt.crypto.dek().copied();
+        rt.db_mut()?
+            .expand_template_for_editor(object_id.as_deref(), &template_id, dek.as_ref())
     })
     .await
 }
@@ -2083,20 +2161,37 @@ async fn ingest_verified_paths(
         run_blocking(state, move |rt| {
             let db = rt.db()?;
             let is_conf = if let Some(ref oid) = owner_clone {
-                let (obj_space, conf): (String, bool) = db
+                if let Some((obj_space, conf)) = db
                     .conn
                     .prepare_cached(
                         "SELECT space_id, is_confidential FROM objects WHERE id = ?1 AND deleted_at IS NULL",
                     )?
                     .query_row(params![oid], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
-                    })?;
-                if obj_space != sid_clone {
-                    return Err(AppError::Validation(
-                        "指定されたオブジェクトは現在のスペースに属していません。".into(),
-                    ));
+                    })
+                    .optional()?
+                {
+                    if obj_space != sid_clone {
+                        return Err(AppError::Validation(
+                            "指定されたオブジェクトは現在のスペースに属していません。".into(),
+                        ));
+                    }
+                    conf
+                } else if let Some(tpl_space) = db
+                    .conn
+                    .prepare_cached("SELECT space_id FROM object_templates WHERE id = ?1")?
+                    .query_row(params![oid], |r| r.get::<_, String>(0))
+                    .optional()?
+                {
+                    if tpl_space != sid_clone {
+                        return Err(AppError::Validation(
+                            "指定されたテンプレートは現在のスペースに属していません。".into(),
+                        ));
+                    }
+                    false
+                } else {
+                    return Err(AppError::NotFound("object".into()));
                 }
-                conf
             } else {
                 false
             };
@@ -2256,18 +2351,33 @@ pub async fn store_clipboard_image(
     let (is_confidential, epoch_arc, expected_epoch) = run_blocking(&state, move |rt| {
         let db = rt.db()?;
         let is_conf = if let Some(ref oid) = owner_clone {
-            let (obj_space, conf): (String, bool) = db
+            if let Some((obj_space, conf)) = db
                 .conn
                 .prepare_cached(
                     "SELECT space_id, is_confidential FROM objects WHERE id = ?1 AND deleted_at IS NULL",
                 )?
                 .query_row(params![oid], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
-                })?;
-            if obj_space != sid_clone {
-                return Err(AppError::Validation("スペースが一致しません。".into()));
+                })
+                .optional()?
+            {
+                if obj_space != sid_clone {
+                    return Err(AppError::Validation("スペースが一致しません。".into()));
+                }
+                conf
+            } else if let Some(tpl_space) = db
+                .conn
+                .prepare_cached("SELECT space_id FROM object_templates WHERE id = ?1")?
+                .query_row(params![oid], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                if tpl_space != sid_clone {
+                    return Err(AppError::Validation("スペースが一致しません。".into()));
+                }
+                false
+            } else {
+                return Err(AppError::NotFound("object".into()));
             }
-            conf
         } else {
             false
         };

@@ -7,6 +7,7 @@ mod search;
 mod seed;
 mod spaces;
 mod taxonomy;
+mod templates;
 
 pub use helpers::{
     decrypt_field_if_encrypted, decrypt_field_or_placeholder, encrypt_field_if_conf,
@@ -19,6 +20,7 @@ pub use media::{
 };
 pub use search::{normalize_search_text, rebuild_object_fts_conn, to_unigram_hex};
 pub use taxonomy::replace_inline_tag_tokens;
+pub use templates::{resolve_relative_date_token, resolve_template_variables, TemplateVarContext};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,7 +32,7 @@ use crate::error::{AppError, AppResult};
 use crate::sync_primitives::HlcClock;
 use crate::vault_crypto::{self, LockedKey};
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 pub struct Database {
     pub conn: Connection,
@@ -125,6 +127,9 @@ impl Database {
             .unwrap_or(0);
         if user_ver == CURRENT_SCHEMA_VERSION {
             return Ok(());
+        }
+        if user_ver == 2 {
+            return self.migrate_v2_to_v3();
         }
         if user_ver != 0 {
             return Err(AppError::Integrity(format!(
@@ -269,6 +274,7 @@ impl Database {
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 properties_schema TEXT NOT NULL DEFAULT '[]',
                 ui_config_json TEXT NOT NULL DEFAULT '{}',
+                default_template_id TEXT REFERENCES object_templates(id) ON DELETE SET NULL,
                 hlc TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
@@ -462,15 +468,25 @@ impl Database {
                 icon TEXT NOT NULL DEFAULT 'file-text',
                 default_title TEXT NOT NULL DEFAULT '',
                 subtitle TEXT NOT NULL DEFAULT '',
+                cover_color TEXT,
+                cover_media_id TEXT REFERENCES file_assets(id) ON DELETE SET NULL,
+                wide_mode INTEGER NOT NULL DEFAULT 0,
                 properties_json TEXT NOT NULL DEFAULT '{}',
+                tag_ids_json TEXT NOT NULL DEFAULT '[]',
+                collection_ids_json TEXT NOT NULL DEFAULT '[]',
                 blocks_json TEXT NOT NULL DEFAULT '[]',
+                sort_order INTEGER NOT NULL DEFAULT 0,
                 hlc TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_object_templates_space_type
-                ON object_templates(space_id, type_id);
+                ON object_templates(space_id, type_id, sort_order ASC);
+
+            CREATE INDEX IF NOT EXISTS idx_object_templates_cover_media
+                ON object_templates(cover_media_id)
+                WHERE cover_media_id IS NOT NULL;
 
             -- Structured Typed Asset Reference Tables (FK CASCADE on owner delete, RESTRICT on asset delete)
             CREATE TABLE IF NOT EXISTS gc_candidates (
@@ -573,7 +589,28 @@ impl Database {
                 tokenize = 'ascii'
             );
 
-            PRAGMA user_version = 2;
+            PRAGMA user_version = 3;
+            COMMIT;
+            ",
+        )?;
+        Ok(())
+    }
+
+    fn migrate_v2_to_v3(&mut self) -> AppResult<()> {
+        self.conn.execute_batch(
+            "
+            BEGIN IMMEDIATE;
+            ALTER TABLE object_types ADD COLUMN default_template_id TEXT REFERENCES object_templates(id) ON DELETE SET NULL;
+            ALTER TABLE object_templates ADD COLUMN cover_color TEXT;
+            ALTER TABLE object_templates ADD COLUMN cover_media_id TEXT REFERENCES file_assets(id) ON DELETE SET NULL;
+            ALTER TABLE object_templates ADD COLUMN wide_mode INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE object_templates ADD COLUMN tag_ids_json TEXT NOT NULL DEFAULT '[]';
+            ALTER TABLE object_templates ADD COLUMN collection_ids_json TEXT NOT NULL DEFAULT '[]';
+            ALTER TABLE object_templates ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;
+            CREATE INDEX IF NOT EXISTS idx_object_templates_cover_media
+                ON object_templates(cover_media_id)
+                WHERE cover_media_id IS NOT NULL;
+            PRAGMA user_version = 3;
             COMMIT;
             ",
         )?;

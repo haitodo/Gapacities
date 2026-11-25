@@ -26,6 +26,7 @@ import {
   Search,
   Settings2,
   SlidersHorizontal,
+  Sparkles,
   Star,
   Table2,
   Tag as TagIcon,
@@ -37,7 +38,7 @@ import { useI18n } from "../i18n";
 import type {
   DataViewMode,
   ObjectSummary,
-  ObjectTemplate,
+  ObjectTemplateSummary,
   ObjectType,
   SavedQueryFilterRule,
   SpaceBootstrap,
@@ -84,6 +85,9 @@ interface DatabaseViewProps {
   onMergeTag?: (tag: Tag) => void;
   onDeleteTag?: (tag: Tag) => void;
   onCreateNew?: () => void;
+  onCreateBlank?: () => void;
+  onOpenTemplateEditor?: (templateId: string) => void;
+  onCreateNewTemplate?: () => void;
   onOpenAddWeblink?: () => void;
   onCreateCollection?: () => void;
   onSaveAsQuery?: () => void;
@@ -120,6 +124,9 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   onMergeTag,
   onDeleteTag,
   onCreateNew,
+  onCreateBlank,
+  onOpenTemplateEditor,
+  onCreateNewTemplate,
   onOpenAddWeblink,
   onCreateCollection,
   onSaveAsQuery,
@@ -143,7 +150,13 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(false);
-  const [templates, setTemplates] = useState<ObjectTemplate[]>([]);
+  const templates = useMemo(
+    () =>
+      objectType
+        ? (bootstrap.templates || []).filter((tpl) => tpl.typeId === objectType.id)
+        : [],
+    [bootstrap.templates, objectType],
+  );
 
   // Search & Top-Right Popovers (mutually exclusive)
   const [searchOpen, setSearchOpen] = useState(Boolean(initialSearch));
@@ -172,24 +185,6 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   const [sortDir, setSortDir] = useState<"asc" | "desc">(initialSortDir);
   const [groupBy, setGroupBy] = useState<string>(initialGroupBy); // "none" | "tag" | "month" | "pinned" | `prop:${key}`
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
-
-  // Load templates for this Object Type
-  useEffect(() => {
-    if (!objectType?.id) {
-      setTemplates([]);
-      return;
-    }
-    let alive = true;
-    api
-      .listTemplates(bootstrap.activeSpace.id, objectType.id)
-      .then((list) => {
-        if (alive) setTemplates(list);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [bootstrap.activeSpace.id, objectType?.id]);
 
   // Sync per-type UI configuration when edited inside Settings or updated in DB
   useEffect(() => {
@@ -299,7 +294,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
     }
   };
 
-  const handleCreateFromTemplate = async (tpl: ObjectTemplate) => {
+  const handleCreateFromTemplate = async (tpl: ObjectTemplateSummary) => {
     setOpenMenu(null);
     try {
       const created = await api.createObjectFromTemplate(tpl.id, null);
@@ -1292,7 +1287,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
           {openMenu === "new_split" && (
             <>
               <div className="popover-backdrop" onClick={() => setOpenMenu(null)} />
-              <div className="floating-popover" style={{ top: 36, right: 0, minWidth: 200 }}>
+              <div className="floating-popover" style={{ top: 36, right: 0, minWidth: 224 }}>
                 <button
                   className="popover-item"
                   onClick={() => {
@@ -1309,6 +1304,18 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                         })}
                   </span>
                 </button>
+                {objectType?.defaultTemplateId && onCreateBlank && !isWeblinkType && (
+                  <button
+                    className="popover-item"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onCreateBlank();
+                    }}
+                  >
+                    <Plus size={13.5} style={{ color: "var(--text-muted)" }} />
+                    <span>{t("db.blankObject", { name: typeName(objectType) })}</span>
+                  </button>
+                )}
                 {onOpenAddWeblink && !isWeblinkType && (
                   <button
                     className="popover-item"
@@ -1337,38 +1344,92 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                   <>
                     <div className="popover-sep" />
                     <div className="popover-heading">{t("db.fromTemplate")}</div>
-                    {templates.map((tpl) => (
-                      <div key={tpl.id} style={{ display: "flex", alignItems: "center" }}>
-                        <button
-                          className="popover-item"
-                          style={{ flex: 1 }}
-                          onClick={() => handleCreateFromTemplate(tpl)}
-                        >
-                          <StudioIcon name={tpl.icon} size={13} color={color} />
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {tpl.name}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          style={{ width: 22, height: 22 }}
-                          title={t("db.deleteTemplateTooltip")}
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            try {
-                              await api.deleteTemplate(tpl.id);
-                              setTemplates((prev) => prev.filter((x) => x.id !== tpl.id));
-                              onToast(t("db.toast.deletedTemplate", { name: tpl.name }), "info");
-                            } catch (err) {
-                              onToast(extractErrorMessage(err), "error");
-                            }
-                          }}
-                        >
-                          <Trash2 size={11.5} />
-                        </button>
-                      </div>
-                    ))}
+                    {templates.map((tpl) => {
+                      const isDef = objectType?.defaultTemplateId === tpl.id;
+                      return (
+                        <div key={tpl.id} style={{ display: "flex", alignItems: "center", gap: 2 }}>
+                          <button
+                            className="popover-item"
+                            style={{ flex: 1, minWidth: 0 }}
+                            onClick={() => handleCreateFromTemplate(tpl)}
+                          >
+                            <StudioIcon
+                              name={tpl.icon || icon}
+                              size={13}
+                              color={tpl.coverColor || color}
+                            />
+                            <span
+                              style={{
+                                flex: 1,
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {tpl.name}
+                            </span>
+                            {isDef && (
+                              <span style={{ fontSize: 10.5, color: "var(--warning)" }}>★</span>
+                            )}
+                          </button>
+                          {onOpenTemplateEditor && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              style={{ width: 22, height: 22 }}
+                              title={t("db.editTemplateTooltip")}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setOpenMenu(null);
+                                onOpenTemplateEditor(tpl.id);
+                              }}
+                            >
+                              <Sparkles size={11.5} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 22, height: 22 }}
+                            title={t("db.deleteTemplateTooltip")}
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              if (
+                                !window.confirm(
+                                  t("template.studio.deleteConfirm", { name: tpl.name }),
+                                )
+                              ) {
+                                return;
+                              }
+                              try {
+                                await api.deleteTemplate(tpl.id);
+                                onBootstrapRefresh?.();
+                                onToast(t("db.toast.deletedTemplate", { name: tpl.name }), "info");
+                              } catch (err) {
+                                onToast(extractErrorMessage(err), "error");
+                              }
+                            }}
+                          >
+                            <Trash2 size={11.5} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </>
+                )}
+                {objectType && !isWeblinkType && onCreateNewTemplate && (
+                  <>
+                    <div className="popover-sep" />
+                    <button
+                      className="popover-item"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onCreateNewTemplate();
+                      }}
+                    >
+                      <Sparkles size={13} style={{ color: "var(--accent)" }} />
+                      <span>{t("db.newTemplate")}</span>
+                    </button>
                   </>
                 )}
               </div>

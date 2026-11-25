@@ -39,11 +39,31 @@ impl Database {
             return self.get_object_detail(&id, dek);
         }
 
-        let daily_type_id: String = self.conn.query_row(
-            "SELECT id FROM object_types WHERE space_id = ?1 AND slug = 'daily_note' LIMIT 1",
+        let (daily_type_id, ui_json): (String, String) = self.conn.query_row(
+            "SELECT id, ui_config_json FROM object_types WHERE space_id = ?1 AND slug = 'daily_note' LIMIT 1",
             params![space_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
+
+        let auto_apply = serde_json::from_str::<Value>(&ui_json)
+            .ok()
+            .and_then(|v| v.get("autoApplyDailyTemplate").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+
+        if auto_apply
+            && let Some(tpl_id) = self.resolve_effective_default_template_id(
+                space_id,
+                &daily_type_id,
+                Some(&valid_date),
+            )?
+        {
+            return self.create_object_from_template(
+                &tpl_id,
+                Some(format_daily_title(&valid_date)),
+                Some(valid_date),
+                dek,
+            );
+        }
 
         self.create_object(
             CreateObjectInput {

@@ -15,9 +15,10 @@ import {
   Plus,
   Search,
   Settings,
+  Sparkles,
 } from "lucide-react";
 import { api } from "../api/client";
-import type { ObjectType, SearchHit, SpaceBootstrap } from "../types/models";
+import type { ObjectTemplateSummary, ObjectType, SearchHit, SpaceBootstrap } from "../types/models";
 import { useI18n } from "../i18n";
 import { StudioIcon } from "./Icon";
 import { getTagBadgeStyle, getTypeBadgeStyle } from "../utils/palette";
@@ -32,6 +33,8 @@ interface CommandPaletteProps {
   onOpenTag: (tagId: string, opts?: { newTab?: boolean }) => void;
   onOpenAddWeblink: (initialUrl?: string) => void;
   onCreateWithTitle: (typeId: string, title: string) => void;
+  onCreateFromTemplate?: (templateId: string) => void;
+  onOpenTemplate?: (templateId: string, opts?: { newTab?: boolean }) => void;
   onAction: (action: string) => void;
 }
 
@@ -39,6 +42,8 @@ type PaletteEntry =
   | { kind: "weblink_url"; key: string; url: string }
   | { kind: "hit"; key: string; hit: SearchHit }
   | { kind: "create_inline"; key: string; objectType: ObjectType; title: string }
+  | { kind: "use_template"; key: string; template: ObjectTemplateSummary; objectType?: ObjectType }
+  | { kind: "edit_template"; key: string; template: ObjectTemplateSummary; objectType?: ObjectType }
   | { kind: "nav_type"; key: string; objectType: ObjectType }
   | {
       kind: "nav_tag";
@@ -69,6 +74,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenTag,
   onOpenAddWeblink,
   onCreateWithTitle,
+  onCreateFromTemplate,
+  onOpenTemplate,
   onAction,
 }) => {
   const { t, typeName, typePlural } = useI18n();
@@ -200,6 +207,40 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         title: trimmed,
       });
     }
+
+    // 4.5. Matching Templates -> Create from Template or Edit in Template Studio
+    const matchedTemplates = (bootstrap.templates || [])
+      .filter((tpl) => {
+        const ot = bootstrap.objectTypes.find((x) => x.id === tpl.typeId);
+        const otLabel = ot ? typeName(ot).toLowerCase() : "";
+        return (
+          tpl.name.toLowerCase().includes(lower) ||
+          tpl.description.toLowerCase().includes(lower) ||
+          otLabel.includes(lower) ||
+          "template".includes(lower) ||
+          "テンプレート".includes(lower)
+        );
+      })
+      .slice(0, 5);
+    for (const tpl of matchedTemplates) {
+      const ot = bootstrap.objectTypes.find((x) => x.id === tpl.typeId);
+      if (onCreateFromTemplate && ot?.slug !== "daily_note") {
+        entries.push({
+          kind: "use_template",
+          key: `use_tpl_${tpl.id}`,
+          template: tpl,
+          objectType: ot,
+        });
+      }
+      if (onOpenTemplate) {
+        entries.push({
+          kind: "edit_template",
+          key: `edit_tpl_${tpl.id}`,
+          template: tpl,
+          objectType: ot,
+        });
+      }
+    }
   }
 
   // 5. Studio Actions
@@ -248,6 +289,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       onClose();
     } else if (entry.kind === "create_inline") {
       onCreateWithTitle(entry.objectType.id, entry.title);
+      onClose();
+    } else if (entry.kind === "use_template") {
+      onCreateFromTemplate?.(entry.template.id);
+      onClose();
+    } else if (entry.kind === "edit_template") {
+      onOpenTemplate?.(entry.template.id, { newTab: mods?.newTab });
       onClose();
     } else if (entry.kind === "action") {
       onAction(entry.id);
@@ -315,6 +362,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 heading = t("cmd.heading.jump");
               else if (entry.kind === "create_inline" && prevKind !== "create_inline")
                 heading = t("cmd.heading.createNew");
+              else if (
+                (entry.kind === "use_template" || entry.kind === "edit_template") &&
+                prevKind !== "use_template" &&
+                prevKind !== "edit_template"
+              )
+                heading = t("cmd.group.templates");
               else if (entry.kind === "action" && prevKind !== "action")
                 heading = t("cmd.heading.commands");
 
@@ -425,6 +478,46 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                           {t("cmd.createAsMiddle")}
                           <strong>{typeName(entry.objectType)}</strong>
                           {t("cmd.createAsSuffix")}
+                        </div>
+                      </>
+                    ) : entry.kind === "use_template" ? (
+                      <>
+                        <span
+                          className="type-icon-pill"
+                          style={getTypeBadgeStyle(
+                            entry.template.coverColor || entry.objectType?.color || "#6366F1",
+                          )}
+                        >
+                          <StudioIcon
+                            name={entry.template.icon || entry.objectType?.icon || "sparkles"}
+                            size={13}
+                            color={
+                              entry.template.coverColor || entry.objectType?.color || "#6366F1"
+                            }
+                          />
+                        </span>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div className="cmd-row-title">
+                            {t("cmd.template.createFrom", {
+                              type: entry.objectType ? typeName(entry.objectType) : "",
+                              name: entry.template.name,
+                            })}
+                          </div>
+                          {entry.template.description && (
+                            <div className="cmd-row-sub">{entry.template.description}</div>
+                          )}
+                        </div>
+                      </>
+                    ) : entry.kind === "edit_template" ? (
+                      <>
+                        <span className="type-icon-pill" style={getTypeBadgeStyle("#6366F1")}>
+                          <Sparkles size={13} />
+                        </span>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div className="cmd-row-title">
+                            {t("cmd.template.edit", { name: entry.template.name })}
+                          </div>
+                          <div className="cmd-row-sub">{ t("template.studio.badge") }</div>
                         </div>
                       </>
                     ) : (

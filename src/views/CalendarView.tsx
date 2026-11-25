@@ -7,12 +7,15 @@ import {
   ExternalLink,
   FilePlus2,
   Link2,
+  Settings2,
+  Sparkles,
 } from "lucide-react";
 import { api, extractErrorMessage } from "../api/client";
 import type {
   CalendarDayDetail,
   CalendarDaySummary,
   ObjectDetail,
+  ObjectTemplateSummary,
   SpaceBootstrap,
 } from "../types/models";
 import { BlockEditor, type BlockEditorHandle } from "../components/BlockEditor";
@@ -27,7 +30,7 @@ import {
   useI18n,
 } from "../i18n";
 import { getTypeBadgeStyle } from "../utils/palette";
-import type { EditorPreferences } from "../utils/preferences";
+import { resolveObjectTypeUiConfig, type EditorPreferences } from "../utils/preferences";
 
 interface CalendarViewProps {
   bootstrap: SpaceBootstrap;
@@ -36,6 +39,7 @@ interface CalendarViewProps {
   initialSubTab?: "daily_note" | "date_references" | "created_today";
   editorPrefs?: EditorPreferences;
   onOpenObject: (objectId: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => void;
+  onOpenTypeSettings?: (typeId: string) => void;
   onDailyDetailLoaded: (detail: ObjectDetail | null) => void;
   onOpenAddWeblink?: (initialUrl?: string) => void;
   onBootstrapRefresh: () => void;
@@ -60,6 +64,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   initialSubTab = "daily_note",
   editorPrefs,
   onOpenObject,
+  onOpenTypeSettings,
   onDailyDetailLoaded,
   onOpenAddWeblink,
   onBootstrapRefresh,
@@ -95,6 +100,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const [dayDetail, setDayDetail] = useState<CalendarDayDetail | null>(null);
   const [loadingDay, setLoadingDay] = useState(false);
   const [ghostDraft, setGhostDraft] = useState("");
+  const [dailyRemountKey, setDailyRemountKey] = useState(0);
   const ghostDraftRef = useRef("");
   const creatingDailyRef = useRef(false);
   const selectedDateRef = useRef(selectedDate);
@@ -313,6 +319,69 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     [onDailyDetailLoaded],
   );
 
+  const dailyType = useMemo(
+    () => bootstrap.objectTypes.find((ot) => ot.slug === "daily_note") ?? null,
+    [bootstrap.objectTypes],
+  );
+  const dailyTemplates = useMemo(
+    () =>
+      dailyType
+        ? (bootstrap.templates || []).filter((tpl) => tpl.typeId === dailyType.id)
+        : [],
+    [bootstrap.templates, dailyType],
+  );
+  const recommendedDailyTplId = useMemo(() => {
+    if (!dailyType) return null;
+    const cfg = resolveObjectTypeUiConfig(dailyType);
+    const wdKey = String(baseDate.getDay());
+    const wkTid = cfg.weekdayTemplateIds?.[wdKey];
+    if (wkTid && dailyTemplates.some((x) => x.id === wkTid)) return wkTid;
+    if (
+      dailyType.defaultTemplateId &&
+      dailyTemplates.some((x) => x.id === dailyType.defaultTemplateId)
+    ) {
+      return dailyType.defaultTemplateId;
+    }
+    return null;
+  }, [dailyType, dailyTemplates, baseDate]);
+
+  const isDailyEmpty = dayDetail?.dailyNote
+    ? dayDetail.dailyNote.blocks.length === 0 ||
+      (dayDetail.dailyNote.blocks.length === 1 &&
+        dayDetail.dailyNote.blocks[0].blockType === "paragraph" &&
+        dayDetail.dailyNote.blocks[0].content.trim() === "")
+    : !ghostDraft.trim();
+
+  const handleApplyDailyTemplate = async (tpl: ObjectTemplateSummary) => {
+    const targetDate = selectedDate;
+    try {
+      let updated: ObjectDetail;
+      if (dayDetail?.dailyNote) {
+        await dailyEditorRef.current?.flush();
+        updated = await api.applyTemplateToObject({
+          objectId: dayDetail.dailyNote.object.id,
+          templateId: tpl.id,
+          mode: "replace",
+        });
+      } else {
+        updated = await api.createObjectFromTemplate(tpl.id, null, targetDate);
+      }
+      if (selectedDateRef.current === targetDate) {
+        setDayDetail((prev) =>
+          prev
+            ? { ...prev, dailyNote: updated }
+            : { date: targetDate, dailyNote: updated, createdToday: [], dateReferences: [] },
+        );
+        setDailyRemountKey((k) => k + 1);
+        onDailyDetailLoaded(updated);
+      }
+      onBootstrapRefresh();
+      onToast(t("object.toast.templateApplied", { name: tpl.name }), "success");
+    } catch (e) {
+      onToast(extractErrorMessage(e, lang), "error");
+    }
+  };
+
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
       {/* Calendar Topbar */}
@@ -423,43 +492,92 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                 {loadingDay ? (
                   <div className="empty-state">{t("common.loading")}</div>
                 ) : daySubTab === "daily_note" ? (
-                  dayDetail?.dailyNote ? (
-                    <BlockEditor
-                      key={dayDetail.dailyNote.object.id}
-                      ref={dailyEditorRef}
-                      objectId={dayDetail.dailyNote.object.id}
-                      spaceId={bootstrap.activeSpace.id}
-                      initialBlocks={dayDetail.dailyNote.blocks}
-                      assetRefs={dayDetail.dailyNote.assetRefs}
-                      revision={dayDetail.dailyNote.object.revision}
-                      objectTypes={bootstrap.objectTypes}
-                      tags={bootstrap.tags}
-                      editorPrefs={editorPrefs}
-                      knownObjects={knownObjectsForDaily}
-                      onBootstrapRefresh={onBootstrapRefresh}
-                      onOpenAddWeblink={onOpenAddWeblink}
-                      onSaved={handleDailySaved}
-                      onOpenObject={onOpenObject}
-                      onToast={onToast}
-                    />
-                  ) : (
-                    /* Zero-friction ghost editor: start typing directly without clicking a create button! */
-                    <textarea
-                      rows={5}
-                      className="block-textarea"
-                      value={ghostDraft}
-                      onCompositionStart={() => {
-                        ghostComposingRef.current = true;
-                      }}
-                      onCompositionEnd={(e) => {
-                        ghostComposingRef.current = false;
-                        commitGhostDraft(e.currentTarget.value);
-                      }}
-                      onChange={(e) => handleGhostChange(e.target.value)}
-                      placeholder={t("calendar.ghostPlaceholder")}
-                      style={{ minHeight: 140 }}
-                    />
-                  )
+                  <>
+                    {dayDetail?.dailyNote ? (
+                      <BlockEditor
+                        key={`${dayDetail.dailyNote.object.id}:${dailyRemountKey}`}
+                        ref={dailyEditorRef}
+                        objectId={dayDetail.dailyNote.object.id}
+                        spaceId={bootstrap.activeSpace.id}
+                        currentTypeId={dailyType?.id}
+                        initialBlocks={dayDetail.dailyNote.blocks}
+                        assetRefs={dayDetail.dailyNote.assetRefs}
+                        revision={dayDetail.dailyNote.object.revision}
+                        objectTypes={bootstrap.objectTypes}
+                        templates={bootstrap.templates}
+                        tags={bootstrap.tags}
+                        editorPrefs={editorPrefs}
+                        knownObjects={knownObjectsForDaily}
+                        onBootstrapRefresh={onBootstrapRefresh}
+                        onOpenAddWeblink={onOpenAddWeblink}
+                        onSaved={handleDailySaved}
+                        onOpenObject={onOpenObject}
+                        onToast={onToast}
+                      />
+                    ) : (
+                      /* Zero-friction ghost editor: start typing directly without clicking a create button! */
+                      <textarea
+                        rows={5}
+                        className="block-textarea"
+                        value={ghostDraft}
+                        onCompositionStart={() => {
+                          ghostComposingRef.current = true;
+                        }}
+                        onCompositionEnd={(e) => {
+                          ghostComposingRef.current = false;
+                          commitGhostDraft(e.currentTarget.value);
+                        }}
+                        onChange={(e) => handleGhostChange(e.target.value)}
+                        placeholder={t("calendar.ghostPlaceholder")}
+                        style={{ minHeight: 140 }}
+                      />
+                    )}
+
+                    {isDailyEmpty && dailyTemplates.length > 0 && (
+                      <div className="template-starter-bar">
+                        <span className="template-starter-label">
+                          <Sparkles size={12.5} />
+                          <span>{t("template.starter.label")}</span>
+                        </span>
+                        {dailyTemplates.map((tpl) => {
+                          const isRec = recommendedDailyTplId === tpl.id;
+                          const col = tpl.coverColor || dailyType?.color || "#D97706";
+                          return (
+                            <button
+                              key={tpl.id}
+                              type="button"
+                              className={`template-starter-chip ${isRec ? "recommended" : ""}`}
+                              onClick={() => void handleApplyDailyTemplate(tpl)}
+                            >
+                              <StudioIcon name={tpl.icon || "calendar"} size={12.5} color={col} />
+                              <span>{tpl.name}</span>
+                              {isRec && (
+                                <span
+                                  style={{
+                                    fontSize: 10,
+                                    fontWeight: 600,
+                                    color: "var(--accent)",
+                                  }}
+                                >
+                                  ★
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                        {dailyType && onOpenTypeSettings && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            style={{ height: 25, fontSize: 11.5 }}
+                            onClick={() => onOpenTypeSettings(dailyType.id)}
+                          >
+                            <Settings2 size={12} /> {t("template.starter.manage")}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </>
                 ) : daySubTab === "date_references" ? (
                   dayDetail && dayDetail.dateReferences.length > 0 ? (
                     <div className="data-list">

@@ -54,11 +54,13 @@ import { api, extractErrorCode, extractErrorMessage } from "../api/client";
 import { loadLanguage, translate, useI18n, type TranslationKey } from "../i18n";
 import type {
   Block,
+  BlockInput,
   BlockType,
   FileAssetSummary,
   FileDropTicketPayload,
   ObjectDetail,
   ObjectSummary,
+  ObjectTemplateSummary,
   ObjectType,
   SearchHit,
   Tag,
@@ -156,19 +158,24 @@ export interface BlockEditorHandle {
 interface BlockEditorProps {
   objectId: string;
   spaceId: string;
+  ownerKind?: "object" | "template";
+  currentTypeId?: string;
   initialBlocks: Block[];
   assetRefs?: Record<string, FileAssetSummary>;
   enableNativeDrop?: boolean;
   revision?: number;
   objectTypes: ObjectType[];
+  templates?: ObjectTemplateSummary[];
   tags?: Tag[];
   knownObjects?: ObjectSummary[];
   editorPrefs?: EditorPreferences;
   onAttachTag?: (tagId: string) => void;
+  onAttachTags?: (tagIds: string[]) => void;
   onBootstrapRefresh?: () => void;
   onFocusTitle?: () => void;
   onOpenAddWeblink?: (initialUrl?: string) => void;
-  onSaved: (detail: ObjectDetail) => void;
+  onSaved?: (detail: ObjectDetail) => void;
+  onCustomSaveBlocks?: (blocks: BlockInput[]) => Promise<Record<string, FileAssetSummary> | void>;
   onConflict?: () => void;
   onOpenObject: (objectId: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => void;
   onToast: (msg: string, kind?: "info" | "success" | "error") => void;
@@ -586,19 +593,24 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     {
       objectId,
       spaceId,
+      ownerKind = "object",
+      currentTypeId,
       initialBlocks,
       assetRefs = {},
       enableNativeDrop = true,
       revision,
       objectTypes,
+      templates = [],
       tags = [],
       knownObjects = [],
       editorPrefs,
       onAttachTag,
+      onAttachTags,
       onBootstrapRefresh,
       onFocusTitle,
       onOpenAddWeblink,
       onSaved,
+      onCustomSaveBlocks,
       onConflict,
       onOpenObject,
       onToast,
@@ -697,26 +709,32 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     const editorInstanceKeyRef = useRef<string>(`blk_ed_${Math.random().toString(36).slice(2, 8)}`);
 
     // Live prop refs for stable ProseMirror callbacks
+    const ownerKindRef = useRef(ownerKind);
     const tagsRef = useRef<Tag[]>(tags);
     const objectTypesRef = useRef<ObjectType[]>(objectTypes);
     const editorPrefsRef = useRef<EditorPreferences | undefined>(editorPrefs);
     const onSavedRef = useRef(onSaved);
+    const onCustomSaveBlocksRef = useRef(onCustomSaveBlocks);
     const onConflictRef = useRef(onConflict);
     const onToastRef = useRef(onToast);
     const onFocusTitleRef = useRef(onFocusTitle);
     const onAttachTagRef = useRef(onAttachTag);
+    const onAttachTagsRef = useRef(onAttachTags);
     const onBootstrapRefreshRef = useRef(onBootstrapRefresh);
     const onOpenAddWeblinkRef = useRef(onOpenAddWeblink);
     const langRef = useRef(lang);
 
+    ownerKindRef.current = ownerKind;
     tagsRef.current = tags;
     objectTypesRef.current = objectTypes;
     editorPrefsRef.current = editorPrefs;
     onSavedRef.current = onSaved;
+    onCustomSaveBlocksRef.current = onCustomSaveBlocks;
     onConflictRef.current = onConflict;
     onToastRef.current = onToast;
     onFocusTitleRef.current = onFocusTitle;
     onAttachTagRef.current = onAttachTag;
+    onAttachTagsRef.current = onAttachTags;
     onBootstrapRefreshRef.current = onBootstrapRefresh;
     onOpenAddWeblinkRef.current = onOpenAddWeblink;
     langRef.current = lang;
@@ -761,6 +779,32 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       (targetId: string, snapBlocks: LocalBlock[], fallbackRev?: number): Promise<void> => {
         const sortMap = objectIdRef.current === targetId ? knownSortKeysRef.current : undefined;
         const payload = localBlocksToBlockInputs(snapBlocks, sortMap);
+        const customSave = onCustomSaveBlocksRef.current;
+        if (customSave) {
+          const queued = enqueueObjectSave(`tpl:${targetId}`, async () => {
+            try {
+              const nextAssets = await customSave(payload);
+              if (objectIdRef.current === targetId && nextAssets) {
+                setLocalAssetMap((prev) => ({ ...prev, ...nextAssets }));
+              }
+            } catch (e) {
+              if (objectIdRef.current === targetId && !dirtyTargetRef.current) {
+                dirtyTargetRef.current = {
+                  objectId: targetId,
+                  blocks: snapBlocks,
+                  revision: fallbackRev,
+                };
+              }
+              onToastRef.current(
+                translate(langRef.current, "editor.saveFailed", { error: extractErrorMessage(e) }),
+                "error",
+              );
+            }
+          });
+          inFlightSaveRef.current = queued;
+          return queued;
+        }
+
         const queued = enqueueObjectSave(targetId, async () => {
           const liveRev = objectIdRef.current === targetId ? revisionRef.current : fallbackRev;
           try {
@@ -772,7 +816,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
               if (detail.assetRefs) {
                 setLocalAssetMap((prev) => ({ ...prev, ...detail.assetRefs }));
               }
-              onSavedRef.current(detail);
+              onSavedRef.current?.(detail);
             }
             notifyObjectUpdated(detail);
           } catch (e) {
@@ -1070,7 +1114,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           const scopeKey = buildScopedImageCacheKey(
             {
               spaceId: spaceIdRef.current,
-              ownerKind: "object",
+              ownerKind: ownerKindRef.current,
               ownerId: targetId,
               assetId: summary.id,
             },
@@ -1313,7 +1357,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     }, [popover, slashOptions]);
 
     const filteredSlashTypes = useMemo(() => {
-      if (!popover || popover.kind !== "slash") return [];
+      if (!popover || popover.kind !== "slash" || ownerKind === "template") return [];
       const q = popover.query;
       return objectTypes
         .filter((ot) => ot.slug !== "daily_note")
@@ -1324,7 +1368,34 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             ot.name.toLowerCase().includes(q) ||
             ot.slug.toLowerCase().includes(q),
         );
-    }, [popover, objectTypes, typeName]);
+    }, [popover, ownerKind, objectTypes, typeName]);
+
+    const filteredSlashTemplates = useMemo(() => {
+      if (!popover || popover.kind !== "slash" || ownerKind === "template" || templates.length === 0) {
+        return [];
+      }
+      const q = popover.query.trim().toLowerCase();
+      const matched = templates.filter((tpl) => {
+        if (!q) return currentTypeId ? tpl.typeId === currentTypeId : true;
+        const ot = objectTypes.find((x) => x.id === tpl.typeId);
+        const otLabel = ot ? typeName(ot).toLowerCase() : "";
+        return (
+          tpl.name.toLowerCase().includes(q) ||
+          tpl.description.toLowerCase().includes(q) ||
+          otLabel.includes(q) ||
+          "template".includes(q) ||
+          "テンプレート".includes(q)
+        );
+      });
+      return [...matched]
+        .sort((a, b) => {
+          const aSame = currentTypeId && a.typeId === currentTypeId ? 0 : 1;
+          const bSame = currentTypeId && b.typeId === currentTypeId ? 0 : 1;
+          if (aSame !== bSame) return aSame - bSame;
+          return a.sortOrder - b.sortOrder;
+        })
+        .slice(0, 8);
+    }, [popover, ownerKind, templates, currentTypeId, objectTypes, typeName]);
 
     const filteredQuickTypes = useMemo(() => {
       if (!popover || popover.kind !== "quick_create") return [];
@@ -1672,13 +1743,110 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     );
 
     // Keep latest popover navigation/selection handler in a ref for ProseMirror `handleKeyDown`
+    const applySlashInsertTemplate = useCallback(
+      async (pop: ActivePopoverState, tpl: ObjectTemplateSummary) => {
+        const view = viewRef.current;
+        if (!view) return;
+        setPopover(null);
+        runImmediateStructuralAction((v) => {
+          v.dispatch(v.state.tr.delete(pop.from, pop.to));
+        });
+
+        const targetId = objectIdRef.current;
+        try {
+          const expanded = await api.expandTemplateForEditor(tpl.id, targetId);
+          if (objectIdRef.current !== targetId) return;
+          if (expanded.assetRefs && Object.keys(expanded.assetRefs).length > 0) {
+            setLocalAssetMap((prev) => ({ ...prev, ...expanded.assetRefs }));
+          }
+          if (expanded.tagIds.length > 0) {
+            if (onAttachTagsRef.current) {
+              onAttachTagsRef.current(expanded.tagIds);
+            } else if (onAttachTagRef.current) {
+              for (const tid of expanded.tagIds) onAttachTagRef.current(tid);
+            }
+          }
+
+          const nowIso = new Date().toISOString();
+          const tempBlocks: Block[] = expanded.blocks.map((b, idx) => ({
+            id: makeBlockId(),
+            objectId: targetId,
+            position: idx,
+            blockType: b.blockType,
+            content: b.content,
+            props: b.props || {},
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          }));
+          const parsedDoc = parseBlocksToDoc(tempBlocks);
+          const insertedNodes: ReturnType<typeof parsedDoc.child>[] = [];
+          parsedDoc.forEach((n) => insertedNodes.push(n));
+          if (insertedNodes.length === 0) return;
+
+          runImmediateStructuralAction((v) => {
+            const entries = listTopLevelBlocks(v.state.doc);
+            const nextChildren = entries.map((e) => e.node);
+            const idx = entries.findIndex((e) => e.id === pop.blockId);
+            const cur = idx >= 0 ? entries[idx] : undefined;
+            const replaceEmpty =
+              cur && cur.blockType === "paragraph" && cur.node.content.size === 0;
+
+            const lastNode = insertedNodes[insertedNodes.length - 1];
+            const needsTrailingPara = NON_TEXT_BLOCK_TYPES.has(lastNode.type.name as BlockType);
+            const trailingId = makeBlockId();
+            const nodesToSplice = needsTrailingPara
+              ? [
+                  ...insertedNodes,
+                  gapacitiesSchema.nodes.paragraph.create({ id: trailingId, width: "standard" }),
+                ]
+              : insertedNodes;
+            const focusTargetId = needsTrailingPara
+              ? trailingId
+              : String(lastNode.attrs.id || "");
+
+            if (idx >= 0) {
+              if (replaceEmpty) {
+                nextChildren.splice(idx, 1, ...nodesToSplice);
+              } else {
+                nextChildren.splice(idx + 1, 0, ...nodesToSplice);
+              }
+            } else {
+              nextChildren.push(...nodesToSplice);
+            }
+
+            const tr = v.state.tr.replaceWith(
+              0,
+              v.state.doc.content.size,
+              Fragment.fromArray(nextChildren),
+            );
+            const focusBlock = focusTargetId ? findTopLevelBlockById(tr.doc, focusTargetId) : null;
+            if (focusBlock && focusBlock.node.isTextblock) {
+              tr.setSelection(
+                TextSelection.create(tr.doc, focusBlock.pos + focusBlock.node.nodeSize - 1),
+              );
+            }
+            v.dispatch(tr.scrollIntoView());
+            v.focus();
+          });
+
+          onToastRef.current(
+            translate(langRef.current, "editor.toast.templateInserted", { name: tpl.name }),
+            "success",
+          );
+        } catch (err) {
+          onToastRef.current(extractErrorMessage(err, langRef.current), "error");
+        }
+      },
+      [runImmediateStructuralAction],
+    );
+
     const popoverKeyHandlerRef = useRef<(e: KeyboardEvent) => boolean>(() => false);
     popoverKeyHandlerRef.current = (e: KeyboardEvent) => {
       const pop = popoverRef.current;
       if (!pop) return false;
       const count =
         pop.kind === "slash"
-          ? filteredSlash.length + filteredSlashTypes.length
+          ? filteredSlash.length + filteredSlashTemplates.length + filteredSlashTypes.length
           : pop.kind === "mention"
             ? mentionHits.length + inlineCreateTypes.length
             : pop.kind === "tag"
@@ -1707,8 +1875,14 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         if (pop.kind === "slash") {
           if (pop.index < filteredSlash.length) {
             void applySlashAction(pop, filteredSlash[pop.index].type);
+          } else if (pop.index < filteredSlash.length + filteredSlashTemplates.length) {
+            const tpl = filteredSlashTemplates[pop.index - filteredSlash.length];
+            if (tpl) void applySlashInsertTemplate(pop, tpl);
           } else {
-            const ot = filteredSlashTypes[pop.index - filteredSlash.length];
+            const ot =
+              filteredSlashTypes[
+                pop.index - filteredSlash.length - filteredSlashTemplates.length
+              ];
             if (ot) void applyQuickCreate(pop, ot);
           }
         } else if (pop.kind === "mention") {
@@ -3012,6 +3186,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             <ScopedImageBlock
               key={entry.key}
               spaceId={spaceId}
+              ownerKind={ownerKind}
               objectId={objectId}
               mediaId={mediaId}
               summary={localAssetMap[mediaId] ?? null}
@@ -3039,7 +3214,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             <FileAttachmentCard
               key={entry.key}
               spaceId={spaceId}
-              ownerKind="object"
+              ownerKind={ownerKind}
               ownerId={objectId}
               assetId={assetId}
               summary={localAssetMap[assetId] ?? null}
@@ -3553,12 +3728,58 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
                     </>
                   )}
 
-                  {filteredSlashTypes.length > 0 && (
+                  {filteredSlashTemplates.length > 0 && (
                     <>
                       {filteredSlash.length > 0 && <div className="popover-sep" />}
+                      <div className="popover-heading">{t("editor.popover.insertTemplate")}</div>
+                      {filteredSlashTemplates.map((tpl, ti) => {
+                        const flatIdx = filteredSlash.length + ti;
+                        const ot = objectTypes.find((x) => x.id === tpl.typeId);
+                        const badgeColor = tpl.coverColor || ot?.color || "#6366F1";
+                        return (
+                          <button
+                            key={tpl.id}
+                            className={`popover-item ${popover.index === flatIdx ? "active" : ""}`}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              void applySlashInsertTemplate(popover, tpl);
+                            }}
+                          >
+                            <span className="type-icon-pill" style={getTypeBadgeStyle(badgeColor)}>
+                              <StudioIcon name={tpl.icon || ot?.icon || "sparkles"} size={12} color={badgeColor} />
+                            </span>
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ fontWeight: 500 }}>{tpl.name}</div>
+                              <div
+                                style={{
+                                  fontSize: 11,
+                                  color: "var(--text-muted)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {tpl.description ||
+                                  t("editor.popover.insertTemplateDesc", {
+                                    type: ot ? typeName(ot) : "",
+                                  })}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
+
+                  {filteredSlashTypes.length > 0 && (
+                    <>
+                      {(filteredSlash.length > 0 || filteredSlashTemplates.length > 0) && (
+                        <div className="popover-sep" />
+                      )}
                       <div className="popover-heading">{t("editor.popover.createObject")}</div>
                       {filteredSlashTypes.map((ot, oi) => {
-                        const flatIdx = filteredSlash.length + oi;
+                        const flatIdx =
+                          filteredSlash.length + filteredSlashTemplates.length + oi;
                         return (
                           <button
                             key={ot.id}
@@ -3585,11 +3806,13 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
                     </>
                   )}
 
-                  {filteredSlash.length === 0 && filteredSlashTypes.length === 0 && (
-                    <div style={{ padding: 10, fontSize: 12.5, color: "var(--text-muted)" }}>
-                      {t("editor.popover.noMatchingCmd")}
-                    </div>
-                  )}
+                  {filteredSlash.length === 0 &&
+                    filteredSlashTemplates.length === 0 &&
+                    filteredSlashTypes.length === 0 && (
+                      <div style={{ padding: 10, fontSize: 12.5, color: "var(--text-muted)" }}>
+                        {t("editor.popover.noMatchingCmd")}
+                      </div>
+                    )}
                 </>
               )}
 

@@ -662,6 +662,7 @@ export const FileAttachmentCard: React.FC<FileAttachmentCardProps> = React.memo(
  */
 export const ScopedImageBlock: React.FC<{
   spaceId: string;
+  ownerKind?: "object" | "template";
   objectId: string;
   mediaId: string;
   summary?: FileAssetSummary | null;
@@ -672,6 +673,7 @@ export const ScopedImageBlock: React.FC<{
   onToast: (msg: string, kind?: "info" | "success" | "error") => void;
 }> = React.memo(({
   spaceId,
+  ownerKind = "object",
   objectId,
   mediaId,
   summary,
@@ -683,8 +685,8 @@ export const ScopedImageBlock: React.FC<{
 }) => {
   const { lang, t } = useI18n();
   const scope = useMemo<AssetOwnerScope>(
-    () => ({ spaceId, ownerKind: "object", ownerId: objectId, assetId: mediaId }),
-    [spaceId, objectId, mediaId],
+    () => ({ spaceId, ownerKind, ownerId: objectId, assetId: mediaId }),
+    [spaceId, ownerKind, objectId, mediaId],
   );
   const [asset, setAsset] = useState<CachedMediaAsset | null>(
     () => getCachedScopedImage(scope, "view2048") ?? getCachedImageAsset(mediaId) ?? null,

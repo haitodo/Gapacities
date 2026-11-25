@@ -27,7 +27,7 @@ use super::search::{
 };
 use super::Database;
 
-fn remap_props_assets(props: &mut Value, remap: &HashMap<String, String>) {
+pub(super) fn remap_props_assets(props: &mut Value, remap: &HashMap<String, String>) {
     if remap.is_empty() {
         return;
     }
@@ -42,7 +42,7 @@ fn remap_props_assets(props: &mut Value, remap: &HashMap<String, String>) {
     }
 }
 
-fn collect_props_asset_ids(props: &Value, out: &mut HashSet<String>) {
+pub(super) fn collect_props_asset_ids(props: &Value, out: &mut HashSet<String>) {
     if let Some(map) = props.as_object() {
         for key in ["primaryAssetId", "faviconAssetId", "assetId", "mediaId"] {
             if let Some(id) = map
@@ -77,6 +77,23 @@ impl Database {
         self.create_object_with_confidential(input, false, dek)
     }
 
+    pub fn create_object_with_options(
+        &mut self,
+        input: CreateObjectInput,
+        is_confidential: bool,
+        skip_default_template: bool,
+        dek: Option<&[u8; 32]>,
+    ) -> AppResult<ObjectDetail> {
+        let id = self.create_object_id_with_options(
+            input,
+            is_confidential,
+            skip_default_template,
+            false,
+            dek,
+        )?;
+        self.get_object_detail(&id, dek)
+    }
+
     /// Lightweight object creation returning only the generated ID (skips `get_object_detail` readback).
     /// Uses a savepoint so callers (e.g., bulk imports & workspace seed) can batch inside an outer transaction.
     pub fn create_object_id_with_confidential(
@@ -85,6 +102,86 @@ impl Database {
         is_confidential: bool,
         dek: Option<&[u8; 32]>,
     ) -> AppResult<String> {
+        self.create_object_id_with_options(input, is_confidential, false, false, dek)
+    }
+
+    pub(super) fn create_object_id_with_options(
+        &mut self,
+        mut input: CreateObjectInput,
+        is_confidential: bool,
+        skip_default_template: bool,
+        mut initial_wide_mode: bool,
+        dek: Option<&[u8; 32]>,
+    ) -> AppResult<String> {
+        // Auto-apply the Object Type's Default Template when creating a fresh blank object
+        // (`initial_blocks == None && properties == None && daily_date == None && !skip_default_template`).
+        if !skip_default_template
+            && input.initial_blocks.is_none()
+            && input.properties.is_none()
+            && input.daily_date.is_none()
+            && let Some(default_tid) = self.resolve_effective_default_template_id(
+                &input.space_id,
+                &input.type_id,
+                None,
+            )?
+            && let Ok(tpl) = self.get_template(&default_tid)
+        {
+            let lang = self.active_language_code();
+            let ctx = super::templates::TemplateVarContext::for_today(lang);
+
+            let input_is_untitled = {
+                let t = input.title.trim();
+                t.is_empty() || t.eq_ignore_ascii_case("untitled") || t == "無題"
+            };
+            if input_is_untitled && !tpl.default_title.trim().is_empty() {
+                input.title =
+                    super::templates::resolve_template_variables(tpl.default_title.trim(), &ctx);
+            } else if input.title.contains('{') {
+                input.title = super::templates::resolve_template_variables(&input.title, &ctx);
+            }
+            if input.subtitle.as_deref().unwrap_or("").is_empty() && !tpl.subtitle.is_empty() {
+                input.subtitle = Some(super::templates::resolve_template_variables(
+                    &tpl.subtitle,
+                    &ctx,
+                ));
+            }
+            if input.icon.is_none() && !tpl.icon.trim().is_empty() {
+                input.icon = Some(tpl.icon);
+            }
+            if input.cover_color.is_none() && tpl.cover_color.is_some() {
+                input.cover_color = tpl.cover_color;
+            }
+            let mut tpl_cover_media = tpl.cover_media_id;
+            let mut tpl_props = super::templates::resolve_template_properties(&tpl.properties, &ctx);
+            let mut tpl_blocks = super::templates::resolve_template_blocks(&tpl.blocks, &ctx);
+            if is_confidential {
+                if dek.is_none() {
+                    return Err(AppError::VaultLocked);
+                }
+                self.remap_template_assets_for_confidential(
+                    &input.space_id,
+                    &mut tpl_cover_media,
+                    &mut tpl_props,
+                    &mut tpl_blocks,
+                )?;
+            }
+            if input.cover_media_id.is_none() && tpl_cover_media.is_some() {
+                input.cover_media_id = tpl_cover_media;
+            }
+            initial_wide_mode = tpl.wide_mode;
+            input.properties = Some(tpl_props);
+            if input.tag_ids.is_none() {
+                input.tag_ids = Some(self.filter_existing_tag_ids(&input.space_id, &tpl.tag_ids)?);
+            }
+            if input.collection_ids.is_none() {
+                input.collection_ids =
+                    Some(self.filter_existing_collection_ids(&input.space_id, &tpl.collection_ids)?);
+            }
+            if !tpl_blocks.is_empty() {
+                input.initial_blocks = Some(tpl_blocks);
+            }
+        }
+
         let title = if input.title.trim().is_empty() {
             "Untitled".to_string()
         } else {
@@ -169,7 +266,7 @@ impl Database {
             "INSERT INTO objects
              (id, space_id, type_id, title, subtitle, icon, cover_color, cover_media_id, wide_mode, daily_date,
               properties_json, prop_hlcs_json, excerpt, pinned, is_confidential, word_count, revision, hlc, created_day, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?12, 0, ?13, ?14, 1, ?15, ?16, ?17, ?18)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, 1, ?16, ?17, ?18, ?19)",
         )?
         .execute(params![
             id,
@@ -180,6 +277,7 @@ impl Database {
             input.icon,
             cover_color,
             input.cover_media_id,
+            if initial_wide_mode { 1 } else { 0 },
             input.daily_date,
             stored_props,
             prop_hlcs_str,

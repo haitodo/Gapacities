@@ -23,10 +23,17 @@ import {
   Search,
   Settings,
   Settings2,
+  Sparkles,
   Sun,
   Trash2,
 } from "lucide-react";
-import type { AppRoute, ObjectType, SpaceBootstrap, Tag } from "../types/models";
+import type {
+  AppRoute,
+  ObjectTemplateSummary,
+  ObjectType,
+  SpaceBootstrap,
+  Tag,
+} from "../types/models";
 import { useI18n } from "../i18n";
 import { StudioIcon } from "./Icon";
 import type { SettingsSection } from "./SettingsModal";
@@ -45,6 +52,10 @@ interface LeftSidebarProps {
   onSwitchSpace: (spaceId: string) => void;
   onOpenNewSpace: () => void;
   onQuickCreateType: (objectType: ObjectType) => void;
+  onQuickCreateBlankType?: (objectType: ObjectType) => void;
+  onCreateFromTemplate?: (template: ObjectTemplateSummary) => void;
+  onOpenTemplateEditor?: (templateId: string) => void;
+  onCreateTemplateForType?: (objectType: ObjectType) => void;
   onOpenAddWeblink: (initialUrl?: string) => void;
   onOpenCommandPalette: () => void;
   onJumpToday: () => void;
@@ -70,6 +81,10 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
   onSwitchSpace,
   onOpenNewSpace,
   onQuickCreateType,
+  onQuickCreateBlankType,
+  onCreateFromTemplate,
+  onOpenTemplateEditor,
+  onCreateTemplateForType,
   onOpenAddWeblink,
   onOpenCommandPalette,
   onJumpToday,
@@ -150,6 +165,23 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
   const activeMenuType = typeMenu
     ? bootstrap.objectTypes.find((t) => t.id === typeMenu.typeId) || null
     : null;
+  const activeMenuTemplates = activeMenuType
+    ? (bootstrap.templates || []).filter((tpl) => tpl.typeId === activeMenuType.id)
+    : [];
+  const filteredNewTemplates = newMenuQuery.trim()
+    ? (bootstrap.templates || [])
+        .filter((tpl) => {
+          const ot = bootstrap.objectTypes.find((x) => x.id === tpl.typeId);
+          if (ot?.slug === "daily_note") return false;
+          const q = newMenuQuery.trim().toLowerCase();
+          return (
+            tpl.name.toLowerCase().includes(q) ||
+            tpl.description.toLowerCase().includes(q) ||
+            (ot ? typeName(ot).toLowerCase().includes(q) : false)
+          );
+        })
+        .slice(0, 5)
+    : [];
 
   return (
     <aside className="left-sidebar" style={width ? { width } : undefined}>
@@ -345,10 +377,38 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
                     </button>
                   ))}
 
-                  {filteredNewTypes.length === 0 && (
+                  {filteredNewTypes.length === 0 && filteredNewTemplates.length === 0 && (
                     <div style={{ padding: "8px 10px", fontSize: 12, color: "var(--text-muted)" }}>
                       {t("sidebar.noMatchingType")}
                     </div>
+                  )}
+
+                  {filteredNewTemplates.length > 0 && onCreateFromTemplate && (
+                    <>
+                      <div className="popover-sep" />
+                      <div className="popover-heading">{t("sidebar.typeMenu.fromTemplate")}</div>
+                      {filteredNewTemplates.map((tpl) => {
+                        const ot = bootstrap.objectTypes.find((x) => x.id === tpl.typeId);
+                        const col = tpl.coverColor || ot?.color || "#6366F1";
+                        return (
+                          <button
+                            key={tpl.id}
+                            className="popover-item"
+                            onClick={() => {
+                              setNewMenuOpen(false);
+                              onCreateFromTemplate(tpl);
+                            }}
+                          >
+                            <span className="type-icon-pill" style={getTypeBadgeStyle(col)}>
+                              <StudioIcon name={tpl.icon || ot?.icon || "sparkles"} size={12.5} color={col} />
+                            </span>
+                            <span className="nav-item-label" style={{ fontWeight: 480 }}>
+                              {tpl.name}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </>
                   )}
 
                   <div className="popover-sep" />
@@ -677,6 +737,92 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
                     : t("sidebar.newItem", { name: typeName(activeMenuType) })}
               </span>
             </button>
+            {activeMenuType.defaultTemplateId &&
+              onQuickCreateBlankType &&
+              activeMenuType.slug !== "daily_note" &&
+              activeMenuType.slug !== "weblink" &&
+              activeMenuType.slug !== "file" && (
+                <button
+                  className="popover-item"
+                  onClick={() => {
+                    const target = activeMenuType;
+                    setTypeMenu(null);
+                    onQuickCreateBlankType(target);
+                  }}
+                >
+                  <Plus size={14} style={{ color: "var(--text-muted)" }} />
+                  <span>{t("sidebar.typeMenu.newBlank", { name: typeName(activeMenuType) })}</span>
+                </button>
+              )}
+            {activeMenuTemplates.length > 0 && (
+              <>
+                <div className="popover-sep" />
+                <div className="popover-heading">{t("sidebar.typeMenu.fromTemplate")}</div>
+                {activeMenuTemplates.map((tpl) => {
+                  const col = tpl.coverColor || activeMenuType.color;
+                  return (
+                    <div key={tpl.id} style={{ display: "flex", alignItems: "center", gap: 2 }}>
+                      <button
+                        className="popover-item"
+                        style={{ flex: 1, minWidth: 0 }}
+                        onClick={() => {
+                          setTypeMenu(null);
+                          if (activeMenuType.slug === "daily_note") {
+                            onOpenTemplateEditor?.(tpl.id);
+                          } else {
+                            onCreateFromTemplate?.(tpl);
+                          }
+                        }}
+                      >
+                        <StudioIcon name={tpl.icon || activeMenuType.icon} size={13} color={col} />
+                        <span
+                          style={{
+                            flex: 1,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {tpl.name}
+                        </span>
+                        {activeMenuType.defaultTemplateId === tpl.id && (
+                          <span style={{ fontSize: 10.5, color: "var(--warning)" }}>★</span>
+                        )}
+                      </button>
+                      {onOpenTemplateEditor && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          style={{ width: 22, height: 22 }}
+                          title={t("db.editTemplateTooltip")}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setTypeMenu(null);
+                            onOpenTemplateEditor(tpl.id);
+                          }}
+                        >
+                          <Sparkles size={11.5} />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </>
+            )}
+            {onCreateTemplateForType && activeMenuType.slug !== "weblink" && (
+              <button
+                className="popover-item"
+                onClick={() => {
+                  const target = activeMenuType;
+                  setTypeMenu(null);
+                  onCreateTemplateForType(target);
+                }}
+              >
+                <Sparkles size={13.5} style={{ color: "var(--accent)" }} />
+                <span>{t("sidebar.typeMenu.newTemplate")}</span>
+              </button>
+            )}
+            <div className="popover-sep" />
             <button
               className="popover-item"
               onClick={() => {

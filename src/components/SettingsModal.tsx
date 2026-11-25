@@ -23,6 +23,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Star,
   Tag as TagIcon,
   Trash2,
   Type,
@@ -91,6 +92,7 @@ interface SettingsModalProps {
   onSecurityUpdated: (s: SecurityStatus) => void;
   onVaultRestored: () => void;
   onOpenTagsView?: () => void;
+  onOpenTemplateEditor?: (templateId: string) => void;
   onClose: () => void;
   onToast: (msg: string, kind?: "info" | "success" | "error") => void;
 }
@@ -123,6 +125,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSecurityUpdated,
   onVaultRestored,
   onOpenTagsView,
+  onOpenTemplateEditor,
   onClose,
   onToast,
 }) => {
@@ -618,7 +621,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         {
           id: "object_types",
           label: t("settings.nav.objectTypes"),
-          keywords: "schema properties layout page weblink オブジェクト 設定",
+          keywords: "schema properties layout page weblink template templates オブジェクト 設定 テンプレート ひな形",
           icon: <Layers size={14} />,
         },
         {
@@ -1793,6 +1796,332 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <Plus size={13} /> {t("settings.types.addProperty")}
                   </button>
                 </div>
+
+                {/* Templates Management Section (Capacities Object Type -> Templates) */}
+                {editingType && (
+                  <div className="settings-section">
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 4 }}>
+                      <div>
+                        <div style={{ fontWeight: 650, fontSize: 14 }}>
+                          {t("settings.templates.heading")}
+                        </div>
+                        <div style={{ fontSize: 12.5, color: "var(--text-muted)", marginTop: 2 }}>
+                          {t("settings.templates.desc", { name: typeName(editingType) })}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={busy}
+                        onClick={async () => {
+                          setBusy(true);
+                          try {
+                            const created = await api.upsertTemplate({
+                              spaceId: bootstrap.activeSpace.id,
+                              typeId: editingType.id,
+                              name: t("template.studio.newDefaultName", {
+                                type: typeName(editingType),
+                              }),
+                              description: "",
+                              icon: otIcon || editingType.icon,
+                              defaultTitle: "",
+                              subtitle: "",
+                              coverColor: otColor || editingType.color,
+                              wideMode: otUiCfg.defaultWideLayout,
+                              properties: {},
+                              blocks: [{ blockType: "paragraph", content: "", props: {} }],
+                            });
+                            onBootstrapRefresh();
+                            if (onOpenTemplateEditor) {
+                              onClose();
+                              onOpenTemplateEditor(created.id);
+                            }
+                          } catch (err) {
+                            onToast(extractErrorMessage(err, lang), "error");
+                          } finally {
+                            setBusy(false);
+                          }
+                        }}
+                      >
+                        <Plus size={13} /> {t("settings.templates.newBtn")}
+                      </button>
+                    </div>
+
+                    {(() => {
+                      const typeTemplates = (bootstrap.templates || []).filter(
+                        (tpl) => tpl.typeId === editingType.id,
+                      );
+                      return (
+                        <>
+                          {typeTemplates.length === 0 ? (
+                            <div
+                              style={{
+                                padding: "14px 16px",
+                                borderRadius: "var(--radius-md)",
+                                border: "1px dashed var(--border-el)",
+                                background: "var(--bg-canvas-subtle)",
+                                fontSize: 12.5,
+                                color: "var(--text-muted)",
+                                marginTop: 8,
+                              }}
+                            >
+                              {t("settings.templates.empty", { name: typeName(editingType) })}
+                            </div>
+                          ) : (
+                            <div className="settings-template-list">
+                              {typeTemplates.map((tpl) => {
+                                const isDef = editingType.defaultTemplateId === tpl.id;
+                                const badgeCol = tpl.coverColor || editingType.color;
+                                return (
+                                  <div key={tpl.id} className="settings-template-row">
+                                    <span
+                                      className="type-icon-pill"
+                                      style={{ ...getTypeBadgeStyle(badgeCol), width: 26, height: 26 }}
+                                    >
+                                      <StudioIcon
+                                        name={tpl.icon || editingType.icon}
+                                        size={13}
+                                        color={badgeCol}
+                                      />
+                                    </span>
+                                    <div style={{ flex: 1, minWidth: 0 }}>
+                                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                        <span style={{ fontWeight: 600, fontSize: 13 }}>{tpl.name}</span>
+                                        {isDef && (
+                                          <span
+                                            className="badge-pill"
+                                            style={{
+                                              background: "var(--warning-soft)",
+                                              color: "var(--warning)",
+                                            }}
+                                          >
+                                            ★ {t("template.studio.defaultBadge")}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div
+                                        style={{
+                                          fontSize: 11.5,
+                                          color: "var(--text-muted)",
+                                          overflow: "hidden",
+                                          textOverflow: "ellipsis",
+                                          whiteSpace: "nowrap",
+                                        }}
+                                      >
+                                        {tpl.description ||
+                                          t("object.history.blocksCount", { count: tpl.blockCount })}
+                                      </div>
+                                    </div>
+
+                                    <button
+                                      type="button"
+                                      className={`icon-btn ${isDef ? "active" : ""}`}
+                                      title={t("settings.templates.defaultStarTip")}
+                                      onClick={async () => {
+                                        try {
+                                          const nextDef = isDef ? null : tpl.id;
+                                          await api.setDefaultTemplate(
+                                            bootstrap.activeSpace.id,
+                                            editingType.id,
+                                            nextDef,
+                                          );
+                                          onBootstrapRefresh();
+                                          onToast(
+                                            nextDef
+                                              ? t("template.studio.toast.defaultSet", {
+                                                  name: tpl.name,
+                                                  type: typeName(editingType),
+                                                })
+                                              : t("template.studio.toast.defaultCleared", {
+                                                  type: typeName(editingType),
+                                                }),
+                                            "success",
+                                          );
+                                        } catch (err) {
+                                          onToast(extractErrorMessage(err, lang), "error");
+                                        }
+                                      }}
+                                    >
+                                      <Star
+                                        size={14}
+                                        fill={isDef ? "var(--warning)" : "none"}
+                                        style={{ color: isDef ? "var(--warning)" : undefined }}
+                                      />
+                                    </button>
+
+                                    {onOpenTemplateEditor && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-sm"
+                                        onClick={() => {
+                                          onClose();
+                                          onOpenTemplateEditor(tpl.id);
+                                        }}
+                                      >
+                                        <Sparkles size={12} /> {t("settings.templates.editStudio")}
+                                      </button>
+                                    )}
+
+                                    <button
+                                      type="button"
+                                      className="icon-btn"
+                                      title={t("template.studio.duplicateBtn")}
+                                      onClick={async () => {
+                                        try {
+                                          const copy = await api.duplicateTemplate(tpl.id);
+                                          onBootstrapRefresh();
+                                          onToast(
+                                            t("template.studio.toast.duplicated", { name: copy.name }),
+                                            "success",
+                                          );
+                                        } catch (err) {
+                                          onToast(extractErrorMessage(err, lang), "error");
+                                        }
+                                      }}
+                                    >
+                                      <Copy size={13} />
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      className="icon-btn"
+                                      title={t("template.studio.deleteBtn")}
+                                      onClick={async () => {
+                                        if (
+                                          !window.confirm(
+                                            t("template.studio.deleteConfirm", { name: tpl.name }),
+                                          )
+                                        ) {
+                                          return;
+                                        }
+                                        try {
+                                          await api.deleteTemplate(tpl.id);
+                                          onBootstrapRefresh();
+                                          onToast(
+                                            t("db.toast.deletedTemplate", { name: tpl.name }),
+                                            "info",
+                                          );
+                                        } catch (err) {
+                                          onToast(extractErrorMessage(err, lang), "error");
+                                        }
+                                      }}
+                                    >
+                                      <Trash2 size={13} />
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {editingType.slug === "daily_note" && typeTemplates.length > 0 && (
+                            <div
+                              style={{
+                                marginTop: 12,
+                                padding: "12px 14px",
+                                borderRadius: "var(--radius-md)",
+                                border: "1px solid var(--border-base)",
+                                background: "var(--bg-front)",
+                              }}
+                            >
+                              <div style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 8 }}>
+                                {t("settings.templates.dailyHeading")}
+                              </div>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 10,
+                                  marginBottom: 8,
+                                }}
+                              >
+                                <div>
+                                  <div style={{ fontSize: 12.5 }}>
+                                    {t("settings.templates.dailyAutoApplyLabel")}
+                                  </div>
+                                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
+                                    {t("settings.templates.dailyAutoApplyHint")}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  className={`toggle-switch ${otUiCfg.autoApplyDailyTemplate ? "on" : ""}`}
+                                  onClick={() => {
+                                    const nextCfg: ObjectTypeUiConfig = {
+                                      ...otUiCfg,
+                                      autoApplyDailyTemplate: !otUiCfg.autoApplyDailyTemplate,
+                                    };
+                                    setOtUiCfg(nextCfg);
+                                    saveObjectTypeUiConfig(editingType.id, nextCfg, editingType.slug);
+                                    void api
+                                      .updateObjectTypeUiConfig(
+                                        editingType.id,
+                                        nextCfg as unknown as Record<string, unknown>,
+                                      )
+                                      .then(() => {
+                                        onTypeUiConfigChanged();
+                                        onBootstrapRefresh();
+                                      });
+                                  }}
+                                />
+                              </div>
+
+                              <div className="weekday-template-grid">
+                                {(["0", "1", "2", "3", "4", "5", "6"] as const).map((wd) => {
+                                  const selectedTid = otUiCfg.weekdayTemplateIds?.[wd] || "";
+                                  return (
+                                    <div key={wd} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                                      <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-muted)" }}>
+                                        {t(`settings.templates.weekday.${wd}` as const)}
+                                      </span>
+                                      <select
+                                        className="form-input"
+                                        style={{ height: 28, fontSize: 11.5, padding: "0 6px" }}
+                                        value={selectedTid}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          const nextWk = { ...(otUiCfg.weekdayTemplateIds || {}) };
+                                          if (val) {
+                                            nextWk[wd] = val;
+                                          } else {
+                                            delete nextWk[wd];
+                                          }
+                                          const nextCfg: ObjectTypeUiConfig = {
+                                            ...otUiCfg,
+                                            weekdayTemplateIds: nextWk,
+                                          };
+                                          setOtUiCfg(nextCfg);
+                                          saveObjectTypeUiConfig(editingType.id, nextCfg, editingType.slug);
+                                          void api
+                                            .updateObjectTypeUiConfig(
+                                              editingType.id,
+                                              nextCfg as unknown as Record<string, unknown>,
+                                            )
+                                            .then(() => {
+                                              onTypeUiConfigChanged();
+                                              onBootstrapRefresh();
+                                            });
+                                        }}
+                                      >
+                                        <option value="">{t("settings.templates.weekdayFallback")}</option>
+                                        {typeTemplates.map((tpl) => (
+                                          <option key={tpl.id} value={tpl.id}>
+                                            {tpl.name}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
+                  </div>
+                )}
 
                 {/* Configuration Accordions (Exact Capacities "Page" & "Card view and linking"!) */}
                 <div className="settings-section">

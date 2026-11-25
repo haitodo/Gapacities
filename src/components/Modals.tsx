@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Globe, Plus, X } from "lucide-react";
 import { api, extractErrorMessage } from "../api/client";
-import type { ObjectTemplate, ObjectType, SpaceBootstrap } from "../types/models";
+import type { ObjectType, SpaceBootstrap } from "../types/models";
 import { useI18n } from "../i18n";
 import { CURATED_COLORS, StudioIcon } from "./Icon";
 import { looksLikeUrl } from "../utils/url";
@@ -37,28 +37,26 @@ export const QuickCreateModal: React.FC<{
   );
   const [title, setTitle] = useState("");
   const [creating, setCreating] = useState(false);
-  const [templates, setTemplates] = useState<ObjectTemplate[]>([]);
-  const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
 
   const selectedType = creatable.find((t) => t.id === typeId);
+  const templates = useMemo(
+    () => (bootstrap.templates || []).filter((tpl) => tpl.typeId === typeId),
+    [bootstrap.templates, typeId],
+  );
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(
+    () => selectedType?.defaultTemplateId || "",
+  );
   const isUrl = looksLikeUrl(title);
 
   useEffect(() => {
     if (!typeId) return;
-    let alive = true;
-    setSelectedTemplateId("");
-    api
-      .listTemplates(bootstrap.activeSpace.id, typeId)
-      .then((list) => {
-        if (alive) setTemplates(list);
-      })
-      .catch(() => {
-        if (alive) setTemplates([]);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [bootstrap.activeSpace.id, typeId]);
+    const ot = creatable.find((x) => x.id === typeId);
+    const defId = ot?.defaultTemplateId || "";
+    const hasDef = Boolean(
+      defId && (bootstrap.templates || []).some((tpl) => tpl.typeId === typeId && tpl.id === defId),
+    );
+    setSelectedTemplateId(hasDef ? defId : "");
+  }, [typeId, bootstrap.templates]);
 
   // If user clicks Weblink pill, jump directly to the rich Add Weblink dialog!
   const handleSelectType = (ot: ObjectType) => {
@@ -80,11 +78,14 @@ export const QuickCreateModal: React.FC<{
     try {
       const detail = selectedTemplateId
         ? await api.createObjectFromTemplate(selectedTemplateId, title.trim() || null)
-        : await api.createObject({
-            spaceId: bootstrap.activeSpace.id,
-            typeId,
-            title: title.trim() || t("common.untitled"),
-          });
+        : await api.createObject(
+            {
+              spaceId: bootstrap.activeSpace.id,
+              typeId,
+              title: title.trim() || t("common.untitled"),
+            },
+            { skipDefaultTemplate: true },
+          );
       onCreated(detail.object.id);
       onClose();
     } catch (err) {
@@ -158,16 +159,19 @@ export const QuickCreateModal: React.FC<{
 
           {templates.length > 0 && !isUrl && (
             <div className="form-field" style={{ marginBottom: 12 }}>
-              <label>{t("modal.quickCreate.template")}</label>
+              <label>{t("modal.quickCreate.templateLabel")}</label>
               <select
                 className="form-input"
                 value={selectedTemplateId}
                 onChange={(e) => setSelectedTemplateId(e.target.value)}
               >
-                <option value="">{t("modal.quickCreate.blankObject")}</option>
+                <option value="">{t("modal.quickCreate.blankOption")}</option>
                 {templates.map((tpl) => (
                   <option key={tpl.id} value={tpl.id}>
                     {tpl.name}
+                    {selectedType?.defaultTemplateId === tpl.id
+                      ? ` ${t("modal.quickCreate.defaultSuffix")}`
+                      : ""}
                   </option>
                 ))}
               </select>

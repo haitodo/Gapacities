@@ -8,6 +8,7 @@ import type {
   CalendarDayDetail,
   CalendarDaySummary,
   Collection,
+  ExpandTemplateBlocksResult,
   ExportFileOutcome,
   FileAssetSummary,
   GraphPayload,
@@ -136,6 +137,7 @@ export const api = {
     layout: PageLayout;
     propertiesSchema: PropertyDefinition[];
     uiConfig?: Record<string, unknown> | null;
+    defaultTemplateId?: string | null;
   }) => invoke<ObjectType>("upsert_object_type", { input }),
   deleteObjectType: (spaceId: string, typeId: string) =>
     invoke<void>("delete_object_type", { spaceId, typeId }),
@@ -159,20 +161,27 @@ export const api = {
   getObjectDetail: (objectId: string) =>
     invoke<ObjectDetail>("get_object_detail", { objectId }),
 
-  createObject: (input: {
-    spaceId: string;
-    typeId: string;
-    title: string;
-    subtitle?: string;
-    icon?: string;
-    coverColor?: string;
-    coverMediaId?: string;
-    dailyDate?: string;
-    properties?: Record<string, unknown>;
-    tagIds?: string[];
-    collectionIds?: string[];
-    initialBlocks?: BlockInput[];
-  }) => invoke<ObjectDetail>("create_object", { input }),
+  createObject: (
+    input: {
+      spaceId: string;
+      typeId: string;
+      title: string;
+      subtitle?: string;
+      icon?: string;
+      coverColor?: string;
+      coverMediaId?: string;
+      dailyDate?: string;
+      properties?: Record<string, unknown>;
+      tagIds?: string[];
+      collectionIds?: string[];
+      initialBlocks?: BlockInput[];
+    },
+    options?: { skipDefaultTemplate?: boolean },
+  ) =>
+    invoke<ObjectDetail>("create_object", {
+      input,
+      skipDefaultTemplate: options?.skipDefaultTemplate ?? null,
+    }),
 
   updateObjectMeta: (input: {
     id: string;
@@ -216,6 +225,8 @@ export const api = {
     invoke<void>("dismiss_conflict_revisions", { objectId }),
   listTemplates: (spaceId: string, typeId?: string | null) =>
     invoke<ObjectTemplate[]>("list_templates", { spaceId, typeId: typeId ?? null }),
+  getTemplate: (templateId: string) =>
+    invoke<ObjectTemplate>("get_template", { templateId }),
   upsertTemplate: (input: {
     id?: string | null;
     spaceId: string;
@@ -225,15 +236,53 @@ export const api = {
     icon: string;
     defaultTitle: string;
     subtitle: string;
+    coverColor?: string | null;
+    coverMediaId?: string | null;
+    wideMode?: boolean;
     properties: Record<string, unknown>;
+    tagIds?: string[];
+    collectionIds?: string[];
     blocks: BlockInput[];
+    sortOrder?: number;
+    setAsDefault?: boolean;
   }) => invoke<ObjectTemplate>("upsert_template", { input }),
+  duplicateTemplate: (templateId: string) =>
+    invoke<ObjectTemplate>("duplicate_template", { templateId }),
+  setDefaultTemplate: (spaceId: string, typeId: string, templateId: string | null) =>
+    invoke<ObjectType>("set_default_template", { spaceId, typeId, templateId }),
   deleteTemplate: (templateId: string) =>
     invoke<void>("delete_template", { templateId }),
-  createObjectFromTemplate: (templateId: string, titleOverride?: string | null) =>
+  saveObjectAsTemplate: (input: {
+    objectId: string;
+    name: string;
+    description: string;
+    defaultTitle?: string | null;
+    includeProperties: boolean;
+    includeTags: boolean;
+    includeCollections: boolean;
+    includeCover: boolean;
+    setAsDefault: boolean;
+    allowDeclassifyConfidential: boolean;
+  }) => invoke<ObjectTemplate>("save_object_as_template", { input }),
+  createObjectFromTemplate: (
+    templateId: string,
+    titleOverride?: string | null,
+    dailyDate?: string | null,
+  ) =>
     invoke<ObjectDetail>("create_object_from_template", {
       templateId,
       titleOverride: titleOverride ?? null,
+      dailyDate: dailyDate ?? null,
+    }),
+  applyTemplateToObject: (input: {
+    objectId: string;
+    templateId: string;
+    mode?: "auto" | "replace" | "append" | null;
+  }) => invoke<ObjectDetail>("apply_template_to_object", { input }),
+  expandTemplateForEditor: (templateId: string, objectId?: string | null) =>
+    invoke<ExpandTemplateBlocksResult>("expand_template_for_editor", {
+      objectId: objectId ?? null,
+      templateId,
     }),
 
   // Search

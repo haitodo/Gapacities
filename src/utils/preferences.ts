@@ -79,6 +79,8 @@ export interface ObjectTypeUiConfig {
   cardShowProperties: boolean;
   cardShowExcerpt: boolean;
   cardSize: "sm" | "md" | "lg";
+  autoApplyDailyTemplate?: boolean;
+  weekdayTemplateIds?: Record<string, string>;
 }
 
 export const DEFAULT_EDITOR_PREFS: EditorPreferences = {
@@ -98,6 +100,8 @@ export const DEFAULT_TYPE_UI_CONFIG: ObjectTypeUiConfig = {
   cardShowProperties: true,
   cardShowExcerpt: true,
   cardSize: "md",
+  autoApplyDailyTemplate: false,
+  weekdayTemplateIds: {},
 };
 
 const THEME_KEY = "gapacities_theme";

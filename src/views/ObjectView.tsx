@@ -35,6 +35,7 @@ import {
   Search,
   Settings2,
   SlidersHorizontal,
+  Sparkles,
   Star,
   Tag as TagIcon,
   Trash2,
@@ -49,6 +50,7 @@ import type {
   FileAssetSummary,
   ObjectDetail,
   ObjectRevision,
+  ObjectTemplateSummary,
   PageLayout,
   PropertyDefinition,
   SpaceBootstrap,
@@ -89,6 +91,7 @@ interface ObjectViewProps {
   onOpenObject: (objectId: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => void;
   onOpenType: (typeId: string) => void;
   onOpenTypeSettings?: (typeId: string) => void;
+  onOpenTemplateEditor?: (templateId: string) => void;
   onOpenTag: (tagId: string) => void;
   onOpenLocalGraph: (objectId: string) => void;
   onOpenInSidePanel: (objectId: string) => void;
@@ -212,6 +215,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   onOpenObject,
   onOpenType,
   onOpenTypeSettings,
+  onOpenTemplateEditor,
   onOpenTag,
   onOpenLocalGraph,
   onOpenInSidePanel,
@@ -233,6 +237,8 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     null | "tags" | "collections" | "settings" | "more" | `prop:${string}`
   >(null);
   const [changeTypeOpen, setChangeTypeOpen] = useState(false);
+  const [applyTplOpen, setApplyTplOpen] = useState(false);
+  const [editorRemountKey, setEditorRemountKey] = useState(0);
   const [tagSearch, setTagSearch] = useState("");
   const [colSearch, setColSearch] = useState("");
   const [showProperties, setShowProperties] = useState(true);
@@ -264,6 +270,12 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   const [saveTplOpen, setSaveTplOpen] = useState(false);
   const [tplName, setTplName] = useState("");
   const [tplDesc, setTplDesc] = useState("");
+  const [tplDefaultTitle, setTplDefaultTitle] = useState("");
+  const [tplIncludeProps, setTplIncludeProps] = useState(true);
+  const [tplIncludeTags, setTplIncludeTags] = useState(true);
+  const [tplIncludeCover, setTplIncludeCover] = useState(true);
+  const [tplSetAsDefault, setTplSetAsDefault] = useState(false);
+  const [tplConfirmDeclassify, setTplConfirmDeclassify] = useState(false);
 
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const subtitleInputRef = useRef<HTMLInputElement | null>(null);
@@ -494,6 +506,17 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     [updateMeta],
   );
 
+  const handleAttachTagsFromEditor = useCallback(
+    (tagIds: string[]) => {
+      const cur = detailRef.current?.object;
+      if (!cur || tagIds.length === 0) return;
+      const merged = Array.from(new Set([...cur.tagIds, ...tagIds]));
+      if (merged.length === cur.tagIds.length) return;
+      void updateMeta({ id: cur.id, tagIds: merged });
+    },
+    [updateMeta],
+  );
+
   const knownObjectsForEditor = useMemo(
     () => [
       ...(detail?.outgoingLinks ?? []),
@@ -671,32 +694,90 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     });
   };
 
-  const handleSaveAsTemplate = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitSaveTemplate = async (openInStudio: boolean) => {
     const cleanName = tplName.trim();
     if (!cleanName) return;
+    if (obj.isConfidential && !tplConfirmDeclassify) return;
     try {
-      await api.upsertTemplate({
-        spaceId: obj.spaceId,
-        typeId: obj.typeId,
+      await flushPendingMeta();
+      await editorRef.current?.flush();
+      const saved = await api.saveObjectAsTemplate({
+        objectId: obj.id,
         name: cleanName,
         description: tplDesc.trim(),
-        icon: obj.icon || obj.typeIcon,
-        defaultTitle: title || obj.title,
-        subtitle: subtitle || obj.subtitle,
-        properties: obj.properties || {},
-        blocks: detail.blocks.map((b) => ({
-          blockType: b.blockType,
-          content: b.content,
-          props: b.props || {},
-        })),
+        defaultTitle: tplDefaultTitle.trim() || null,
+        includeProperties: tplIncludeProps,
+        includeTags: tplIncludeTags,
+        includeCollections: tplIncludeTags,
+        includeCover: tplIncludeCover,
+        setAsDefault: tplSetAsDefault,
+        allowDeclassifyConfidential: tplConfirmDeclassify,
       });
       setSaveTplOpen(false);
       setTplName("");
       setTplDesc("");
+      setTplDefaultTitle("");
+      setTplConfirmDeclassify(false);
+      onBootstrapRefresh();
       onToast(t("object.toast.templateSaved", { name: cleanName }), "success");
+      if (openInStudio && onOpenTemplateEditor) {
+        onOpenTemplateEditor(saved.id);
+      }
     } catch (err) {
       onToast(extractErrorMessage(err, lang), "error");
+    }
+  };
+
+  const handleSaveAsTemplate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitSaveTemplate(false);
+  };
+
+  const typeTemplates = (bootstrap.templates || []).filter((tpl) => tpl.typeId === obj.typeId);
+  const isObjectEmpty =
+    detail.blocks.length === 0 ||
+    (detail.blocks.length === 1 &&
+      detail.blocks[0].blockType === "paragraph" &&
+      detail.blocks[0].content.trim() === "");
+
+  const handleApplyTemplate = async (
+    tpl: ObjectTemplateSummary,
+    mode: "auto" | "replace" | "append" = "auto",
+  ) => {
+    const targetId = obj.id;
+    const hadContentBefore = !isObjectEmpty;
+    try {
+      await flushPendingMeta();
+      await editorRef.current?.flush();
+      const updated = await api.applyTemplateToObject({
+        objectId: targetId,
+        templateId: tpl.id,
+        mode,
+      });
+      if (objectIdRef.current === targetId) {
+        detailRef.current = updated;
+        setDetail(updated);
+        setTitle(updated.object.title);
+        setSubtitle(updated.object.subtitle);
+        setPropDrafts({});
+        setEditorRemountKey((k) => k + 1);
+        setActivePopover(null);
+        setApplyTplOpen(false);
+        onDetailLoaded(updated);
+      }
+      notifyObjectUpdated(updated);
+      onBootstrapRefresh();
+      onToast(
+        t(
+          hadContentBefore
+            ? "object.toast.templateAppliedWithBackup"
+            : "object.toast.templateApplied",
+          { name: tpl.name },
+        ),
+        "success",
+      );
+    } catch (e) {
+      onToast(extractErrorMessage(e, lang), "error");
     }
   };
 
@@ -2012,17 +2093,21 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     <>
       {renderFileObjectHero()}
       <BlockEditor
+        key={`${obj.id}:${editorRemountKey}`}
         ref={editorRef}
         objectId={obj.id}
         spaceId={obj.spaceId}
+        currentTypeId={obj.typeId}
         initialBlocks={detail.blocks}
         assetRefs={detail.assetRefs}
         revision={obj.revision}
         objectTypes={bootstrap.objectTypes}
+        templates={bootstrap.templates}
         tags={bootstrap.tags}
         knownObjects={knownObjectsForEditor}
         editorPrefs={editorPrefs}
         onAttachTag={handleAttachTagFromEditor}
+        onAttachTags={handleAttachTagsFromEditor}
         onBootstrapRefresh={onBootstrapRefresh}
         onFocusTitle={handleFocusTitleFromEditor}
         onOpenAddWeblink={onOpenAddWeblink}
@@ -2031,6 +2116,40 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
         onOpenObject={onOpenObject}
         onToast={onToast}
       />
+      {isObjectEmpty && typeTemplates.length > 0 && (
+        <div className="template-starter-bar">
+          <span className="template-starter-label">
+            <Sparkles size={12.5} />
+            <span>{t("template.starter.label")}</span>
+          </span>
+          {typeTemplates.map((tpl) => {
+            const isDef = objType?.defaultTemplateId === tpl.id;
+            const col = tpl.coverColor || obj.typeColor;
+            return (
+              <button
+                key={tpl.id}
+                type="button"
+                className={`template-starter-chip ${isDef ? "recommended" : ""}`}
+                onClick={() => void handleApplyTemplate(tpl, "replace")}
+              >
+                <StudioIcon name={tpl.icon || obj.typeIcon} size={12.5} color={col} />
+                <span>{tpl.name}</span>
+                {isDef && <span style={{ fontSize: 10, color: "var(--warning)" }}>★</span>}
+              </button>
+            );
+          })}
+          {onOpenTypeSettings && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              style={{ height: 25, fontSize: 11.5 }}
+              onClick={() => onOpenTypeSettings(obj.typeId)}
+            >
+              <Settings2 size={12} /> {t("template.starter.manage")}
+            </button>
+          )}
+        </div>
+      )}
     </>
   );
 
@@ -2393,12 +2512,54 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
                   <History size={14} />
                   <span>{t("object.more.revisions")}</span>
                 </button>
+                {typeTemplates.length > 0 && (
+                  <>
+                    <button
+                      className={`popover-item ${applyTplOpen ? "active" : ""}`}
+                      onClick={() => setApplyTplOpen((v) => !v)}
+                    >
+                      <Sparkles size={14} />
+                      <span style={{ flex: 1 }}>{t("object.more.applyTemplate")}</span>
+                      {applyTplOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    </button>
+                    {applyTplOpen && (
+                      <div className="change-type-list">
+                        {typeTemplates.map((tpl) => {
+                          const col = tpl.coverColor || obj.typeColor;
+                          return (
+                            <button
+                              key={tpl.id}
+                              className="popover-item"
+                              style={{ padding: "5px 8px" }}
+                              onClick={() => void handleApplyTemplate(tpl, "auto")}
+                            >
+                              <span
+                                className="type-icon-pill"
+                                style={{ ...getTypeBadgeStyle(col), width: 18, height: 18 }}
+                              >
+                                <StudioIcon name={tpl.icon || obj.typeIcon} size={11} color={col} />
+                              </span>
+                              <span style={{ flex: 1, fontSize: 12.5 }}>{tpl.name}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                )}
                 <button
                   className="popover-item"
                   onClick={() => {
                     setActivePopover(null);
+                    setApplyTplOpen(false);
                     setTplName(t("object.templateModal.defaultName", { title: title || obj.title }));
                     setTplDesc("");
+                    setTplDefaultTitle("");
+                    setTplIncludeProps(true);
+                    setTplIncludeTags(true);
+                    setTplIncludeCover(true);
+                    setTplSetAsDefault(false);
+                    setTplConfirmDeclassify(false);
                     setSaveTplOpen(true);
                   }}
                 >
@@ -2671,7 +2832,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
       {/* Save as Template Modal */}
       {saveTplOpen && (
         <div className="modal-backdrop" onClick={() => setSaveTplOpen(false)}>
-          <div className="modal-card" style={{ width: 440 }} onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card" style={{ width: 480 }} onClick={(e) => e.stopPropagation()}>
             <div
               style={{
                 padding: "14px 18px",
@@ -2708,11 +2869,109 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
                   placeholder={t("object.templateModal.descPlaceholder")}
                 />
               </div>
+              {obj.typeSlug !== "daily_note" && (
+                <div className="form-field">
+                  <label>{t("object.templateModal.defaultTitleLabel")}</label>
+                  <input
+                    className="form-input"
+                    value={tplDefaultTitle}
+                    onChange={(e) => setTplDefaultTitle(e.target.value)}
+                    placeholder={t("object.templateModal.defaultTitlePlaceholder")}
+                  />
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr",
+                  gap: 8,
+                  marginBottom: 12,
+                  fontSize: 12.5,
+                }}
+              >
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={tplIncludeProps}
+                    onChange={(e) => setTplIncludeProps(e.target.checked)}
+                  />
+                  <span>{t("object.templateModal.includeProps")}</span>
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={tplIncludeTags}
+                    onChange={(e) => setTplIncludeTags(e.target.checked)}
+                  />
+                  <span>{t("object.templateModal.includeTags")}</span>
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={tplIncludeCover}
+                    onChange={(e) => setTplIncludeCover(e.target.checked)}
+                  />
+                  <span>{t("object.templateModal.includeCover")}</span>
+                </label>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={tplSetAsDefault}
+                    onChange={(e) => setTplSetAsDefault(e.target.checked)}
+                  />
+                  <span>{t("object.templateModal.setAsDefault", { type: displayTypeName })}</span>
+                </label>
+              </div>
+
+              {obj.isConfidential && (
+                <div
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: 8,
+                    border: "1px solid var(--warning)",
+                    background: "var(--warning-soft)",
+                    marginBottom: 12,
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ fontWeight: 650, display: "flex", alignItems: "center", gap: 6, marginBottom: 4 }}>
+                    <AlertTriangle size={13.5} style={{ color: "var(--warning)" }} />
+                    <span>{t("object.templateModal.confidentialWarnTitle")}</span>
+                  </div>
+                  <div style={{ color: "var(--text-secondary)", marginBottom: 8 }}>
+                    {t("object.templateModal.confidentialWarnBody")}
+                  </div>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={tplConfirmDeclassify}
+                      onChange={(e) => setTplConfirmDeclassify(e.target.checked)}
+                    />
+                    <span>{t("object.templateModal.confidentialConfirmLabel")}</span>
+                  </label>
+                </div>
+              )}
+
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
                 <button type="button" className="btn btn-sm" onClick={() => setSaveTplOpen(false)}>
                   {t("common.cancel")}
                 </button>
-                <button type="submit" className="btn btn-sm btn-primary">
+                {onOpenTemplateEditor && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!tplName.trim() || (obj.isConfidential && !tplConfirmDeclassify)}
+                    onClick={() => void submitSaveTemplate(true)}
+                  >
+                    <Sparkles size={12.5} /> {t("object.templateModal.saveAndEditBtn")}
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  className="btn btn-sm btn-primary"
+                  disabled={!tplName.trim() || (obj.isConfidential && !tplConfirmDeclassify)}
+                >
                   {t("object.templateModal.saveBtn")}
                 </button>
               </div>

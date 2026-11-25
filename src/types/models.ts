@@ -50,6 +50,7 @@ export interface ObjectType {
   sortOrder: number;
   propertiesSchema: PropertyDefinition[];
   uiConfig: Record<string, unknown>;
+  defaultTemplateId?: string | null;
   objectCount: number;
 }
 
@@ -294,6 +295,25 @@ export interface ObjectRevision {
   createdAt: string;
 }
 
+export interface ObjectTemplateSummary {
+  id: string;
+  spaceId: string;
+  typeId: string;
+  name: string;
+  description: string;
+  icon: string;
+  defaultTitle: string;
+  subtitle: string;
+  coverColor: string | null;
+  coverMediaId: string | null;
+  wideMode: boolean;
+  blockCount: number;
+  tagIds: string[];
+  collectionIds: string[];
+  sortOrder: number;
+  updatedAt: string;
+}
+
 export interface ObjectTemplate {
   id: string;
   spaceId: string;
@@ -303,10 +323,23 @@ export interface ObjectTemplate {
   icon: string;
   defaultTitle: string;
   subtitle: string;
+  coverColor: string | null;
+  coverMediaId: string | null;
+  wideMode: boolean;
   properties: Record<string, unknown>;
+  tagIds: string[];
+  collectionIds: string[];
   blocks: BlockInput[];
+  sortOrder: number;
+  assetRefs?: Record<string, FileAssetSummary>;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ExpandTemplateBlocksResult {
+  blocks: BlockInput[];
+  assetRefs: Record<string, FileAssetSummary>;
+  tagIds: string[];
 }
 
 export interface ImportBundleReport {
@@ -343,6 +376,7 @@ export interface SpaceBootstrap {
   spaces: Space[];
   activeSpace: Space;
   objectTypes: ObjectType[];
+  templates: ObjectTemplateSummary[];
   tags: Tag[];
   collections: Collection[];
   pinnedObjects: ObjectSummary[];
@@ -495,6 +529,7 @@ export type AppRoute =
     }
   | { kind: "object"; objectId: string }
   | { kind: "object_type"; typeId: string }
+  | { kind: "template"; templateId: string }
   | { kind: "tags" }
   | { kind: "tag"; tagId: string }
   | { kind: "collection"; collectionId: string }

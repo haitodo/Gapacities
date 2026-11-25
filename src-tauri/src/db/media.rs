@@ -503,6 +503,7 @@ pub(super) fn sync_template_asset_refs_conn(
     conn: &Connection,
     space_id: &str,
     template_id: &str,
+    cover_media_id: Option<&str>,
     properties: &Value,
     blocks: &[BlockInput],
 ) -> AppResult<()> {
@@ -530,7 +531,7 @@ pub(super) fn sync_template_asset_refs_conn(
             plain_props: pstr.as_str(),
         })
         .collect();
-    let slots = extract_object_asset_slots(None, properties, &refs);
+    let slots = extract_object_asset_slots(cover_media_id, properties, &refs);
     if slots.is_empty() {
         return Ok(());
     }
@@ -1062,6 +1063,77 @@ impl Database {
                 updated_at,
                 store_online,
             );
+            out.entry(summary.id.clone()).or_insert_with(|| summary.clone());
+            out.insert(slot_key, summary);
+        }
+        Ok(out)
+    }
+
+    /// Single-query batch load of all typed asset references for `get_template` (keyed by both `slot_key` and `asset_id`).
+    pub fn load_template_asset_refs_map(
+        &self,
+        template_id: &str,
+    ) -> AppResult<HashMap<String, FileAssetSummary>> {
+        let store_online = self.verify_store_online();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT r.slot_key, a.id, a.space_id, a.protection, a.display_name,
+                    a.original_ext, a.mime_hint, a.preview_kind, a.origin_zone,
+                    b.byte_len, b.disk_len, a.created_at, a.updated_at
+             FROM template_asset_refs r
+             JOIN file_assets a ON a.id = r.asset_id
+             JOIN blobs b ON b.blob_id = a.blob_id
+             WHERE r.template_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![template_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? as u8,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i64>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, String>(12)?,
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (
+                slot_key,
+                id,
+                space_id,
+                prot,
+                raw_name,
+                ext,
+                mime,
+                pkind,
+                zone,
+                blen,
+                dlen,
+                created_at,
+                updated_at,
+            ) = row?;
+            let summary = self.build_asset_summary(
+                id,
+                space_id,
+                prot,
+                raw_name,
+                ext,
+                mime,
+                pkind,
+                zone,
+                blen,
+                dlen,
+                created_at,
+                updated_at,
+                store_online,
+            );
+            out.entry(summary.id.clone()).or_insert_with(|| summary.clone());
             out.insert(slot_key, summary);
         }
         Ok(out)
@@ -1571,7 +1643,8 @@ impl Database {
                         EXISTS(SELECT 1 FROM object_asset_refs WHERE asset_id = ?1)
                         OR EXISTS(SELECT 1 FROM revision_asset_refs WHERE asset_id = ?1)
                         OR EXISTS(SELECT 1 FROM template_asset_refs WHERE asset_id = ?1)
-                        OR EXISTS(SELECT 1 FROM objects WHERE cover_media_id = ?1)",
+                        OR EXISTS(SELECT 1 FROM objects WHERE cover_media_id = ?1)
+                        OR EXISTS(SELECT 1 FROM object_templates WHERE cover_media_id = ?1)",
                 )?;
                 let mut get_blob_stmt = tx.prepare_cached(
                     "SELECT space_id FROM file_assets WHERE id = ?1",
