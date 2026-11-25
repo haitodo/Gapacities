@@ -69,7 +69,7 @@ export interface BlockContextMenuProps {
   onDelete: () => void;
 }
 
-const NON_TEXT_BLOCK_TYPES: Set<BlockType> = new Set(["image", "object_ref", "divider"]);
+const NON_TEXT_BLOCK_TYPES: Set<BlockType> = new Set(["image", "attachment", "object_ref", "divider"]);
 
 export const BlockContextMenu: React.FC<BlockContextMenuProps> = ({
   anchorEl,

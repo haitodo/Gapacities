@@ -60,6 +60,7 @@ impl Database {
                 collection_ids: Some(vec![]),
                 initial_blocks: Some(vec![BlockInput {
                     id: None,
+                    sort_key: None,
                     block_type: "paragraph".into(),
                     content: String::new(),
                     props: json!({}),
@@ -1041,10 +1042,13 @@ impl Database {
         dek: Option<&[u8; 32]>,
     ) -> AppResult<()> {
         let now = now_iso();
-        let is_conf: bool = self
+        let hlc = self.hlc.tick();
+        let (space_id, is_conf): (String, bool) = self
             .conn
-            .prepare_cached("SELECT is_confidential FROM objects WHERE id = ?1")?
-            .query_row(params![object_id], |r| Ok(r.get::<_, i64>(0)? != 0))?;
+            .prepare_cached("SELECT space_id, is_confidential FROM objects WHERE id = ?1")?
+            .query_row(params![object_id], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)? != 0))
+            })?;
         if is_conf && dek.is_none() {
             return Err(AppError::VaultLocked);
         }
@@ -1068,23 +1072,45 @@ impl Database {
                 &props.to_string(),
             )?;
             let tx = self.conn.transaction()?;
-            tx.prepare_cached("UPDATE blocks SET props_json = ?1, updated_at = ?2 WHERE id = ?3")?
-                .execute(params![stored_props, now, bid])?;
             tx.prepare_cached(
-                "UPDATE objects SET revision = revision + 1, updated_at = ?1 WHERE id = ?2",
+                "UPDATE blocks SET props_json = ?1, hlc = ?2, updated_at = ?3 WHERE id = ?4",
             )?
-            .execute(params![now, object_id])?;
+            .execute(params![stored_props, &hlc, now, bid])?;
+            tx.prepare_cached(
+                "UPDATE objects SET revision = revision + 1, hlc = ?1, updated_at = ?2 WHERE id = ?3",
+            )?
+            .execute(params![&hlc, now, object_id])?;
+            crate::sync_primitives::record_sync_change_conn(
+                &tx,
+                "block",
+                bid,
+                Some(&space_id),
+                crate::sync_primitives::ChangeOp::Upsert,
+                &hlc,
+            )?;
+            crate::sync_primitives::record_sync_change_conn(
+                &tx,
+                "object",
+                object_id,
+                Some(&space_id),
+                crate::sync_primitives::ChangeOp::Upsert,
+                &hlc,
+            )?;
             tx.commit()?;
         } else {
-            let raw_props_str: String = self
+            let (raw_props_str, raw_phlcs): (String, String) = self
                 .conn
-                .prepare_cached("SELECT properties_json FROM objects WHERE id = ?1")?
-                .query_row(params![object_id], |r| r.get(0))?;
+                .prepare_cached("SELECT properties_json, prop_hlcs_json FROM objects WHERE id = ?1")?
+                .query_row(params![object_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let plain_props = decrypt_field_if_encrypted(dek, object_id, "properties", &raw_props_str)?;
             let mut props: Value = serde_json::from_str(&plain_props).unwrap_or_else(|_| json!({}));
             if let Some(map) = props.as_object_mut() {
                 map.insert("completed".into(), Value::Bool(completed));
             }
+            let mut phlcs: std::collections::BTreeMap<String, String> =
+                serde_json::from_str(&raw_phlcs).unwrap_or_default();
+            phlcs.insert("completed".into(), hlc.clone());
+            let phlcs_str = serde_json::to_string(&phlcs)?;
             let stored_props = encrypt_field_if_conf(
                 is_conf,
                 dek,
@@ -1092,11 +1118,20 @@ impl Database {
                 "properties",
                 &props.to_string(),
             )?;
-            self.conn
-                .prepare_cached(
-                    "UPDATE objects SET properties_json = ?1, revision = revision + 1, updated_at = ?2 WHERE id = ?3",
-                )?
-                .execute(params![stored_props, now, object_id])?;
+            let tx = self.conn.transaction()?;
+            tx.prepare_cached(
+                "UPDATE objects SET properties_json = ?1, prop_hlcs_json = ?2, revision = revision + 1, hlc = ?3, updated_at = ?4 WHERE id = ?5",
+            )?
+            .execute(params![stored_props, phlcs_str, &hlc, now, object_id])?;
+            crate::sync_primitives::record_sync_change_conn(
+                &tx,
+                "object",
+                object_id,
+                Some(&space_id),
+                crate::sync_primitives::ChangeOp::Upsert,
+                &hlc,
+            )?;
+            tx.commit()?;
         }
         Ok(())
     }

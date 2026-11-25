@@ -2,13 +2,17 @@ import { invoke } from "@tauri-apps/api/core";
 import { loadLanguage, translate, type Language } from "../i18n";
 import type {
   AggregatedTask,
+  AssetOwnerScope,
   BackupSnapshotInfo,
   BlockInput,
   CalendarDayDetail,
   CalendarDaySummary,
   Collection,
+  ExportFileOutcome,
+  FileAssetSummary,
   GraphPayload,
   ImportBundleReport,
+  IngestedFileResult,
   MediaAssetPayload,
   ObjectDetail,
   ObjectRevision,
@@ -24,6 +28,7 @@ import type {
   SpaceBootstrap,
   SpaceDashboard,
   Tag,
+  TextPreviewPayload,
   VaultHealthReport,
   WeblinkMetadata,
   WorkspaceBootPayload,
@@ -207,6 +212,8 @@ export const api = {
     invoke<ObjectRevision[]>("list_object_revisions", { objectId }),
   restoreObjectRevision: (objectId: string, revisionId: string) =>
     invoke<ObjectDetail>("restore_object_revision", { objectId, revisionId }),
+  dismissConflictRevisions: (objectId: string) =>
+    invoke<void>("dismiss_conflict_revisions", { objectId }),
   listTemplates: (spaceId: string, typeId?: string | null) =>
     invoke<ObjectTemplate[]>("list_templates", { spaceId, typeId: typeId ?? null }),
   upsertTemplate: (input: {
@@ -304,6 +311,64 @@ export const api = {
       includeDaily,
     }),
 
+  // Storage Engine v2: Universal Encrypted File Assets, CDR Image Preview, Strict UTF-8 Preview & Export
+  pickAndIngestFiles: (
+    spaceId: string,
+    ownerObjectId: string | null = null,
+    createAsFileObjects = false,
+  ) =>
+    invoke<IngestedFileResult[]>("pick_and_ingest_files", {
+      spaceId,
+      ownerObjectId,
+      createAsFileObjects,
+    }),
+  ingestDroppedFiles: (
+    ticketId: string,
+    spaceId: string,
+    ownerObjectId: string | null = null,
+    createAsFileObjects = false,
+  ) =>
+    invoke<IngestedFileResult[]>("ingest_dropped_files", {
+      ticketId,
+      spaceId,
+      ownerObjectId,
+      createAsFileObjects,
+    }),
+  storeClipboardImage: (
+    spaceId: string,
+    ownerObjectId: string | null,
+    bytesBase64: string,
+    filename?: string | null,
+  ) =>
+    invoke<FileAssetSummary>("store_clipboard_image", {
+      spaceId,
+      ownerObjectId,
+      bytesBase64,
+      filename: filename ?? null,
+    }),
+  getScopedImageBinary: (
+    scope: AssetOwnerScope,
+    sizeClass: "thumb384" | "view2048" = "thumb384",
+  ) => invoke<ArrayBuffer>("get_scoped_image_binary", { scope, sizeClass }),
+  getTextFilePreview: (scope: AssetOwnerScope) =>
+    invoke<TextPreviewPayload>("get_text_file_preview", { scope }),
+  exportFileAssetDialog: (
+    scope: AssetOwnerScope,
+    allowWarned = false,
+    confirmToken?: string | null,
+  ) =>
+    invoke<ExportFileOutcome>("export_file_asset_dialog", {
+      scope,
+      allowWarned,
+      confirmToken: confirmToken ?? null,
+    }),
+  renameFileAsset: (spaceId: string, assetId: string, newName: string) =>
+    invoke<FileAssetSummary>("rename_file_asset", { spaceId, assetId, newName }),
+  searchReusableFileAssets: (spaceId: string, query: string, limit = 50) =>
+    invoke<FileAssetSummary[]>("search_reusable_file_assets", { spaceId, query, limit }),
+  promoteAssetToFileObject: (scope: AssetOwnerScope) =>
+    invoke<ObjectDetail>("promote_asset_to_file_object", { scope }),
+
   // Local Media (Zero-Base64 Binary IPC)
   pickAndStoreImage: (spaceId: string) =>
     invoke<MediaAssetPayload | null>("pick_and_store_image", { spaceId }),
@@ -322,12 +387,13 @@ export const api = {
   listSnapshots: (verifyHashes = false) =>
     invoke<BackupSnapshotInfo[]>("list_snapshots", { verifyHashes }),
   restoreSnapshot: (filename: string) => invoke<void>("restore_snapshot", { filename }),
+  purgeOldSnapshotsAndGc: () => invoke<VaultHealthReport>("purge_old_snapshots_and_gc"),
   exportEncryptedBackupDialog: (passphrase: string) =>
     invoke<string | null>("export_encrypted_backup_dialog", { passphrase }),
   importEncryptedBackupDialog: (passphrase: string) =>
     invoke<boolean>("import_encrypted_backup_dialog", { passphrase }),
-  exportMarkdownDialog: (spaceId: string) =>
-    invoke<number | null>("export_markdown_dialog", { spaceId }),
+  exportMarkdownDialog: (spaceId: string, includeAttachments = false) =>
+    invoke<number | null>("export_markdown_dialog", { spaceId, includeAttachments }),
   importMarkdownOrJsonDialog: (spaceId: string, mode: "file" | "folder" = "file") =>
     invoke<ImportBundleReport | null>("import_markdown_or_json_dialog", { spaceId, mode }),
 };

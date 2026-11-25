@@ -430,6 +430,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       objectId={dayDetail.dailyNote.object.id}
                       spaceId={bootstrap.activeSpace.id}
                       initialBlocks={dayDetail.dailyNote.blocks}
+                      assetRefs={dayDetail.dailyNote.assetRefs}
                       revision={dayDetail.dailyNote.object.revision}
                       objectTypes={bootstrap.objectTypes}
                       tags={bootstrap.tags}

@@ -15,7 +15,8 @@ export type BlockType =
   | "divider"
   | "group"
   | "object_ref"
-  | "image";
+  | "image"
+  | "attachment";
 
 export interface Space {
   id: string;
@@ -56,6 +57,7 @@ export interface Block {
   id: string;
   objectId: string;
   position: number;
+  sortKey?: string;
   blockType: BlockType;
   content: string;
   props: Record<string, unknown>;
@@ -65,6 +67,7 @@ export interface Block {
 
 export interface BlockInput {
   id?: string | null;
+  sortKey?: string | null;
   blockType: BlockType;
   content: string;
   props: Record<string, unknown>;
@@ -138,11 +141,68 @@ export interface BacklinkItem {
   updatedAt: string;
 }
 
+export interface FileAssetSummary {
+  id: string;
+  spaceId: string;
+  protection: number;
+  displayName: string;
+  originalExt: string;
+  mimeHint: string;
+  sizeBytes: number;
+  diskBytes: number;
+  previewKind: "image" | "text" | "card" | string;
+  previewReason: string | null;
+  originZone: number;
+  isExecutable: boolean;
+  storeAvailable: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AssetOwnerScope {
+  spaceId: string;
+  ownerKind: "object" | "revision" | "template" | "picker";
+  ownerId: string | null;
+  assetId: string;
+}
+
+export interface TextPreviewPayload {
+  assetId: string;
+  displayName: string;
+  originalExt: string;
+  sizeBytes: number;
+  totalLines: number;
+  text: string;
+  previewable: boolean;
+  fallbackReason: string | null;
+}
+
+export interface IngestedFileResult {
+  asset: FileAssetSummary;
+  createdObject: ObjectDetail | null;
+}
+
+export interface FileDropTicketPayload {
+  ticketId: string;
+  fileNames: string[];
+  logicalX: number;
+  logicalY: number;
+}
+
+export interface ExportFileOutcome {
+  status: "saved" | "cancelled" | "needs_confirm" | string;
+  savedPath: string | null;
+  confirmReason: string | null;
+  suggestedPath: string | null;
+}
+
 export interface ObjectDetail {
   object: ObjectSummary;
   blocks: Block[];
   backlinks: BacklinkItem[];
   outgoingLinks: ObjectSummary[];
+  assetRefs?: Record<string, FileAssetSummary>;
+  hasConflictBackups?: boolean;
 }
 
 export interface SearchHit {
@@ -230,6 +290,7 @@ export interface ObjectRevision {
   subtitle: string;
   summary: string;
   blockCount: number;
+  isConflictBackup?: boolean;
   createdAt: string;
 }
 
@@ -378,6 +439,10 @@ export interface VaultHealthReport {
   dbSizeBytes: number;
   walSizeBytes: number;
   mediaSizeBytes: number;
+  activeBlobBytes?: number;
+  snapshotOnlyBlobBytes?: number;
+  thumbCacheBytes?: number;
+  totalFileAssets?: number;
   totalSpaces: number;
   totalObjects: number;
   totalBlocks: number;
@@ -396,6 +461,9 @@ export interface MediaAssetPayload {
 
 export interface CachedMediaAsset extends MediaAssetPayload {
   objectUrl: string;
+  width?: number;
+  height?: number;
+  isAnimatedSource?: boolean;
 }
 
 export interface WeblinkMetadata {

@@ -50,7 +50,7 @@ impl Database {
         Ok(out)
     }
 
-    pub fn create_tag(&self, input: CreateTagInput) -> AppResult<Tag> {
+    pub fn create_tag(&mut self, input: CreateTagInput) -> AppResult<Tag> {
         let cleaned = input.name.trim().trim_start_matches('#');
         let name = security::validate_non_empty(cleaned, 60, "tag name")?;
         let color = security::validate_color(&input.color)?;
@@ -70,27 +70,38 @@ impl Database {
 
         let id = new_id();
         let created_at = now_iso();
-        self.conn
-            .execute(
-                "INSERT INTO tags (id, space_id, name, color, description, pinned, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    id,
-                    input.space_id,
-                    name,
-                    color,
-                    input.description.trim(),
-                    if pinned { 1 } else { 0 },
-                    created_at
-                ],
-            )
-            .map_err(|e| {
-                if e.to_string().contains("UNIQUE") {
-                    AppError::Conflict(format!("Tag '{name}' already exists"))
-                } else {
-                    AppError::from(e)
-                }
-            })?;
+        let hlc = self.hlc.tick();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO tags (id, space_id, name, color, description, pinned, hlc, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                input.space_id,
+                name,
+                color,
+                input.description.trim(),
+                if pinned { 1 } else { 0 },
+                &hlc,
+                created_at
+            ],
+        )
+        .map_err(|e| {
+            if e.to_string().contains("UNIQUE") {
+                AppError::Conflict(format!("Tag '{name}' already exists"))
+            } else {
+                AppError::from(e)
+            }
+        })?;
+        crate::sync_primitives::record_sync_change_conn(
+            &tx,
+            "tag",
+            &id,
+            Some(&input.space_id),
+            crate::sync_primitives::ChangeOp::Upsert,
+            &hlc,
+        )?;
+        tx.commit()?;
         Ok(Tag {
             id,
             space_id: input.space_id,
@@ -232,9 +243,24 @@ impl Database {
         Ok(merged)
     }
 
-    pub fn delete_tag(&self, tag_id: &str) -> AppResult<()> {
-        self.conn
-            .execute("DELETE FROM tags WHERE id = ?1", params![tag_id])?;
+    pub fn delete_tag(&mut self, tag_id: &str) -> AppResult<()> {
+        let space_id: Option<String> = self
+            .conn
+            .prepare_cached("SELECT space_id FROM tags WHERE id = ?1")?
+            .query_row(params![tag_id], |r| r.get(0))
+            .optional()?;
+        let hlc = self.hlc.tick();
+        let sp = self.conn.savepoint()?;
+        sp.execute("DELETE FROM tags WHERE id = ?1", params![tag_id])?;
+        crate::sync_primitives::record_sync_change_conn(
+            &sp,
+            "tag",
+            tag_id,
+            space_id.as_deref(),
+            crate::sync_primitives::ChangeOp::Delete,
+            &hlc,
+        )?;
+        sp.commit()?;
         Ok(())
     }
 
@@ -300,11 +326,27 @@ impl Database {
         })
     }
 
-    pub fn delete_collection(&self, collection_id: &str) -> AppResult<()> {
-        self.conn.execute(
+    pub fn delete_collection(&mut self, collection_id: &str) -> AppResult<()> {
+        let space_id: Option<String> = self
+            .conn
+            .prepare_cached("SELECT space_id FROM collections WHERE id = ?1")?
+            .query_row(params![collection_id], |r| r.get(0))
+            .optional()?;
+        let hlc = self.hlc.tick();
+        let sp = self.conn.savepoint()?;
+        sp.execute(
             "DELETE FROM collections WHERE id = ?1",
             params![collection_id],
         )?;
+        crate::sync_primitives::record_sync_change_conn(
+            &sp,
+            "collection",
+            collection_id,
+            space_id.as_deref(),
+            crate::sync_primitives::ChangeOp::Delete,
+            &hlc,
+        )?;
+        sp.commit()?;
         Ok(())
     }
 
@@ -356,11 +398,27 @@ impl Database {
         Ok(stmt.query_row(params![id, input.space_id], map_saved_query_row)?)
     }
 
-    pub fn delete_saved_query(&self, query_id: &str) -> AppResult<()> {
-        self.conn.execute(
+    pub fn delete_saved_query(&mut self, query_id: &str) -> AppResult<()> {
+        let space_id: Option<String> = self
+            .conn
+            .prepare_cached("SELECT space_id FROM saved_queries WHERE id = ?1")?
+            .query_row(params![query_id], |r| r.get(0))
+            .optional()?;
+        let hlc = self.hlc.tick();
+        let sp = self.conn.savepoint()?;
+        sp.execute(
             "DELETE FROM saved_queries WHERE id = ?1",
             params![query_id],
         )?;
+        crate::sync_primitives::record_sync_change_conn(
+            &sp,
+            "saved_query",
+            query_id,
+            space_id.as_deref(),
+            crate::sync_primitives::ChangeOp::Delete,
+            &hlc,
+        )?;
+        sp.commit()?;
         Ok(())
     }
 }

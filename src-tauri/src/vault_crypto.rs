@@ -21,13 +21,16 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::error::{AppError, AppResult};
 use crate::security;
 
+pub const VAULT_V2_DIR_NAME: &str = "vault-v2";
 pub const ENVELOPE_FILE: &str = "vault.key.json";
 pub const CURRENT_POINTER_FILE: &str = "CURRENT";
 pub const VAULTS_DIR_NAME: &str = "vaults";
 pub const GEN_DB_FILE: &str = "vault.db";
 pub const GEN_KEY_FILE: &str = "key.gkey";
+pub const GEN_SUBKEYS_FILE: &str = "subkeys.gkey";
 pub const GEN_SHA_FILE: &str = "vault.db.sha256";
-pub const DPAPI_ENTROPY: &[u8] = b"Gapacities.VaultKey.v3";
+pub const GEN_RETAINED_BLOBS_FILE: &str = "retained_blobs.gbin";
+pub const DPAPI_ENTROPY: &[u8] = b"Gapacities.VaultKey.v5";
 
 unsafe extern "C" {
     fn sqlite3_key(db: *mut rusqlite::ffi::sqlite3, key: *const c_void, len: i32) -> i32;
@@ -171,36 +174,54 @@ impl Drop for LockedKey {
     }
 }
 
+/// Incremental RFC 2104 HMAC-SHA256 state for single-pass streaming file ingestion (zeroizes pads on drop).
+pub struct HmacSha256Streamer {
+    inner: Sha256,
+    opad: Zeroizing<[u8; 64]>,
+}
+
+impl HmacSha256Streamer {
+    pub fn new(key: &[u8]) -> Self {
+        const BLOCK: usize = 64;
+        let mut k_block = Zeroizing::new([0u8; BLOCK]);
+        if key.len() > BLOCK {
+            let digest = Sha256::digest(key);
+            k_block[..32].copy_from_slice(&digest);
+        } else {
+            k_block[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = Zeroizing::new([0x36u8; BLOCK]);
+        let mut opad = Zeroizing::new([0x5cu8; BLOCK]);
+        for i in 0..BLOCK {
+            ipad[i] ^= k_block[i];
+            opad[i] ^= k_block[i];
+        }
+        let mut inner = Sha256::new();
+        inner.update(*ipad);
+        Self { inner, opad }
+    }
+
+    pub fn update(&mut self, chunk: &[u8]) {
+        self.inner.update(chunk);
+    }
+
+    pub fn finalize(self) -> [u8; 32] {
+        let inner_hash = self.inner.finalize();
+        let mut outer = Sha256::new();
+        outer.update(*self.opad);
+        outer.update(inner_hash);
+        let out = outer.finalize();
+        let mut res = [0u8; 32];
+        res.copy_from_slice(&out);
+        res
+    }
+}
+
 /// RFC 5869 HMAC-SHA256 helper (no extra crate dependency).
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut k_block = Zeroizing::new([0u8; BLOCK]);
-    if key.len() > BLOCK {
-        let digest = Sha256::digest(key);
-        k_block[..32].copy_from_slice(&digest);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = Zeroizing::new([0x36u8; BLOCK]);
-    let mut opad = Zeroizing::new([0x5cu8; BLOCK]);
-    for i in 0..BLOCK {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(*ipad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(*opad);
-    outer.update(inner_hash);
-    let out = outer.finalize();
-    let mut res = [0u8; 32];
-    res.copy_from_slice(&out);
-    res
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut st = HmacSha256Streamer::new(key);
+    st.update(data);
+    st.finalize()
 }
 
 /// RFC 5869 HKDF-SHA256 producing 32 bytes (used to combine Argon2id + DPAPI in 2-Factor mode).
@@ -704,7 +725,44 @@ impl ProtectionMode {
     }
 }
 
-pub const ENVELOPE_VERSION: u32 = 4;
+pub const ENVELOPE_VERSION: u32 = 5;
+
+pub fn generate_hex_id_128() -> ([u8; 16], String) {
+    let mut raw = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw);
+    let hex = security::bytes_to_hex(&raw);
+    (raw, hex)
+}
+
+pub fn parse_hex_id_128(hex: &str) -> AppResult<[u8; 16]> {
+    if hex.len() != 32 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(AppError::Validation("Invalid 128-bit hex identifier".into()));
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|_| AppError::Validation("Invalid hex byte".into()))?;
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+pub struct UnwrappedVaultKeys {
+    pub vmk: LockedKey,
+    pub conf_dek: LockedKey,
+    pub normal_att_root: LockedKey,
+    pub conf_att_root: LockedKey,
+    pub logical_vault_id: [u8; 16],
+    pub device_id: String,
+}
+
+#[derive(Clone)]
+pub struct GenerationSubkeys {
+    pub logical_vault_id: [u8; 16],
+    pub conf_dek: LockedKey,
+    pub normal_att_root: LockedKey,
+    pub conf_att_root: LockedKey,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -729,6 +787,10 @@ impl KdfParams {
 pub struct VaultKeyEnvelope {
     pub version: u32,
     pub cipher: String,
+    pub logical_vault_id: String,
+    #[serde(default)]
+    pub attachment_vault_id: Option<String>,
+    pub device_id: String,
     pub protection_mode: ProtectionMode,
     pub auto_lock_minutes: u32,
     pub failed_attempts: u32,
@@ -742,6 +804,8 @@ pub struct VaultKeyEnvelope {
     #[serde(default)]
     pub wrapped_vmk_recovery_aead: Option<String>,
     pub wrapped_conf_dek_by_vmk: String,
+    pub wrapped_normal_att_root_by_vmk: String,
+    pub wrapped_conf_att_root_by_conf: String,
     pub updated_at: String,
 }
 
@@ -756,6 +820,16 @@ impl VaultKeyEnvelope {
             .is_some_and(|s| !s.is_empty())
     }
 
+    pub fn effective_attachment_vault_id(&self) -> &str {
+        self.attachment_vault_id
+            .as_deref()
+            .unwrap_or(&self.logical_vault_id)
+    }
+
+    pub fn logical_vault_id_bytes(&self) -> AppResult<[u8; 16]> {
+        parse_hex_id_128(self.effective_attachment_vault_id())
+    }
+
     pub fn load(vault_dir: &Path) -> AppResult<Option<Self>> {
         let p = Self::path_in(vault_dir);
         if !p.is_file() {
@@ -766,10 +840,15 @@ impl VaultKeyEnvelope {
             .map_err(|e| AppError::Integrity(format!("Corrupted vault key envelope: {e}")))?;
         if env.version != ENVELOPE_VERSION {
             return Err(AppError::Integrity(format!(
-                "Unsupported vault key envelope version: {}",
-                env.version
+                "Unsupported vault key envelope version: {} (expected v{})",
+                env.version, ENVELOPE_VERSION
             )));
         }
+        let _ = parse_hex_id_128(&env.logical_vault_id)?;
+        if let Some(ref av) = env.attachment_vault_id {
+            let _ = parse_hex_id_128(av)?;
+        }
+        let _ = parse_hex_id_128(&env.device_id)?;
         Ok(Some(env))
     }
 
@@ -778,13 +857,96 @@ impl VaultKeyEnvelope {
         atomic_write_file(&Self::path_in(vault_dir), &bytes)
     }
 
-    pub fn new_dpapi(vmk: &LockedKey, conf_dek: &LockedKey, auto_lock_minutes: u32) -> AppResult<Self> {
+    fn wrap_att_roots(
+        logical_vault_id: &str,
+        vmk: &LockedKey,
+        conf_dek: &LockedKey,
+        normal_att_root: &LockedKey,
+        conf_att_root: &LockedKey,
+    ) -> AppResult<(String, String)> {
+        let norm_aad = format!("gapacities:normal_att_root:v5:{logical_vault_id}");
+        let conf_aad = format!("gapacities:conf_att_root:v5:{logical_vault_id}");
+        let w_norm = security::encrypt_bytes_to_token(
+            vmk.as_bytes(),
+            normal_att_root.as_bytes(),
+            norm_aad.as_bytes(),
+        )?;
+        let w_conf = security::encrypt_bytes_to_token(
+            conf_dek.as_bytes(),
+            conf_att_root.as_bytes(),
+            conf_aad.as_bytes(),
+        )?;
+        Ok((w_norm, w_conf))
+    }
+
+    fn unwrap_subkeys(&self, vmk: LockedKey) -> AppResult<UnwrappedVaultKeys> {
+        let att_vid_str = self.effective_attachment_vault_id();
+        let logical_vault_id = parse_hex_id_128(att_vid_str)?;
+        let conf_aad = format!("gapacities:conf_dek:v5:{att_vid_str}");
+        let conf_raw = security::decrypt_token_to_bytes(
+            vmk.as_bytes(),
+            &self.wrapped_conf_dek_by_vmk,
+            conf_aad.as_bytes(),
+        )?;
+        let conf_dek = LockedKey::from_slice(&conf_raw)?;
+
+        let norm_aad = format!("gapacities:normal_att_root:v5:{att_vid_str}");
+        let norm_raw = security::decrypt_token_to_bytes(
+            vmk.as_bytes(),
+            &self.wrapped_normal_att_root_by_vmk,
+            norm_aad.as_bytes(),
+        )?;
+        let normal_att_root = LockedKey::from_slice(&norm_raw)?;
+
+        let catt_aad = format!("gapacities:conf_att_root:v5:{att_vid_str}");
+        let catt_raw = security::decrypt_token_to_bytes(
+            conf_dek.as_bytes(),
+            &self.wrapped_conf_att_root_by_conf,
+            catt_aad.as_bytes(),
+        )?;
+        let conf_att_root = LockedKey::from_slice(&catt_raw)?;
+
+        Ok(UnwrappedVaultKeys {
+            vmk,
+            conf_dek,
+            normal_att_root,
+            conf_att_root,
+            logical_vault_id,
+            device_id: self.device_id.clone(),
+        })
+    }
+
+    pub fn new_dpapi_full(
+        logical_vault_id_hex: String,
+        device_id_hex: String,
+        vmk: &LockedKey,
+        conf_dek: &LockedKey,
+        normal_att_root: &LockedKey,
+        conf_att_root: &LockedKey,
+        auto_lock_minutes: u32,
+    ) -> AppResult<Self> {
+        let _ = parse_hex_id_128(&logical_vault_id_hex)?;
+        let _ = parse_hex_id_128(&device_id_hex)?;
         let dpapi_blob = dpapi_protect(vmk.as_bytes())?;
-        let wrapped_conf =
-            security::encrypt_bytes_to_token(vmk.as_bytes(), conf_dek.as_bytes(), b"gapacities:conf_dek:v4")?;
+        let conf_aad = format!("gapacities:conf_dek:v5:{logical_vault_id_hex}");
+        let wrapped_conf = security::encrypt_bytes_to_token(
+            vmk.as_bytes(),
+            conf_dek.as_bytes(),
+            conf_aad.as_bytes(),
+        )?;
+        let (w_norm, w_catt) = Self::wrap_att_roots(
+            &logical_vault_id_hex,
+            vmk,
+            conf_dek,
+            normal_att_root,
+            conf_att_root,
+        )?;
         Ok(Self {
             version: ENVELOPE_VERSION,
             cipher: "chacha20-poly1305".into(),
+            logical_vault_id: logical_vault_id_hex,
+            attachment_vault_id: None,
+            device_id: device_id_hex,
             protection_mode: ProtectionMode::Dpapi,
             auto_lock_minutes: auto_lock_minutes.min(240),
             failed_attempts: 0,
@@ -796,17 +958,75 @@ impl VaultKeyEnvelope {
             wrapped_device_secret_dpapi_b64: None,
             wrapped_vmk_recovery_aead: None,
             wrapped_conf_dek_by_vmk: wrapped_conf,
+            wrapped_normal_att_root_by_vmk: w_norm,
+            wrapped_conf_att_root_by_conf: w_catt,
             updated_at: crate::db::now_iso(),
         })
     }
 
-    /// Pure builder returning a new DPAPI envelope (preserves existing recovery key slot).
+    /// Re-wrap imported `.gcap` v6 or snapshot subkeys (`logical_vault_id`, `conf_dek`, `normal_att_root`, `conf_att_root`)
+    /// under `vmk` WITHOUT invalidating `wrapped_vmk_aead` (Passphrase/2FA) or `wrapped_vmk_recovery_aead`.
+    pub fn with_imported_subkeys(
+        &self,
+        vmk: &LockedKey,
+        subkeys: &GenerationSubkeys,
+    ) -> AppResult<Self> {
+        let att_vid_hex = security::bytes_to_hex(&subkeys.logical_vault_id);
+        let conf_aad = format!("gapacities:conf_dek:v5:{att_vid_hex}");
+        let wrapped_conf = security::encrypt_bytes_to_token(
+            vmk.as_bytes(),
+            subkeys.conf_dek.as_bytes(),
+            conf_aad.as_bytes(),
+        )?;
+        let (w_norm, w_catt) = Self::wrap_att_roots(
+            &att_vid_hex,
+            vmk,
+            &subkeys.conf_dek,
+            &subkeys.normal_att_root,
+            &subkeys.conf_att_root,
+        )?;
+        let mut next = self.clone();
+        next.attachment_vault_id = if att_vid_hex == self.logical_vault_id {
+            None
+        } else {
+            Some(att_vid_hex)
+        };
+        next.wrapped_conf_dek_by_vmk = wrapped_conf;
+        next.wrapped_normal_att_root_by_vmk = w_norm;
+        next.wrapped_conf_att_root_by_conf = w_catt;
+        next.updated_at = crate::db::now_iso();
+        Ok(next)
+    }
+
+    pub fn new_dpapi(
+        vmk: &LockedKey,
+        conf_dek: &LockedKey,
+        auto_lock_minutes: u32,
+    ) -> AppResult<Self> {
+        let (_, vid) = generate_hex_id_128();
+        let (_, did) = generate_hex_id_128();
+        let norm_root = LockedKey::random();
+        let conf_root = LockedKey::random();
+        Self::new_dpapi_full(
+            vid,
+            did,
+            vmk,
+            conf_dek,
+            &norm_root,
+            &conf_root,
+            auto_lock_minutes,
+        )
+    }
+
+    /// Pure builder returning a new DPAPI envelope (preserves existing recovery key & attachment root slots).
     pub fn with_dpapi(&self, vmk: &LockedKey, conf_dek: &LockedKey) -> AppResult<Self> {
         let dpapi_blob = dpapi_protect(vmk.as_bytes())?;
+        let att_vid = self.effective_attachment_vault_id();
+        let conf_aad = format!("gapacities:conf_dek:v5:{att_vid}");
         let wrapped_conf = security::encrypt_bytes_to_token(
             vmk.as_bytes(),
             conf_dek.as_bytes(),
-            b"gapacities:conf_dek:v4",
+            conf_aad.as_bytes(),
         )?;
         let mut next = self.clone();
         next.version = ENVELOPE_VERSION;
@@ -829,7 +1049,7 @@ impl VaultKeyEnvelope {
     }
 
     /// Pure builder returning a new Passphrase / TwoFactor envelope with self-describing KDF parameters
-    /// (can run Argon2id outside locks; preserves any existing recovery key slot).
+    /// (can run Argon2id outside locks; preserves recovery key & attachment root slots).
     pub fn with_passphrase(
         &self,
         vmk: &LockedKey,
@@ -848,10 +1068,12 @@ impl VaultKeyEnvelope {
             kdf.t_cost,
             kdf.p_cost,
         )?;
+        let att_vid = self.effective_attachment_vault_id();
+        let conf_aad = format!("gapacities:conf_dek:v5:{att_vid}");
         let wrapped_conf = security::encrypt_bytes_to_token(
             vmk.as_bytes(),
             conf_dek.as_bytes(),
-            b"gapacities:conf_dek:v4",
+            conf_aad.as_bytes(),
         )?;
 
         let mut next = self.clone();
@@ -860,20 +1082,16 @@ impl VaultKeyEnvelope {
             let device_secret = LockedKey::random();
             let device_dpapi = dpapi_protect(device_secret.as_bytes())?;
             let combined_kek = derive_two_factor_kek(&argon2_kek, device_secret.as_bytes(), &salt);
-            let wrapped_vmk = security::encrypt_bytes_to_token(
-                &combined_kek,
-                vmk.as_bytes(),
-                b"gapacities:vmk:v4:two_factor",
-            )?;
+            let aad = format!("gapacities:vmk:v5:two_factor:{}", self.logical_vault_id);
+            let wrapped_vmk =
+                security::encrypt_bytes_to_token(&combined_kek, vmk.as_bytes(), aad.as_bytes())?;
             next.protection_mode = ProtectionMode::TwoFactor;
             next.wrapped_vmk_aead = Some(wrapped_vmk);
             next.wrapped_device_secret_dpapi_b64 = Some(B64.encode(device_dpapi));
         } else {
-            let wrapped_vmk = security::encrypt_bytes_to_token(
-                &argon2_kek,
-                vmk.as_bytes(),
-                b"gapacities:vmk:v4:passphrase",
-            )?;
+            let aad = format!("gapacities:vmk:v5:passphrase:{}", self.logical_vault_id);
+            let wrapped_vmk =
+                security::encrypt_bytes_to_token(&argon2_kek, vmk.as_bytes(), aad.as_bytes())?;
             next.protection_mode = ProtectionMode::Passphrase;
             next.wrapped_vmk_aead = Some(wrapped_vmk);
             next.wrapped_device_secret_dpapi_b64 = None;
@@ -903,53 +1121,46 @@ impl VaultKeyEnvelope {
     }
 
     /// Generate a fresh 160-bit Recovery Key and return a new envelope wrapping VMK under it.
-    /// Independent of both Windows DPAPI and passphrase so 2FA vaults survive OS reinstalls.
     pub fn with_recovery_key(&self, vmk: &LockedKey) -> AppResult<(Self, Zeroizing<String>)> {
         let (raw_recovery, formatted) = security::generate_recovery_key_string();
         let rec_kek = hkdf_sha256_32(
-            b"gapacities:recovery-salt:v4",
+            b"gapacities:recovery-salt:v5",
             &*raw_recovery,
-            b"gapacities:recovery-kek:v4",
+            b"gapacities:recovery-kek:v5",
         );
-        let wrapped = security::encrypt_bytes_to_token(
-            &rec_kek,
-            vmk.as_bytes(),
-            b"gapacities:vmk:v4:recovery",
-        )?;
+        let aad = format!("gapacities:vmk:v5:recovery:{}", self.logical_vault_id);
+        let wrapped =
+            security::encrypt_bytes_to_token(&rec_kek, vmk.as_bytes(), aad.as_bytes())?;
         let mut next = self.clone();
         next.wrapped_vmk_recovery_aead = Some(wrapped);
         next.updated_at = crate::db::now_iso();
         Ok((next, formatted))
     }
 
-    /// Unwrap `(vmk, conf_dek)` using the offline Recovery Key (bypasses DPAPI and passphrase).
-    pub fn unwrap_with_recovery_key(&self, recovery_key: &str) -> AppResult<(LockedKey, LockedKey)> {
+    pub fn unwrap_with_recovery_key_full(&self, recovery_key: &str) -> AppResult<UnwrappedVaultKeys> {
         let wrapped = self
             .wrapped_vmk_recovery_aead
             .as_deref()
             .ok_or_else(|| AppError::Crypto("このボールトにはリカバリーキーが設定されていません。".into()))?;
         let raw_recovery = security::decode_recovery_key(recovery_key)?;
         let rec_kek = hkdf_sha256_32(
-            b"gapacities:recovery-salt:v4",
+            b"gapacities:recovery-salt:v5",
             &*raw_recovery,
-            b"gapacities:recovery-kek:v4",
+            b"gapacities:recovery-kek:v5",
         );
-        let raw_vmk = security::decrypt_token_for_passphrase(
-            &rec_kek,
-            wrapped,
-            b"gapacities:vmk:v4:recovery",
-        )?;
+        let aad = format!("gapacities:vmk:v5:recovery:{}", self.logical_vault_id);
+        let raw_vmk =
+            security::decrypt_token_for_passphrase(&rec_kek, wrapped, aad.as_bytes())?;
         let vmk = LockedKey::from_slice(&raw_vmk)?;
-        let conf_raw = security::decrypt_token_to_bytes(
-            vmk.as_bytes(),
-            &self.wrapped_conf_dek_by_vmk,
-            b"gapacities:conf_dek:v4",
-        )?;
-        let conf_dek = LockedKey::from_slice(&conf_raw)?;
-        Ok((vmk, conf_dek))
+        self.unwrap_subkeys(vmk)
     }
 
-    pub fn unwrap_dpapi(&self) -> AppResult<(LockedKey, LockedKey)> {
+    pub fn unwrap_with_recovery_key(&self, recovery_key: &str) -> AppResult<(LockedKey, LockedKey)> {
+        let full = self.unwrap_with_recovery_key_full(recovery_key)?;
+        Ok((full.vmk, full.conf_dek))
+    }
+
+    pub fn unwrap_dpapi_full(&self) -> AppResult<UnwrappedVaultKeys> {
         if self.protection_mode != ProtectionMode::Dpapi {
             return Err(AppError::VaultLocked);
         }
@@ -962,18 +1173,20 @@ impl VaultKeyEnvelope {
             .map_err(|_| AppError::Crypto("Corrupted DPAPI VMK encoding".into()))?;
         let raw_vmk = dpapi_unprotect(&blob)?;
         let vmk = LockedKey::from_slice(&raw_vmk)?;
-        let conf_raw = security::decrypt_token_to_bytes(
-            vmk.as_bytes(),
-            &self.wrapped_conf_dek_by_vmk,
-            b"gapacities:conf_dek:v4",
-        )?;
-        let conf_dek = LockedKey::from_slice(&conf_raw)?;
-        Ok((vmk, conf_dek))
+        self.unwrap_subkeys(vmk)
     }
 
-    pub fn verify_and_unwrap_passphrase(&self, passphrase: &str) -> AppResult<(LockedKey, LockedKey)> {
+    pub fn unwrap_dpapi(&self) -> AppResult<(LockedKey, LockedKey)> {
+        let full = self.unwrap_dpapi_full()?;
+        Ok((full.vmk, full.conf_dek))
+    }
+
+    pub fn verify_and_unwrap_passphrase_full(
+        &self,
+        passphrase: &str,
+    ) -> AppResult<UnwrappedVaultKeys> {
         if self.protection_mode == ProtectionMode::Dpapi {
-            return self.unwrap_dpapi();
+            return self.unwrap_dpapi_full();
         }
         let salt_b64 = self
             .kdf_salt_b64
@@ -994,8 +1207,6 @@ impl VaultKeyEnvelope {
             .as_deref()
             .ok_or_else(|| AppError::Crypto("Missing wrapped VMK".into()))?;
 
-        // In 2FA mode, verify Windows DPAPI ownership first (instant) before paying Argon2id cost,
-        // and verify passphrase directly via AES-256-GCM AEAD tag (single Argon2id derivation + zero offline hash oracle).
         let raw_vmk = match self.protection_mode {
             ProtectionMode::TwoFactor => {
                 let dev_b64 = self
@@ -1015,11 +1226,8 @@ impl VaultKeyEnvelope {
                     kdf.p_cost,
                 )?;
                 let combined_kek = derive_two_factor_kek(&argon2_kek, dev_key.as_bytes(), &salt);
-                security::decrypt_token_for_passphrase(
-                    &combined_kek,
-                    wrapped_vmk,
-                    b"gapacities:vmk:v4:two_factor",
-                )?
+                let aad = format!("gapacities:vmk:v5:two_factor:{}", self.logical_vault_id);
+                security::decrypt_token_for_passphrase(&combined_kek, wrapped_vmk, aad.as_bytes())?
             }
             ProtectionMode::Passphrase => {
                 let argon2_kek = security::derive_key_with_params(
@@ -1029,23 +1237,19 @@ impl VaultKeyEnvelope {
                     kdf.t_cost,
                     kdf.p_cost,
                 )?;
-                security::decrypt_token_for_passphrase(
-                    &argon2_kek,
-                    wrapped_vmk,
-                    b"gapacities:vmk:v4:passphrase",
-                )?
+                let aad = format!("gapacities:vmk:v5:passphrase:{}", self.logical_vault_id);
+                security::decrypt_token_for_passphrase(&argon2_kek, wrapped_vmk, aad.as_bytes())?
             }
             ProtectionMode::Dpapi => unreachable!(),
         };
 
         let vmk = LockedKey::from_slice(&raw_vmk)?;
-        let conf_raw = security::decrypt_token_to_bytes(
-            vmk.as_bytes(),
-            &self.wrapped_conf_dek_by_vmk,
-            b"gapacities:conf_dek:v4",
-        )?;
-        let conf_dek = LockedKey::from_slice(&conf_raw)?;
-        Ok((vmk, conf_dek))
+        self.unwrap_subkeys(vmk)
+    }
+
+    pub fn verify_and_unwrap_passphrase(&self, passphrase: &str) -> AppResult<(LockedKey, LockedKey)> {
+        let full = self.verify_and_unwrap_passphrase_full(passphrase)?;
+        Ok((full.vmk, full.conf_dek))
     }
 }
 
@@ -1090,6 +1294,40 @@ pub fn unwrap_generation_key(vmk: &LockedKey, gen_name: &str, token: &str) -> Ap
     let aad = format!("gapacities:genkey:v3:{gen_name}");
     let raw = security::decrypt_token_to_bytes(vmk.as_bytes(), token.trim(), aad.as_bytes())?;
     LockedKey::from_slice(&raw)
+}
+
+pub fn wrap_generation_subkeys(
+    vmk: &LockedKey,
+    gen_name: &str,
+    subkeys: &GenerationSubkeys,
+) -> AppResult<String> {
+    let mut raw = Zeroizing::new([0u8; 112]);
+    raw[0..16].copy_from_slice(&subkeys.logical_vault_id);
+    raw[16..48].copy_from_slice(subkeys.conf_dek.as_bytes());
+    raw[48..80].copy_from_slice(subkeys.normal_att_root.as_bytes());
+    raw[80..112].copy_from_slice(subkeys.conf_att_root.as_bytes());
+    let aad = format!("gapacities:gensubkeys:v5:{gen_name}");
+    security::encrypt_bytes_to_token(vmk.as_bytes(), &*raw, aad.as_bytes())
+}
+
+pub fn unwrap_generation_subkeys(
+    vmk: &LockedKey,
+    gen_name: &str,
+    token: &str,
+) -> AppResult<GenerationSubkeys> {
+    let aad = format!("gapacities:gensubkeys:v5:{gen_name}");
+    let raw = security::decrypt_token_to_bytes(vmk.as_bytes(), token.trim(), aad.as_bytes())?;
+    if raw.len() != 112 {
+        return Err(AppError::Integrity("Invalid generation subkeys length".into()));
+    }
+    let mut logical_vault_id = [0u8; 16];
+    logical_vault_id.copy_from_slice(&raw[0..16]);
+    Ok(GenerationSubkeys {
+        logical_vault_id,
+        conf_dek: LockedKey::from_slice(&raw[16..48])?,
+        normal_att_root: LockedKey::from_slice(&raw[48..80])?,
+        conf_att_root: LockedKey::from_slice(&raw[80..112])?,
+    })
 }
 
 pub fn read_current_generation(vault_dir: &Path) -> AppResult<Option<String>> {

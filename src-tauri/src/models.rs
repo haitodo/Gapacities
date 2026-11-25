@@ -61,7 +61,9 @@ pub struct Block {
     pub id: String,
     pub object_id: String,
     pub position: i64,
-    pub block_type: String, // paragraph | heading1 | heading2 | heading3 | todo | bullet | numbered | toggle | quote | callout | code | divider | group | object_ref | image
+    #[serde(default)]
+    pub sort_key: String,
+    pub block_type: String, // paragraph | heading1..3 | todo | bullet | numbered | toggle | quote | callout | code | divider | group | object_ref | image | attachment
     pub content: String,
     pub props: Value,
     pub created_at: String,
@@ -72,6 +74,8 @@ pub struct Block {
 #[serde(rename_all = "camelCase")]
 pub struct BlockInput {
     pub id: Option<String>,
+    #[serde(default)]
+    pub sort_key: Option<String>,
     pub block_type: String,
     pub content: String,
     #[serde(default = "default_json_object")]
@@ -160,11 +164,35 @@ pub struct BacklinkItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FileAssetSummary {
+    pub id: String,
+    pub space_id: String,
+    pub protection: u8,
+    pub display_name: String,
+    pub original_ext: String,
+    pub mime_hint: String,
+    pub size_bytes: i64,
+    pub disk_bytes: i64,
+    pub preview_kind: String, // "image" | "text" | "card"
+    pub preview_reason: Option<String>,
+    pub origin_zone: i64,
+    pub is_executable: bool,
+    pub store_available: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ObjectDetail {
     pub object: ObjectSummary,
     pub blocks: Vec<Block>,
     pub backlinks: Vec<BacklinkItem>,
     pub outgoing_links: Vec<ObjectSummary>,
+    #[serde(default)]
+    pub asset_refs: HashMap<String, FileAssetSummary>,
+    #[serde(default)]
+    pub has_conflict_backups: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +274,8 @@ pub struct ObjectRevision {
     pub subtitle: String,
     pub summary: String,
     pub block_count: usize,
+    #[serde(default)]
+    pub is_conflict_backup: bool,
     pub created_at: String,
 }
 
@@ -421,6 +451,14 @@ pub struct VaultHealthReport {
     pub db_size_bytes: u64,
     pub wal_size_bytes: u64,
     pub media_size_bytes: u64,
+    #[serde(default)]
+    pub active_blob_bytes: u64,
+    #[serde(default)]
+    pub snapshot_only_blob_bytes: u64,
+    #[serde(default)]
+    pub thumb_cache_bytes: u64,
+    #[serde(default)]
+    pub total_file_assets: i64,
     pub total_spaces: i64,
     pub total_objects: i64,
     pub total_blocks: i64,
@@ -437,6 +475,53 @@ pub struct MediaAssetPayload {
     pub mime_type: String,
     pub size_bytes: i64,
     pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextPreviewPayload {
+    pub asset_id: String,
+    pub display_name: String,
+    pub original_ext: String,
+    pub size_bytes: i64,
+    pub total_lines: usize,
+    pub text: String,
+    pub previewable: bool,
+    pub fallback_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestedFileResult {
+    pub asset: FileAssetSummary,
+    pub created_object: Option<ObjectDetail>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDropTicketPayload {
+    pub ticket_id: String,
+    pub file_names: Vec<String>,
+    pub logical_x: f64,
+    pub logical_y: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportFileOutcome {
+    pub status: String, // "saved" | "cancelled" | "needs_confirm"
+    pub saved_path: Option<String>,
+    pub confirm_reason: Option<String>,
+    pub suggested_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetOwnerScope {
+    pub space_id: String,
+    pub owner_kind: String, // "object" | "revision" | "template" | "picker"
+    pub owner_id: Option<String>,
+    pub asset_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

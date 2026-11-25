@@ -1,12 +1,58 @@
-use crate::models::*;
-use crate::{backup, blob_store, commands::VaultRuntime, db, error::AppError, is_allowed_webview_url, security};
+use std::collections::HashSet;
+use std::io::Cursor;
+
+use image::{codecs::gif::GifEncoder, Delay, DynamicImage, Frame, ImageFormat, Rgba, RgbaImage};
 use serde_json::json;
 use url::Url;
+
+use crate::models::*;
+use crate::{
+    backup, blob_store,
+    commands::VaultRuntime,
+    db,
+    error::AppError,
+    image_sanitizer, is_allowed_webview_url, security,
+    win_fs::OriginZone,
+};
 
 fn temp_vault(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("gapacities_test_{}_{}", name, db::new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn make_tiny_png(r: u8, g: u8, b: u8) -> Vec<u8> {
+    let mut img = RgbaImage::new(4, 3);
+    for px in img.pixels_mut() {
+        *px = Rgba([r, g, b, 255]);
+    }
+    let mut out = Vec::new();
+    DynamicImage::ImageRgba8(img)
+        .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+fn make_two_frame_gif() -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut enc = GifEncoder::new(&mut out);
+        let f1 = Frame::from_parts(
+            RgbaImage::from_pixel(6, 5, Rgba([220, 40, 60, 255])),
+            0,
+            0,
+            Delay::from_numer_denom_ms(100, 1),
+        );
+        let f2 = Frame::from_parts(
+            RgbaImage::from_pixel(6, 5, Rgba([40, 180, 90, 255])),
+            0,
+            0,
+            Delay::from_numer_denom_ms(100, 1),
+        );
+        enc.encode_frame(f1).unwrap();
+        enc.encode_frame(f2).unwrap();
+    }
+    out
 }
 
 #[test]
@@ -20,16 +66,16 @@ fn webview_navigation_allowlist_blocks_external_origins() {
 }
 
 #[test]
-fn full_db_chacha20_encryption_and_external_cas_blob_zero_plaintext_on_disk() {
+fn full_db_chacha20_encryption_and_external_gcblob02_zero_plaintext_on_disk() {
     let dir = temp_vault("full_db_enc");
     let sentinel = "UNIQUE_PLAINTEXT_SENTINEL_CHACHA20_998877";
-    let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7, 6];
-    let expected_sha = security::sha256_hex(png_bytes);
+    let png_bytes = make_tiny_png(12, 34, 56);
+    let expected_sha = security::sha256_hex(&png_bytes);
 
-    let (db_path, asset_id) = {
+    let (db_path, asset_id, blob_id_hex) = {
         let mut rt = VaultRuntime::open(&dir).unwrap();
         let sec = rt.security_status().unwrap();
-        assert_eq!(sec.db_encryption_cipher, "ChaCha20-Poly1305");
+        assert_eq!(sec.db_encryption_cipher, "ChaCha20-Poly1305 + XChaCha20-STREAM");
         assert_eq!(sec.protection_mode, "dpapi");
         assert!(!sec.has_recovery_key);
 
@@ -46,7 +92,7 @@ fn full_db_chacha20_encryption_and_external_cas_blob_zero_plaintext_on_disk() {
         let asset = rt
             .db_mut()
             .unwrap()
-            .store_image_asset(&space_id, "secret_pic.png", png_bytes)
+            .store_image_asset(&space_id, "secret_pic.png", &png_bytes)
             .unwrap();
         assert_eq!(asset.sha256, expected_sha);
 
@@ -67,6 +113,7 @@ fn full_db_chacha20_encryption_and_external_cas_blob_zero_plaintext_on_disk() {
                     collection_ids: None,
                     initial_blocks: Some(vec![BlockInput {
                         id: None,
+                        sort_key: None,
                         block_type: "paragraph".into(),
                         content: format!("Body with {sentinel}"),
                         props: json!({}),
@@ -76,24 +123,26 @@ fn full_db_chacha20_encryption_and_external_cas_blob_zero_plaintext_on_disk() {
             )
             .unwrap();
 
-        // Verify zero plaintext image files exist under vault/media/
         assert!(
             !dir.join("media").exists(),
-            "Encrypted CAS blob storage must NOT write plaintext image files to vault/media/"
+            "Encrypted blob storage must NOT write plaintext image files to vault/media/"
         );
-        // Verify encrypted CAS blob exists under vault/blobs/<prefix>/<sha256>.gblob and has ZERO plaintext PNG header!
-        let gblob_path = blob_store::blob_path(&dir, &expected_sha).unwrap();
-        assert!(gblob_path.is_file(), "CAS .gblob file must exist on disk");
+
+        let loaded_meta = rt.db().unwrap().load_image_asset(&asset.id).unwrap();
+        let blob_id = loaded_meta.sha256;
+        let gblob_path = blob_store::gblob_path(&dir, &blob_id).unwrap();
+        assert!(gblob_path.is_file(), "GCBLOB02 .gblob file must exist on disk");
         let raw_gblob = std::fs::read(&gblob_path).unwrap();
-        assert!(raw_gblob.starts_with(b"GBLB"));
+        assert_eq!(&raw_gblob[0..8], blob_store::GCBLOB_MAGIC);
         assert!(
-            !raw_gblob.windows(png_bytes.len()).any(|w| w == png_bytes),
+            !raw_gblob
+                .windows(png_bytes.len())
+                .any(|w| w == png_bytes.as_slice()),
             "Encrypted .gblob must contain ZERO plaintext image bytes"
         );
-        (rt.db().unwrap().db_path.clone(), asset.id)
+        (rt.db().unwrap().db_path.clone(), asset.id, blob_id)
     };
 
-    // Raw DB bytes must NOT start with SQLite magic header and must NOT contain sentinel or raw PNG bytes!
     let raw_db = std::fs::read(&db_path).unwrap();
     assert!(!raw_db.starts_with(b"SQLite format 3\0"));
     assert!(
@@ -103,11 +152,12 @@ fn full_db_chacha20_encryption_and_external_cas_blob_zero_plaintext_on_disk() {
         "Raw encrypted DB must contain ZERO plaintext sentinel bytes"
     );
     assert!(
-        !raw_db.windows(png_bytes.len()).any(|w| w == png_bytes),
+        !raw_db
+            .windows(png_bytes.len())
+            .any(|w| w == png_bytes.as_slice()),
         "Raw encrypted DB must NOT embed plaintext image bytes"
     );
 
-    // Check WAL file if present
     let mut wal_os = db_path.as_os_str().to_os_string();
     wal_os.push("-wal");
     let wal_path = std::path::PathBuf::from(wal_os);
@@ -121,13 +171,13 @@ fn full_db_chacha20_encryption_and_external_cas_blob_zero_plaintext_on_disk() {
         );
     }
 
-    // Reopen and verify external CAS blob & note decrypt cleanly via DPAPI-derived media key
     {
         let mut rt2 = VaultRuntime::open(&dir).unwrap();
         let loaded = rt2.db().unwrap().load_image_asset(&asset_id).unwrap();
-        assert_eq!(loaded.sha256, expected_sha);
-        let (_, mime, _, _, raw_bytes) = rt2.db().unwrap().load_image_bytes(&asset_id).unwrap();
+        assert_eq!(loaded.sha256, blob_id_hex);
+        let (_, mime, _, sha, raw_bytes) = rt2.db().unwrap().load_image_bytes(&asset_id).unwrap();
         assert_eq!(mime, "image/png");
+        assert_eq!(sha, expected_sha);
         assert_eq!(raw_bytes, png_bytes);
     }
 
@@ -145,20 +195,17 @@ fn two_factor_dpapi_argon2id_lock_closes_db_and_reopens_cleanly() {
     assert!(sec.passphrase_enabled && !sec.is_locked);
     assert!(rt.db.is_some());
 
-    // Lock MUST drop SQLite Connection (`db == None`) and zeroize all RAM keys!
     rt.lock();
     assert!(rt.db.is_none(), "Locking vault must close SQLite connection immediately");
     assert!(rt.crypto.vmk().is_none());
     assert!(rt.crypto.dek().is_none());
     assert!(rt.db().is_err());
 
-    // Wrong passphrase fails and increments persisted counter
     assert!(rt.unlock("WrongPass1!").is_err());
     assert!(rt.unlock("WrongPass2!").is_err());
     assert!(rt.unlock("WrongPass3!").is_err());
     drop(rt);
 
-    // Reopen in fresh runtime -> starts LOCKED (DB closed!) and retains lockout state
     let mut rt2 = VaultRuntime::open(&dir).unwrap();
     assert!(rt2.db.is_none());
     assert_eq!(rt2.crypto.failed_attempts, 3);
@@ -167,7 +214,6 @@ fn two_factor_dpapi_argon2id_lock_closes_db_and_reopens_cleanly() {
         Err(AppError::RateLimited(_))
     ));
 
-    // Simulate lockout expiration and unlock cleanly with 2FA (DPAPI x Argon2id)
     rt2.crypto.lockout_until_epoch = None;
     let unlocked = rt2.unlock("Ultra2FAPassphrase2026!").unwrap();
     assert!(!unlocked.is_locked);
@@ -180,17 +226,15 @@ fn two_factor_dpapi_argon2id_lock_closes_db_and_reopens_cleanly() {
 }
 
 #[test]
-fn envelope_v4_passphrase_rotation_and_offline_recovery_key_survive_dpapi_loss() {
-    let dir = temp_vault("env_v4_recovery");
+fn envelope_v5_passphrase_rotation_and_offline_recovery_key_survive_dpapi_loss() {
+    let dir = temp_vault("env_v5_recovery");
     let mut rt = VaultRuntime::open(&dir).unwrap();
     rt.enable_passphrase("InitialStrongPass2026!", 15, Some("two_factor"))
         .unwrap();
 
-    // Generate 160-bit offline Recovery Key
     let rec_key = rt.generate_recovery_key().unwrap();
     assert!(rt.security_status().unwrap().has_recovery_key);
 
-    // Store a confidential note and an image so we verify all keys survive passphrase rotation AND recovery
     let dek = rt.crypto.dek().copied();
     let boot = rt.db().unwrap().get_bootstrap(None, dek.as_ref()).unwrap();
     let space_id = boot.active_space.id;
@@ -201,11 +245,11 @@ fn envelope_v4_passphrase_rotation_and_offline_recovery_key_survive_dpapi_loss()
         .unwrap()
         .id
         .clone();
-    let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 7, 7, 7, 7];
+    let png_bytes = make_tiny_png(77, 88, 99);
     let img = rt
         .db_mut()
         .unwrap()
-        .store_image_asset(&space_id, "rec_test.png", png_bytes)
+        .store_image_asset(&space_id, "rec_test.png", &png_bytes)
         .unwrap();
     let obj = rt
         .db_mut()
@@ -225,6 +269,7 @@ fn envelope_v4_passphrase_rotation_and_offline_recovery_key_survive_dpapi_loss()
                 collection_ids: None,
                 initial_blocks: Some(vec![BlockInput {
                     id: None,
+                    sort_key: None,
                     block_type: "paragraph".into(),
                     content: "CONFIDENTIAL_SURVIVES_RECOVERY_KEY".into(),
                     props: json!({}),
@@ -233,12 +278,17 @@ fn envelope_v4_passphrase_rotation_and_offline_recovery_key_survive_dpapi_loss()
             dek.as_ref(),
         )
         .unwrap();
-    rt.db_mut()
+    let conf_detail = rt
+        .db_mut()
         .unwrap()
         .set_object_confidential(&obj.object.id, true, dek.as_ref())
         .unwrap();
+    let migrated_cover_id = conf_detail.object.cover_media_id.clone().unwrap();
+    assert_ne!(
+        migrated_cover_id, img.id,
+        "Setting object confidential must migrate cover asset into confidential domain"
+    );
 
-    // 1. Rotate passphrase via change_passphrase -> recovery key must remain valid!
     let rotated = rt
         .change_passphrase(
             "InitialStrongPass2026!",
@@ -250,23 +300,20 @@ fn envelope_v4_passphrase_rotation_and_offline_recovery_key_survive_dpapi_loss()
     assert_eq!(rotated.auto_lock_minutes, 20);
     assert!(rotated.has_recovery_key);
 
-    // Lock -> old passphrase rejected, new passphrase succeeds
     rt.lock();
     assert!(rt.unlock("InitialStrongPass2026!").is_err());
     rt.unlock("RotatedStrongPass2027!").unwrap();
 
-    // 2. Simulate OS reinstall / Windows DPAPI secret corruption while in 2FA mode
+    // Simulate OS reinstall / Windows DPAPI secret corruption while in 2FA mode
     rt.lock();
     rt.envelope.wrapped_device_secret_dpapi_b64 = Some("Y29ycnVwdGVkX2RwYXBpX3NlY3JldA==".into());
     rt.envelope.save(&dir).unwrap();
     drop(rt);
 
-    // Reopen -> passphrase unlock fails because 2FA DPAPI factor is broken
     let mut rt2 = VaultRuntime::open(&dir).unwrap();
     assert!(rt2.security_status().unwrap().has_recovery_key);
     assert!(rt2.unlock("RotatedStrongPass2027!").is_err());
 
-    // 3. Recover vault using offline Recovery Key and set a fresh passphrase!
     let rec_status = rt2
         .recover_with_key(&rec_key, Some("BrandNewPass2028!"), Some("passphrase"))
         .unwrap();
@@ -274,7 +321,6 @@ fn envelope_v4_passphrase_rotation_and_offline_recovery_key_survive_dpapi_loss()
     assert_eq!(rec_status.protection_mode, "passphrase");
     assert!(rec_status.has_recovery_key);
 
-    // Verify both confidential object AND external CAS blob still decrypt seamlessly!
     let dek2 = rt2.crypto.dek().copied();
     let detail = rt2
         .db()
@@ -283,7 +329,7 @@ fn envelope_v4_passphrase_rotation_and_offline_recovery_key_survive_dpapi_loss()
         .unwrap();
     assert_eq!(detail.object.title, "Must Survive Recovery");
     assert_eq!(detail.blocks[0].content, "CONFIDENTIAL_SURVIVES_RECOVERY_KEY");
-    let (_, _, _, _, img_bytes) = rt2.db().unwrap().load_image_bytes(&img.id).unwrap();
+    let (_, _, _, _, img_bytes) = rt2.db().unwrap().load_image_bytes(&migrated_cover_id).unwrap();
     assert_eq!(img_bytes, png_bytes);
 
     drop(rt2);
@@ -327,6 +373,7 @@ fn fts5_bm25_matches_deep_body_multiword_short_and_nfkc_japanese() {
                 collection_ids: None,
                 initial_blocks: Some(vec![BlockInput {
                     id: None,
+                    sort_key: None,
                     block_type: "paragraph".into(),
                     content: deep_body,
                     props: json!({}),
@@ -521,6 +568,7 @@ fn confidential_objects_revisions_summary_and_duplicate_have_zero_plaintext_leak
                 initial_blocks: Some(vec![
                     BlockInput {
                         id: None,
+                        sort_key: None,
                         block_type: "paragraph".into(),
                         content: format!(
                             "TOP_SECRET_REV_HISTORY_BODY @[[{}|Public Target]]",
@@ -530,6 +578,7 @@ fn confidential_objects_revisions_summary_and_duplicate_have_zero_plaintext_leak
                     },
                     BlockInput {
                         id: None,
+                        sort_key: None,
                         block_type: "toggle".into(),
                         content: "TOP_SECRET_TOGGLE_HEAD".into(),
                         props: json!({
@@ -550,6 +599,7 @@ fn confidential_objects_revisions_summary_and_duplicate_have_zero_plaintext_leak
             vec![
                 BlockInput {
                     id: Some(secret_obj.blocks[0].id.clone()),
+                    sort_key: Some(secret_obj.blocks[0].sort_key.clone()),
                     block_type: "paragraph".into(),
                     content: format!(
                         "TOP_SECRET_LINK_SNIPPET_2 @[[{}|Public Target]]",
@@ -559,6 +609,7 @@ fn confidential_objects_revisions_summary_and_duplicate_have_zero_plaintext_leak
                 },
                 BlockInput {
                     id: Some(secret_obj.blocks[1].id.clone()),
+                    sort_key: Some(secret_obj.blocks[1].sort_key.clone()),
                     block_type: "toggle".into(),
                     content: "TOP_SECRET_TOGGLE_HEAD_2".into(),
                     props: json!({
@@ -665,9 +716,9 @@ fn confidential_objects_revisions_summary_and_duplicate_have_zero_plaintext_leak
 }
 
 #[test]
-fn gcap_v5_streaming_media_restore_optimistic_lock_revisions_and_recovery_mode() {
-    let dir1 = temp_vault("v5_src");
-    let dir2 = temp_vault("v5_dst");
+fn gcap_v6_streaming_media_restore_optimistic_lock_revisions_and_recovery_mode() {
+    let dir1 = temp_vault("v6_src");
+    let dir2 = temp_vault("v6_dst");
     let mut rt = VaultRuntime::open(&dir1).unwrap();
     rt.enable_passphrase("MasterPass2026!", 10, Some("passphrase"))
         .unwrap();
@@ -682,11 +733,11 @@ fn gcap_v5_streaming_media_restore_optimistic_lock_revisions_and_recovery_mode()
         .id
         .clone();
 
-    let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let png_bytes = make_tiny_png(10, 20, 30);
     let asset = rt
         .db_mut()
         .unwrap()
-        .store_image_asset(&space_id, "cover_v5.png", png_bytes)
+        .store_image_asset(&space_id, "cover_v6.png", &png_bytes)
         .unwrap();
     let obj = rt
         .db_mut()
@@ -707,12 +758,14 @@ fn gcap_v5_streaming_media_restore_optimistic_lock_revisions_and_recovery_mode()
                 initial_blocks: Some(vec![
                     BlockInput {
                         id: None,
+                        sort_key: None,
                         block_type: "paragraph".into(),
                         content: "Unchanged Block 1".into(),
                         props: json!({}),
                     },
                     BlockInput {
                         id: None,
+                        sort_key: None,
                         block_type: "paragraph".into(),
                         content: "Editable Block 2".into(),
                         props: json!({}),
@@ -735,12 +788,14 @@ fn gcap_v5_streaming_media_restore_optimistic_lock_revisions_and_recovery_mode()
             vec![
                 BlockInput {
                     id: Some(blk1_id.clone()),
+                    sort_key: Some(obj.blocks[0].sort_key.clone()),
                     block_type: "paragraph".into(),
                     content: "Unchanged Block 1".into(),
                     props: json!({}),
                 },
                 BlockInput {
                     id: Some(obj.blocks[1].id.clone()),
+                    sort_key: Some(obj.blocks[1].sort_key.clone()),
                     block_type: "paragraph".into(),
                     content: "Edited Block 2".into(),
                     props: json!({}),
@@ -752,11 +807,11 @@ fn gcap_v5_streaming_media_restore_optimistic_lock_revisions_and_recovery_mode()
         .unwrap();
     assert_eq!(saved[0].created_at, blk1_created);
 
-    // Stale revision rejected
     let stale_res = rt.db_mut().unwrap().save_object_blocks(
         &obj.object.id,
         vec![BlockInput {
             id: Some(blk1_id),
+            sort_key: None,
             block_type: "paragraph".into(),
             content: "Stale overwrite".into(),
             props: json!({}),
@@ -766,7 +821,6 @@ fn gcap_v5_streaming_media_restore_optimistic_lock_revisions_and_recovery_mode()
     );
     assert!(matches!(stale_res, Err(AppError::Conflict(_))));
 
-    // Restore revision creates mandatory pre-restore checkpoint too
     let revs_before = rt
         .db()
         .unwrap()
@@ -789,21 +843,42 @@ fn gcap_v5_streaming_media_restore_optimistic_lock_revisions_and_recovery_mode()
     // Exporting inside the vault directory MUST be rejected
     let blocked_gcap = dir1.join("inside_vault_blocked.gcap");
     let blocked_nested = dir1.join("new_sub").join("deep").join("nested.gcap");
-    let conf_key = rt.crypto.dek().copied().unwrap();
+    let subkeys = rt.current_subkeys().unwrap();
     assert!(matches!(
-        backup::export_encrypted_vault(rt.db().unwrap(), &conf_key, &blocked_gcap, "PortablePass2026!"),
+        backup::export_encrypted_vault(
+            rt.db().unwrap(),
+            subkeys.conf_dek.as_bytes(),
+            &blocked_gcap,
+            "PortablePass2026!"
+        ),
         Err(AppError::Validation(_))
     ));
     assert!(matches!(
-        backup::export_encrypted_vault(rt.db().unwrap(), &conf_key, &blocked_nested, "PortablePass2026!"),
+        backup::export_encrypted_vault(
+            rt.db().unwrap(),
+            subkeys.conf_dek.as_bytes(),
+            &blocked_nested,
+            "PortablePass2026!"
+        ),
         Err(AppError::Validation(_))
     ));
 
-    // Create confidential object to verify `.gcap` v5 preserves confidential data + CAS blobs across vaults
+    // Create confidential object + confidential attachment to verify `.gcap` v6 preserves both across vaults
+    let conf_doc_asset = rt
+        .db_mut()
+        .unwrap()
+        .store_bytes_as_file_asset(
+            &space_id,
+            true,
+            "secret_contract.pdf",
+            b"%PDF-1.7\nCONFIDENTIAL_CONTRACT_BYTES_V6\n",
+            OriginZone::Internet,
+        )
+        .unwrap();
     let conf_obj = rt
         .db_mut()
         .unwrap()
-        .create_object(
+        .create_object_with_confidential(
             CreateObjectInput {
                 space_id: space_id.clone(),
                 type_id: page_type.clone(),
@@ -816,27 +891,33 @@ fn gcap_v5_streaming_media_restore_optimistic_lock_revisions_and_recovery_mode()
                 properties: Some(json!({ "classification": "top-secret" })),
                 tag_ids: None,
                 collection_ids: None,
-                initial_blocks: Some(vec![BlockInput {
-                    id: None,
-                    block_type: "paragraph".into(),
-                    content: "CONFIDENTIAL_BODY_MUST_SURVIVE_GCAP_V5".into(),
-                    props: json!({}),
-                }]),
+                initial_blocks: Some(vec![
+                    BlockInput {
+                        id: None,
+                        sort_key: None,
+                        block_type: "paragraph".into(),
+                        content: "CONFIDENTIAL_BODY_MUST_SURVIVE_GCAP_V6".into(),
+                        props: json!({}),
+                    },
+                    BlockInput {
+                        id: None,
+                        sort_key: None,
+                        block_type: "attachment".into(),
+                        content: String::new(),
+                        props: json!({ "assetId": conf_doc_asset.id }),
+                    },
+                ]),
             },
+            true,
             dek.as_ref(),
         )
         .unwrap();
-    rt.db_mut()
-        .unwrap()
-        .set_object_confidential(&conf_obj.object.id, true, dek.as_ref())
-        .unwrap();
 
-    // Export streaming `.gcap` v5 (DB + external CAS blobs + conf_dek)
     let dir_ext = temp_vault("gcap_ext_exports");
-    let gcap_path = dir_ext.join("portable_v5.gcap");
+    let gcap_path = dir_ext.join("portable_v6.gcap");
     let sz = backup::export_encrypted_vault(
         rt.db().unwrap(),
-        &conf_key,
+        subkeys.conf_dek.as_bytes(),
         &gcap_path,
         "PortablePass2026!",
     )
@@ -845,18 +926,16 @@ fn gcap_v5_streaming_media_restore_optimistic_lock_revisions_and_recovery_mode()
     let raw_gcap = std::fs::read(&gcap_path).unwrap();
     assert_eq!(&raw_gcap[0..8], security::BACKUP_MAGIC);
 
-    // Restore `.gcap` v5 into completely fresh vault dir2 (different VMK, different media_key, different conf_dek!)
+    // Restore `.gcap` v6 into completely fresh vault dir2 (different VMK, different DPAPI secret!)
     let mut rt_dst = VaultRuntime::open(&dir2).unwrap();
     rt_dst
         .import_encrypted_vault(&gcap_path, "PortablePass2026!")
         .unwrap();
-    let restored_img = rt_dst.db().unwrap().load_image_asset(&asset.id).unwrap();
-    assert_eq!(restored_img.sha256, asset.sha256);
-    let (_, restored_mime, _, _, restored_bytes) = rt_dst.db().unwrap().load_image_bytes(&asset.id).unwrap();
+    let (_, restored_mime, _, _, restored_bytes) =
+        rt_dst.db().unwrap().load_image_bytes(&asset.id).unwrap();
     assert_eq!(restored_mime, "image/png");
     assert_eq!(restored_bytes, png_bytes);
 
-    // Verify confidential object survived cross-vault restore & re-keying!
     let dst_dek = rt_dst.crypto.dek().copied();
     let restored_conf = rt_dst
         .db()
@@ -867,12 +946,25 @@ fn gcap_v5_streaming_media_restore_optimistic_lock_revisions_and_recovery_mode()
     assert_eq!(restored_conf.object.title, "Portable Confidential Secret");
     assert_eq!(
         restored_conf.blocks[0].content,
-        "CONFIDENTIAL_BODY_MUST_SURVIVE_GCAP_V5"
+        "CONFIDENTIAL_BODY_MUST_SURVIVE_GCAP_V6"
     );
+    let (_, _, _, _, restored_pdf) = rt_dst
+        .db()
+        .unwrap()
+        .load_image_bytes(&conf_doc_asset.id)
+        .unwrap();
+    assert_eq!(restored_pdf, b"%PDF-1.7\nCONFIDENTIAL_CONTRACT_BYTES_V6\n");
 
     // Create encrypted snapshot, corrupt active live DB, reopen -> MUST enter Recovery Mode & restore cleanly!
     let vmk_dst = rt_dst.crypto.vmk().unwrap().clone();
-    let snap = backup::create_atomic_snapshot(rt_dst.db().unwrap(), &vmk_dst, "manual").unwrap();
+    let dst_subkeys = rt_dst.current_subkeys().unwrap();
+    let snap = backup::create_atomic_snapshot(
+        rt_dst.db().unwrap(),
+        &vmk_dst,
+        Some(&dst_subkeys),
+        "manual",
+    )
+    .unwrap();
     assert!(snap.verified);
     let live_db_path = rt_dst.db().unwrap().db_path.clone();
     drop(rt_dst);
@@ -887,16 +979,20 @@ fn gcap_v5_streaming_media_restore_optimistic_lock_revisions_and_recovery_mode()
     assert!(available.iter().any(|s| s.filename == snap.filename));
     rt_rec.restore_snapshot(&snap.filename).unwrap();
     assert!(!rt_rec.security_status().unwrap().recovery_mode);
-    let recovered_img = rt_rec.db().unwrap().load_image_asset(&asset.id).unwrap();
-    assert_eq!(recovered_img.sha256, asset.sha256);
+    let (_, _, _, _, recovered_bytes) = rt_rec.db().unwrap().load_image_bytes(&asset.id).unwrap();
+    assert_eq!(recovered_bytes, png_bytes);
 
-    // Markdown + JSON export & import roundtrip from external CAS blobs
+    // Markdown + JSON + Attachments export & import roundtrip
     let md_dir = dir_ext.join("md_bundle");
-    let exp_count =
-        backup::export_markdown_bundle(rt.db().unwrap(), &space_id, &md_dir, dek.as_ref())
-            .unwrap();
+    let exp_count = backup::export_markdown_bundle(
+        rt.db().unwrap(),
+        &space_id,
+        &md_dir,
+        dek.as_ref(),
+        true,
+    )
+    .unwrap();
     assert!(exp_count >= 9);
-    assert!(md_dir.join("media").exists());
     let imp_report = backup::import_markdown_or_json(
         rt.db_mut().unwrap(),
         &space_id,
@@ -918,8 +1014,7 @@ fn rejects_legacy_gcap_headers_and_enforces_strict_block_aad() {
     let dir = temp_vault("strict_format_and_aad");
     let ext = temp_vault("strict_format_ext");
 
-    // 1. Legacy `GCAP0001` AND `GCAP0004` archives must both be rejected cleanly by v5 reader
-    for magic in [b"GCAP0001", b"GCAP0004"] {
+    for magic in [b"GCAP0001", b"GCAP0004", b"GCAP0005"] {
         let legacy_path = ext.join(format!("legacy_{}.gcap", std::str::from_utf8(magic).unwrap()));
         let mut fake = magic.to_vec();
         fake.extend_from_slice(&[0u8; 96]);
@@ -933,7 +1028,6 @@ fn rejects_legacy_gcap_headers_and_enforces_strict_block_aad() {
     }
 
     let mut rt = VaultRuntime::open(&dir).unwrap();
-    // 2. Strict domain-separated AAD (`{object_id}:block_content`) prevents cross-field ciphertext substitution
     rt.enable_passphrase("UltraSecretPass2026!", 15, Some("passphrase"))
         .unwrap();
     let dek = rt.crypto.dek().copied().unwrap();
@@ -963,6 +1057,7 @@ fn rejects_legacy_gcap_headers_and_enforces_strict_block_aad() {
                 collection_ids: None,
                 initial_blocks: Some(vec![BlockInput {
                     id: None,
+                    sort_key: None,
                     block_type: "paragraph".into(),
                     content: "AAD Secret Block".into(),
                     props: json!({}),
@@ -1038,6 +1133,7 @@ fn crash_writer_helper() {
                 collection_ids: None,
                 initial_blocks: Some(vec![BlockInput {
                     id: None,
+                    sort_key: None,
                     block_type: "paragraph".into(),
                     content: "This committed encrypted write must survive exit(65).".into(),
                     props: json!({}),
@@ -1069,7 +1165,8 @@ fn true_subprocess_crash_recovery_on_encrypted_wal() {
     assert_eq!(status.code(), Some(65));
 
     let mut rt = VaultRuntime::open(&dir).unwrap();
-    let health = backup::verify_vault_health(rt.db().unwrap()).unwrap();
+    let vmk = rt.crypto.vmk().cloned();
+    let health = backup::verify_vault_health(rt.db().unwrap(), vmk.as_ref()).unwrap();
     assert!(health.integrity_ok && health.foreign_keys_ok);
 
     let boot = rt.db().unwrap().get_bootstrap(None, None).unwrap();
@@ -1105,7 +1202,7 @@ fn tag_update_rename_pin_and_inline_sync() {
         .clone();
 
     let created_tag = rt
-        .db()
+        .db_mut()
         .unwrap()
         .create_tag(CreateTagInput {
             space_id: space_id.clone(),
@@ -1118,8 +1215,7 @@ fn tag_update_rename_pin_and_inline_sync() {
     assert_eq!(created_tag.name, "OldTopic");
     assert!(!created_tag.pinned);
 
-    // Case-insensitive duplicate rejected (enforced by COLLATE NOCASE constraint AND app check)
-    let dup_err = rt.db().unwrap().create_tag(CreateTagInput {
+    let dup_err = rt.db_mut().unwrap().create_tag(CreateTagInput {
         space_id: space_id.clone(),
         name: "oldtopic".into(),
         color: "#10B981".into(),
@@ -1147,12 +1243,14 @@ fn tag_update_rename_pin_and_inline_sync() {
                 initial_blocks: Some(vec![
                     BlockInput {
                         id: None,
+                        sort_key: None,
                         block_type: "paragraph".into(),
                         content: "See #OldTopic and #OldTopicExtra in prose.".into(),
                         props: json!({}),
                     },
                     BlockInput {
                         id: None,
+                        sort_key: None,
                         block_type: "code".into(),
                         content: "const keep = '#OldTopic';".into(),
                         props: json!({}),
@@ -1214,7 +1312,7 @@ fn tag_merge_transfers_objects_queries_inline_and_metadata() {
         .clone();
 
     let src_tag = rt
-        .db()
+        .db_mut()
         .unwrap()
         .create_tag(CreateTagInput {
             space_id: space_id.clone(),
@@ -1225,7 +1323,7 @@ fn tag_merge_transfers_objects_queries_inline_and_metadata() {
         })
         .unwrap();
     let dst_tag = rt
-        .db()
+        .db_mut()
         .unwrap()
         .create_tag(CreateTagInput {
             space_id: space_id.clone(),
@@ -1263,6 +1361,7 @@ fn tag_merge_transfers_objects_queries_inline_and_metadata() {
                 collection_ids: None,
                 initial_blocks: Some(vec![BlockInput {
                     id: None,
+                    sort_key: None,
                     block_type: "paragraph".into(),
                     content: "Tracking #LegacyUI improvements".into(),
                     props: json!({}),
@@ -1317,7 +1416,7 @@ fn tag_merge_transfers_objects_queries_inline_and_metadata() {
         .unwrap();
 
     let saved_q = rt
-        .db()
+        .db_mut()
         .unwrap()
         .upsert_saved_query(UpsertQueryInput {
             id: None,
@@ -1372,23 +1471,26 @@ fn tag_merge_transfers_objects_queries_inline_and_metadata() {
 }
 
 #[test]
-fn clean_schema_v1_app_settings_ui_config_and_constraints() {
-    let dir = temp_vault("clean_schema_v1");
+fn clean_schema_v2_app_settings_ui_config_and_constraints() {
+    let dir = temp_vault("clean_schema_v2");
     let mut rt = VaultRuntime::open(&dir).unwrap();
 
-    // 1. Clean Schema v1 user_version
     let ver: i64 = rt
         .db()
         .unwrap()
         .conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 1);
+    assert_eq!(ver, 2);
 
-    // 2. DB-level COLLATE NOCASE uniqueness on tags
     let boot = rt.db().unwrap().get_bootstrap(None, None).unwrap();
     let space_id = boot.active_space.id.clone();
-    rt.db()
+    assert!(
+        boot.object_types.iter().any(|t| t.slug == "file"),
+        "Seeded v2 workspace must include builtin File object type"
+    );
+
+    rt.db_mut()
         .unwrap()
         .create_tag(CreateTagInput {
             space_id: space_id.clone(),
@@ -1408,7 +1510,6 @@ fn clean_schema_v1_app_settings_ui_config_and_constraints() {
         "UNIQUE(space_id, name COLLATE NOCASE) must enforce case-insensitive uniqueness in SQLite"
     );
 
-    // 3. Encrypted DB-backed app_settings roundtrip via bootstrap
     rt.db()
         .unwrap()
         .set_app_setting("theme", json!("dark"))
@@ -1418,7 +1519,6 @@ fn clean_schema_v1_app_settings_ui_config_and_constraints() {
         .set_app_setting("editorPrefs", json!({ "contentWidth": "wide", "showOutline": false }))
         .unwrap();
 
-    // 4. ObjectType ui_config persistence via update_object_type_ui_config AND upsert_object_type
     let page_ot = boot
         .object_types
         .iter()
@@ -1448,12 +1548,12 @@ fn clean_schema_v1_app_settings_ui_config_and_constraints() {
         .unwrap();
     assert_eq!(page_ot2.ui_config, custom_ui);
 
-    // 5. FK objects.cover_media_id REFERENCES media_assets(id) ON DELETE SET NULL
-    let png: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 11, 22, 33, 44];
+    // FK objects.cover_media_id REFERENCES file_assets(id) ON DELETE SET NULL
+    let png = make_tiny_png(11, 22, 33);
     let asset = rt
         .db_mut()
         .unwrap()
-        .store_image_asset(&space_id, "fk_cover.png", png)
+        .store_image_asset(&space_id, "fk_cover.png", &png)
         .unwrap();
     let obj = rt
         .db_mut()
@@ -1476,10 +1576,23 @@ fn clean_schema_v1_app_settings_ui_config_and_constraints() {
             None,
         )
         .unwrap();
+    // `object_asset_refs` has ON DELETE RESTRICT to prevent accidental deletion of referenced assets
+    assert!(
+        rt.db()
+            .unwrap()
+            .conn
+            .execute("DELETE FROM file_assets WHERE id = ?1", rusqlite::params![&asset.id])
+            .is_err()
+    );
     rt.db()
         .unwrap()
         .conn
-        .execute("DELETE FROM media_assets WHERE id = ?1", rusqlite::params![&asset.id])
+        .execute("DELETE FROM object_asset_refs WHERE asset_id = ?1", rusqlite::params![&asset.id])
+        .unwrap();
+    rt.db()
+        .unwrap()
+        .conn
+        .execute("DELETE FROM file_assets WHERE id = ?1", rusqlite::params![&asset.id])
         .unwrap();
     let reloaded = rt.db().unwrap().get_object_detail(&obj.object.id, None).unwrap();
     assert_eq!(reloaded.object.cover_media_id, None);
@@ -1521,6 +1634,7 @@ fn space_dashboard_computes_activity_streaks_on_this_day_and_rediscover() {
                 collection_ids: None,
                 initial_blocks: Some(vec![BlockInput {
                     id: None,
+                    sort_key: None,
                     block_type: "paragraph".into(),
                     content: "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen words".into(),
                     props: json!({}),
@@ -1548,6 +1662,7 @@ fn space_dashboard_computes_activity_streaks_on_this_day_and_rediscover() {
                 collection_ids: None,
                 initial_blocks: Some(vec![BlockInput {
                     id: None,
+                    sort_key: None,
                     block_type: "paragraph".into(),
                     content: "This forgotten concept has more than fifteen distinct words so that the rediscover card picks it reliably".into(),
                     props: json!({}),
@@ -1575,6 +1690,7 @@ fn space_dashboard_computes_activity_streaks_on_this_day_and_rediscover() {
                 collection_ids: None,
                 initial_blocks: Some(vec![BlockInput {
                     id: None,
+                    sort_key: None,
                     block_type: "todo".into(),
                     content: "Follow up on Home dashboard".into(),
                     props: json!({ "checked": false, "dueDate": "2026-11-24", "priority": "high" }),
@@ -1700,6 +1816,7 @@ fn space_dashboard_computes_activity_streaks_on_this_day_and_rediscover() {
             &empty_daily.object.id,
             vec![BlockInput {
                 id: None,
+                sort_key: None,
                 block_type: "paragraph".into(),
                 content: "Wrote my daily journal entry today".into(),
                 props: json!({}),
@@ -1732,7 +1849,7 @@ fn space_dashboard_computes_activity_streaks_on_this_day_and_rediscover() {
 }
 
 #[test]
-fn meta_null_clear_orphan_cas_blob_disk_gc_noop_save_and_validators() {
+fn meta_null_clear_orphan_blob_gc_revision_protection_and_noop_save() {
     let dir = temp_vault("opt_regression");
     let mut rt = VaultRuntime::open(&dir).unwrap();
     let dek = rt.crypto.dek().copied();
@@ -1746,21 +1863,20 @@ fn meta_null_clear_orphan_cas_blob_disk_gc_noop_save_and_validators() {
         .id
         .clone();
 
-    // 1. Validators reject unpadded dates and Windows reserved filenames while allowing `a..b.png`
     assert!(security::validate_date_yyyy_mm_dd("2026-6-5").is_err());
     assert_eq!(security::validate_date_yyyy_mm_dd("2026-06-05").unwrap(), "2026-06-05");
     assert!(security::validate_safe_filename("CON.png").is_err());
     assert!(security::validate_safe_filename("nul").is_err());
     assert_eq!(security::validate_safe_filename("a..b.png").unwrap(), "a..b.png");
 
-    // 2. Cover removal via JSON `"coverMediaId": null` clears field AND deletes orphaned CAS `.gblob` from disk!
-    let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 42, 43, 44, 45];
+    let png_bytes = make_tiny_png(42, 43, 44);
     let asset = rt
         .db_mut()
         .unwrap()
-        .store_image_asset(&space_id, "temp_cover.png", png_bytes)
+        .store_image_asset(&space_id, "temp_cover.png", &png_bytes)
         .unwrap();
-    let blob_file = blob_store::blob_path(&dir, &asset.sha256).unwrap();
+    let blob_id = rt.db().unwrap().load_image_asset(&asset.id).unwrap().sha256;
+    let blob_file = blob_store::gblob_path(&dir, &blob_id).unwrap();
     assert!(blob_file.is_file());
 
     let obj = rt
@@ -1781,6 +1897,7 @@ fn meta_null_clear_orphan_cas_blob_disk_gc_noop_save_and_validators() {
                 collection_ids: None,
                 initial_blocks: Some(vec![BlockInput {
                     id: None,
+                    sort_key: None,
                     block_type: "paragraph".into(),
                     content: "Unchanged text".into(),
                     props: json!({}),
@@ -1791,16 +1908,29 @@ fn meta_null_clear_orphan_cas_blob_disk_gc_noop_save_and_validators() {
         .unwrap();
     assert_eq!(obj.object.cover_media_id.as_deref(), Some(asset.id.as_str()));
 
+    // Save a block edit while `cover_media_id` is set so pre-edit `object_revisions` + `revision_asset_refs` pin `asset`
+    rt.db_mut()
+        .unwrap()
+        .save_object_blocks_detail(
+            &obj.object.id,
+            vec![BlockInput {
+                id: Some(obj.blocks[0].id.clone()),
+                sort_key: Some(obj.blocks[0].sort_key.clone()),
+                block_type: "paragraph".into(),
+                content: "Edited text so revision captures cover ref".into(),
+                props: json!({}),
+            }],
+            None,
+            dek.as_ref(),
+        )
+        .unwrap();
+
     let patch: UpdateObjectMetaInput = serde_json::from_value(json!({
         "id": obj.object.id,
         "coverMediaId": null,
         "icon": null
     }))
     .unwrap();
-    assert_eq!(patch.cover_media_id, Some(None));
-    assert_eq!(patch.icon, Some(None));
-    assert_eq!(patch.cover_color, None);
-
     let updated = rt
         .db_mut()
         .unwrap()
@@ -1809,17 +1939,63 @@ fn meta_null_clear_orphan_cas_blob_disk_gc_noop_save_and_validators() {
     assert_eq!(updated.object.cover_media_id, None);
     assert_eq!(updated.object.icon, None);
     assert_eq!(updated.object.cover_color.as_deref(), Some("#2563EB"));
-    // Both SQLite row AND external CAS `.gblob` file must be removed!
-    assert!(rt.db().unwrap().load_image_asset(&asset.id).is_err());
+
+    // While pre-update revision still references `asset`, GC MUST protect the `.gblob`!
+    let empty_set = HashSet::new();
+    let _ = rt.db_mut().unwrap().run_gc_sweep(&empty_set, &empty_set).unwrap();
     assert!(
-        !blob_file.exists(),
-        "Orphaned CAS .gblob file must be deleted from disk after commit"
+        blob_file.is_file(),
+        "GC must NOT delete .gblob while a revision_asset_ref still points to it"
     );
 
-    // 3. No-op block save must NOT bump revision
-    let rev_before = updated.object.revision;
+    // Once the object (and its revisions) are purged, GC reclaims both `file_assets` and `.gblob`!
+    rt.db_mut()
+        .unwrap()
+        .purge_object(&obj.object.id, dek.as_ref())
+        .unwrap();
+    let _ = rt.db_mut().unwrap().run_gc_sweep(&empty_set, &empty_set).unwrap();
+    assert!(rt.db().unwrap().load_image_asset(&asset.id).is_err());
+    assert!(!blob_file.exists());
+    assert_eq!(rt.db().unwrap().total_ready_blob_disk_bytes(), 0);
+
+    // No-op block save must NOT bump revision
+    let obj2 = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id,
+                type_id: boot
+                    .object_types
+                    .iter()
+                    .find(|t| t.slug == "page")
+                    .unwrap()
+                    .id
+                    .clone(),
+                title: "Noop Save Note".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: None,
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: Some(vec![BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "paragraph".into(),
+                    content: "Unchanged text".into(),
+                    props: json!({}),
+                }]),
+            },
+            dek.as_ref(),
+        )
+        .unwrap();
+    let rev_before = obj2.object.revision;
     let same_blocks = vec![BlockInput {
-        id: Some(updated.blocks[0].id.clone()),
+        id: Some(obj2.blocks[0].id.clone()),
+        sort_key: Some(obj2.blocks[0].sort_key.clone()),
         block_type: "paragraph".into(),
         content: "Unchanged text".into(),
         props: json!({}),
@@ -1827,7 +2003,7 @@ fn meta_null_clear_orphan_cas_blob_disk_gc_noop_save_and_validators() {
     let after_noop = rt
         .db_mut()
         .unwrap()
-        .save_object_blocks_detail(&updated.object.id, same_blocks, Some(rev_before), dek.as_ref())
+        .save_object_blocks_detail(&obj2.object.id, same_blocks, Some(rev_before), dek.as_ref())
         .unwrap();
     assert_eq!(after_noop.object.revision, rev_before);
 
@@ -1842,14 +2018,13 @@ fn object_type_layout_single_source_of_truth() {
     let boot = rt.db().unwrap().get_bootstrap(None, None).unwrap();
     let space_id = boot.active_space.id.clone();
 
-    // 1. Clean v1 schema must NOT contain objects.layout and MUST contain object_types.layout
     {
         let db = rt.db().unwrap();
         let ver: i64 = db
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 1);
+        assert_eq!(ver, 2);
 
         let mut stmt = db.conn.prepare("PRAGMA table_info(objects)").unwrap();
         let obj_cols: Vec<String> = stmt
@@ -1857,10 +2032,7 @@ fn object_type_layout_single_source_of_truth() {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert!(
-            !obj_cols.iter().any(|c| c == "layout"),
-            "objects table must not have redundant layout column"
-        );
+        assert!(!obj_cols.iter().any(|c| c == "layout"));
 
         let mut ot_stmt = db.conn.prepare("PRAGMA table_info(object_types)").unwrap();
         let ot_cols: Vec<String> = ot_stmt
@@ -1872,7 +2044,6 @@ fn object_type_layout_single_source_of_truth() {
         assert!(!ot_cols.iter().any(|c| c == "default_layout"));
     }
 
-    // 2. update_object_type_layout updates weblink type layout cleanly & rejects invalid values
     let weblink_ot = boot
         .object_types
         .iter()
@@ -1905,6 +2076,858 @@ fn object_type_layout_single_source_of_truth() {
         .find(|t| t.id == weblink_ot.id)
         .unwrap();
     assert_eq!(weblink_ot2.layout, "standard");
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// =========================================================================
+// STORAGE ENGINE V2 ACCEPTANCE TESTS (SPECIFICATION §9)
+// =========================================================================
+
+#[test]
+fn v2_universal_files_boundary_sizes_no_fts_body_index_and_domain_dedup() {
+    let dir = temp_vault("v2_universal_files");
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+    rt.enable_passphrase("V2AcceptPassphrase2026!", 15, Some("passphrase"))
+        .unwrap();
+    let dek = rt.crypto.dek().copied();
+
+    let boot = rt.db().unwrap().get_bootstrap(None, dek.as_ref()).unwrap();
+    let space1 = boot.active_space.id.clone();
+    let space2 = rt
+        .db_mut()
+        .unwrap()
+        .create_space(CreateSpaceInput {
+            name: "Second Isolated Space".into(),
+            icon: "briefcase".into(),
+            color: "#10B981".into(),
+            description: String::new(),
+        })
+        .unwrap()
+        .id;
+
+    // 1. Boundary sizes: 0 B, 1 B, 1 MiB - 1, 1 MiB, 1 MiB + 1, and 2.25 MiB (multi-chunk)
+    let chunk_sz = blob_store::CHUNK_PLAIN_BYTES;
+    let boundary_sizes = [
+        0usize,
+        1,
+        chunk_sz - 1,
+        chunk_sz,
+        chunk_sz + 1,
+        chunk_sz * 2 + 262_144,
+    ];
+
+    for (idx, &sz) in boundary_sizes.iter().enumerate() {
+        let payload: Vec<u8> = (0..sz)
+            .map(|i| ((i.wrapping_mul(31).wrapping_add(idx * 17)) & 0xFF) as u8)
+            .collect();
+        let fname = format!("archive_case_{idx}.zip");
+        let summary = rt
+            .db_mut()
+            .unwrap()
+            .store_bytes_as_file_asset(&space1, false, &fname, &payload, OriginZone::Internet)
+            .unwrap();
+        assert_eq!(summary.size_bytes, sz as i64);
+        assert_eq!(summary.preview_kind, "card");
+        assert!(summary.store_available);
+
+        let file_obj = rt
+            .db_mut()
+            .unwrap()
+            .create_standalone_file_object(&space1, &summary, false, dek.as_ref())
+            .unwrap();
+
+        let access = rt
+            .db()
+            .unwrap()
+            .authorize_asset_access(
+                &AssetOwnerScope {
+                    space_id: space1.clone(),
+                    owner_kind: "object".into(),
+                    owner_id: Some(file_obj.object.id.clone()),
+                    asset_id: summary.id.clone(),
+                },
+                true,
+            )
+            .unwrap();
+        let mut decrypted = Vec::with_capacity(sz);
+        blob_store::stream_decrypt_verified_blob(
+            &dir,
+            &access.domain,
+            &access.blob_id_hex,
+            &access.dek,
+            access.byte_len,
+            &access.content_hmac,
+            None,
+            &mut decrypted,
+        )
+        .unwrap();
+        assert_eq!(decrypted, payload, "Exact roundtrip failed for boundary size {sz}");
+    }
+
+    // 2. Search boundary: File body contents MUST NEVER be indexed in FTS5!
+    let body_secret = "UNIQUE_UNINDEXED_FILE_BODY_NEEDLE_778899";
+    let md_bytes = format!("# Spec File\n\nSecret inside attached file: {body_secret}\n").into_bytes();
+    let md_asset = rt
+        .db_mut()
+        .unwrap()
+        .store_bytes_as_file_asset(
+            &space1,
+            false,
+            "architecture_spec.md",
+            &md_bytes,
+            OriginZone::LocalUntrusted,
+        )
+        .unwrap();
+    assert_eq!(md_asset.preview_kind, "text");
+
+    let file_obj = rt
+        .db_mut()
+        .unwrap()
+        .create_standalone_file_object(&space1, &md_asset, false, dek.as_ref())
+        .unwrap();
+    assert!(file_obj.asset_refs.contains_key("primary_file"));
+
+    let fts_body_hits = rt
+        .db()
+        .unwrap()
+        .search_objects(&space1, body_secret, 10, dek.as_ref())
+        .unwrap();
+    assert!(
+        fts_body_hits.is_empty(),
+        "File body text must NEVER be indexed in FTS5"
+    );
+
+    // Searching by File object title DOES hit, and reusable asset prefix search hits non-confidential files!
+    let title_hits = rt
+        .db()
+        .unwrap()
+        .search_objects(&space1, "architecture_spec", 10, dek.as_ref())
+        .unwrap();
+    assert!(title_hits.iter().any(|h| h.object_id == file_obj.object.id));
+
+    let reusable = rt
+        .db()
+        .unwrap()
+        .search_reusable_file_assets(&space1, "ARCH", 20, None)
+        .unwrap();
+    assert!(reusable.iter().any(|a| a.id == md_asset.id));
+
+    // 3. Domain-scoped deduplication:
+    // - Same `(space1, protection=0)` reuses existing `blob_id`
+    // - `(space2, protection=0)` or `(space1, protection=1)` derives an isolated `blob_id`!
+    let md_dup_same = rt
+        .db_mut()
+        .unwrap()
+        .store_bytes_as_file_asset(
+            &space1,
+            false,
+            "copy_of_spec.md",
+            &md_bytes,
+            OriginZone::LocalUntrusted,
+        )
+        .unwrap();
+    let md_space2 = rt
+        .db_mut()
+        .unwrap()
+        .store_bytes_as_file_asset(
+            &space2,
+            false,
+            "space2_spec.md",
+            &md_bytes,
+            OriginZone::LocalUntrusted,
+        )
+        .unwrap();
+    let md_conf = rt
+        .db_mut()
+        .unwrap()
+        .store_bytes_as_file_asset(
+            &space1,
+            true,
+            "secret_hidden_name.md",
+            &md_bytes,
+            OriginZone::LocalUntrusted,
+        )
+        .unwrap();
+
+    let bid_1: String = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row("SELECT blob_id FROM file_assets WHERE id = ?1", [&md_asset.id], |r| r.get(0))
+        .unwrap();
+    let bid_dup: String = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row("SELECT blob_id FROM file_assets WHERE id = ?1", [&md_dup_same.id], |r| r.get(0))
+        .unwrap();
+    let bid_sp2: String = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row("SELECT blob_id FROM file_assets WHERE id = ?1", [&md_space2.id], |r| r.get(0))
+        .unwrap();
+    let bid_conf: String = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row("SELECT blob_id FROM file_assets WHERE id = ?1", [&md_conf.id], |r| r.get(0))
+        .unwrap();
+
+    assert_eq!(bid_1, bid_dup, "Same (space_id, protection) must deduplicate underlying .gblob");
+    assert_ne!(bid_1, bid_sp2, "Different spaces must NOT share or link blob_id");
+    assert_ne!(bid_1, bid_conf, "Normal and confidential domains must NOT share blob_id");
+
+    // Confidential filename must NOT appear in reusable picker or plaintext SQLite column!
+    let conf_picker = rt
+        .db()
+        .unwrap()
+        .search_reusable_file_assets(&space1, "secret_hidden", 20, None)
+        .unwrap();
+    assert!(conf_picker.is_empty());
+    let (raw_conf_name, raw_norm_col): (String, Option<String>) = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row(
+            "SELECT display_name, normalized_name FROM file_assets WHERE id = ?1",
+            [&md_conf.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(!raw_conf_name.contains("secret_hidden"));
+    assert!(raw_norm_col.is_none());
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_strict_utf8_text_preview_bidi_escape_and_unsafe_fallbacks() {
+    let dir = temp_vault("v2_text_preview");
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+    let boot = rt.db().unwrap().get_bootstrap(None, None).unwrap();
+    let space_id = boot.active_space.id;
+
+    // 1. Valid UTF-8 with Trojan-Source Bidi overrides -> previewable with visible ⟦U+202E⟧ escaping
+    let trojan_src = "fn check() {\n    // safe \u{202E}evil\u{202C}\n}\n";
+    let rs_asset = rt
+        .db_mut()
+        .unwrap()
+        .store_bytes_as_file_asset(
+            &space_id,
+            false,
+            "trojan.rs",
+            trojan_src.as_bytes(),
+            OriginZone::Internet,
+        )
+        .unwrap();
+    assert_eq!(rs_asset.preview_kind, "text");
+    let preview = db::decode_strict_utf8_text_preview(&rs_asset, trojan_src.as_bytes());
+    assert!(preview.previewable);
+    assert!(!preview.text.contains('\u{202E}'));
+    assert!(preview.text.contains("\u{27E6}U+202E\u{27E7}"));
+    assert_eq!(preview.total_lines, 4);
+
+    // 2. Invalid UTF-8 bytes in `.txt` -> graceful fallback (`previewable == false`)
+    let non_utf8: &[u8] = &[0x82, 0xA0, 0xFF, 0xFE, 0x00, 0x10];
+    let bad_txt = rt
+        .db_mut()
+        .unwrap()
+        .store_bytes_as_file_asset(&space_id, false, "legacy_sjis.txt", non_utf8, OriginZone::Internet)
+        .unwrap();
+    let bad_preview = db::decode_strict_utf8_text_preview(&bad_txt, non_utf8);
+    assert!(!bad_preview.previewable);
+
+    // 3. `.svg`, `.html`, `.exe` MUST always classify as `"card"`, NEVER `"image"` or `"text"`!
+    for (fname, body) in [
+        ("vector.svg", b"<svg onload='alert(1)'></svg>".as_slice()),
+        ("page.html", b"<!doctype html><script>alert(1)</script>".as_slice()),
+        ("tool.exe", b"MZ\x90\x00\x03\x00\x00\x00".as_slice()),
+    ] {
+        let summary = rt
+            .db_mut()
+            .unwrap()
+            .store_bytes_as_file_asset(&space_id, false, fname, body, OriginZone::Internet)
+            .unwrap();
+        assert_eq!(summary.preview_kind, "card", "{fname} must NEVER preview in-app");
+    }
+
+    // 4. Oversized `.log` (> 512 KiB) -> stored verbatim as `"card"`
+    let huge_log = vec![b'A'; security::MAX_TEXT_PREVIEW_BYTES + 1024];
+    let huge_summary = rt
+        .db_mut()
+        .unwrap()
+        .store_bytes_as_file_asset(&space_id, false, "server.log", &huge_log, OriginZone::LocalUntrusted)
+        .unwrap();
+    assert_eq!(huge_summary.preview_kind, "card");
+    assert_eq!(huge_summary.size_bytes, huge_log.len() as i64);
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_cdr_image_sanitization_strips_metadata_handles_animated_gif_and_rejects_bombs() {
+    // 1. Strip ancillary PNG metadata chunks (`tEXt`) and preserve exact small dimensions without upscaling
+    let mut png_with_meta = make_tiny_png(200, 100, 50);
+    let secret_meta = b"tEXtComment\0GPS_SECRET_EXIF_LAT_35_LON_139";
+    // Inject a valid PNG ancillary chunk right before IEND (last 12 bytes of PNG)
+    let iend_pos = png_with_meta.len() - 12;
+    let data_len = (secret_meta.len() - 4) as u32;
+    // Compute IEEE CRC32 for chunk type + data
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in secret_meta {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc = !crc;
+    let mut chunk_buf = Vec::new();
+    chunk_buf.extend_from_slice(&data_len.to_be_bytes());
+    chunk_buf.extend_from_slice(secret_meta);
+    chunk_buf.extend_from_slice(&crc.to_be_bytes());
+    png_with_meta.splice(iend_pos..iend_pos, chunk_buf);
+    assert!(png_with_meta
+        .windows(b"GPS_SECRET_EXIF".len())
+        .any(|w| w == b"GPS_SECRET_EXIF"));
+
+    let cdr_out = image_sanitizer::sanitize_image_bytes_in_memory(&png_with_meta, 384).unwrap();
+    assert_eq!(cdr_out.width, 4);
+    assert_eq!(cdr_out.height, 3);
+    assert!(!cdr_out.is_animated_source);
+    assert!(
+        !cdr_out
+            .bytes
+            .windows(b"GPS_SECRET_EXIF".len())
+            .any(|w| w == b"GPS_SECRET_EXIF"),
+        "CDR re-encoding must strip all metadata chunks"
+    );
+
+    // 2. Animated GIF -> static frame 0 PNG + `is_animated_source == true`
+    let gif_bytes = make_two_frame_gif();
+    let gif_cdr = image_sanitizer::sanitize_image_bytes_in_memory(&gif_bytes, 384).unwrap();
+    assert!(gif_cdr.is_animated_source);
+    assert_eq!(gif_cdr.mime_type, "image/png");
+    assert_eq!(gif_cdr.width, 6);
+    assert_eq!(gif_cdr.height, 5);
+
+    // 3. Header decompression bomb (20,000 x 20,000 > 12,000 px / 50 MP) rejected immediately!
+    let mut bomb = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    bomb.extend_from_slice(&13u32.to_be_bytes());
+    bomb.extend_from_slice(b"IHDR");
+    bomb.extend_from_slice(&20_000u32.to_be_bytes());
+    bomb.extend_from_slice(&20_000u32.to_be_bytes());
+    bomb.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    assert!(image_sanitizer::sanitize_image_bytes_in_memory(&bomb, 2048).is_err());
+
+    // 4. Disguised `.png` with PDF magic header -> classified as `"card"`, never `"image"`!
+    let dir = temp_vault("v2_fake_png");
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+    let space_id = rt.db().unwrap().get_bootstrap(None, None).unwrap().active_space.id;
+    let fake_png = rt
+        .db_mut()
+        .unwrap()
+        .store_bytes_as_file_asset(
+            &space_id,
+            false,
+            "disguised.png",
+            b"%PDF-1.7\nnot an image",
+            OriginZone::Internet,
+        )
+        .unwrap();
+    assert_eq!(fake_png.preview_kind, "card");
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_scoped_auth_confidential_migration_and_snapshot_gc_retention() {
+    let dir = temp_vault("v2_auth_gc_snap");
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+    rt.enable_passphrase("ScopedAuthPass2026!", 15, Some("passphrase"))
+        .unwrap();
+    let dek = rt.crypto.dek().copied();
+    let vmk = rt.crypto.vmk().cloned().unwrap();
+
+    let boot = rt.db().unwrap().get_bootstrap(None, dek.as_ref()).unwrap();
+    let space1 = boot.active_space.id.clone();
+    let page_type = boot
+        .object_types
+        .iter()
+        .find(|t| t.slug == "page")
+        .unwrap()
+        .id
+        .clone();
+    let space2 = rt
+        .db_mut()
+        .unwrap()
+        .create_space(CreateSpaceInput {
+            name: "Other Space".into(),
+            icon: "folder".into(),
+            color: "#F59E0B".into(),
+            description: String::new(),
+        })
+        .unwrap()
+        .id;
+
+    let doc_bytes = b"Confidential migration & snapshot GC payload";
+    let asset_norm = rt
+        .db_mut()
+        .unwrap()
+        .store_bytes_as_file_asset(&space1, false, "design.txt", doc_bytes, OriginZone::LocalUntrusted)
+        .unwrap();
+    let norm_blob_id: String = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row("SELECT blob_id FROM file_assets WHERE id = ?1", [&asset_norm.id], |r| r.get(0))
+        .unwrap();
+    let norm_blob_path = blob_store::gblob_path(&dir, &norm_blob_id).unwrap();
+    assert!(norm_blob_path.is_file());
+
+    let note = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id: space1.clone(),
+                type_id: page_type,
+                title: "Scoped Note".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: None,
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: Some(vec![BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "attachment".into(),
+                    content: String::new(),
+                    props: json!({ "assetId": asset_norm.id }),
+                }]),
+            },
+            dek.as_ref(),
+        )
+        .unwrap();
+
+    // 1. Cross-space authorization MUST fail!
+    let cross_space_err = rt.db().unwrap().authorize_asset_access(
+        &AssetOwnerScope {
+            space_id: space2,
+            owner_kind: "object".into(),
+            owner_id: Some(note.object.id.clone()),
+            asset_id: asset_norm.id.clone(),
+        },
+        true,
+    );
+    assert!(cross_space_err.is_err());
+
+    // 2. Create snapshot S1 while `norm_blob_id` is active (`retained_blobs.gbin` pins `norm_blob_id`!)
+    let subkeys = rt.current_subkeys().unwrap();
+    let _snap =
+        backup::create_atomic_snapshot(rt.db().unwrap(), &vmk, Some(&subkeys), "before_conf")
+            .unwrap();
+
+    // 3. Toggle note confidential -> migrates attachment to `protection = 1`
+    let conf_note = rt
+        .db_mut()
+        .unwrap()
+        .set_object_confidential(&note.object.id, true, dek.as_ref())
+        .unwrap();
+    let conf_asset_id = conf_note.blocks[0].props["assetId"].as_str().unwrap().to_string();
+    assert_ne!(conf_asset_id, asset_norm.id);
+
+    // Locked (`dek_unlocked = false`) access to confidential asset MUST fail with VaultLocked!
+    let locked_err = rt.db().unwrap().authorize_asset_access(
+        &AssetOwnerScope {
+            space_id: space1.clone(),
+            owner_kind: "object".into(),
+            owner_id: Some(note.object.id.clone()),
+            asset_id: conf_asset_id.clone(),
+        },
+        false,
+    );
+    assert!(matches!(locked_err, Err(AppError::VaultLocked)));
+
+    // 4. Soft-delete to Trash -> GC MUST NOT delete confidential blob!
+    let conf_blob_id: String = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row("SELECT blob_id FROM file_assets WHERE id = ?1", [&conf_asset_id], |r| r.get(0))
+        .unwrap();
+    let conf_blob_path = blob_store::gblob_path(&dir, &conf_blob_id).unwrap();
+    rt.db_mut().unwrap().soft_delete_object(&note.object.id).unwrap();
+    let retained =
+        backup::collect_snapshot_retained_blobs(&dir, rt.active_gen.as_deref(), &vmk).unwrap();
+    let empty_leases = HashSet::new();
+    let _ = rt.db_mut().unwrap().run_gc_sweep(&retained, &empty_leases).unwrap();
+    assert!(
+        conf_blob_path.is_file(),
+        "Blobs owned by objects in Trash must NEVER be deleted by GC"
+    );
+
+    // 5. Purge object -> `conf_blob_path` (not in snapshot S1) is deleted, while `norm_blob_path` (pinned by snapshot S1!) survives!
+    rt.db_mut()
+        .unwrap()
+        .purge_object(&note.object.id, dek.as_ref())
+        .unwrap();
+    let _ = rt.db_mut().unwrap().run_gc_sweep(&retained, &empty_leases).unwrap();
+    assert!(!conf_blob_path.exists(), "Unpinned purged blob must be deleted by GC");
+    assert!(
+        norm_blob_path.is_file(),
+        "Blob pinned by local snapshot retained_blobs.gbin must survive GC"
+    );
+
+    let health_pinned = backup::verify_vault_health(rt.db().unwrap(), Some(&vmk)).unwrap();
+    assert!(health_pinned.snapshot_only_blob_bytes > 0);
+
+    // 6. Purge inactive snapshots + re-run GC -> `norm_blob_path` is reclaimed too!
+    backup::purge_all_inactive_snapshots(&dir, rt.active_gen.as_deref()).unwrap();
+    let retained_after =
+        backup::collect_snapshot_retained_blobs(&dir, rt.active_gen.as_deref(), &vmk).unwrap();
+    assert!(retained_after.is_empty());
+    let _ = rt
+        .db_mut()
+        .unwrap()
+        .run_gc_sweep(&retained_after, &empty_leases)
+        .unwrap();
+    assert!(
+        !norm_blob_path.exists(),
+        "Once snapshots are purged, previously snapshot-pinned blob must be reclaimed"
+    );
+    assert_eq!(rt.db().unwrap().total_ready_blob_disk_bytes(), 0);
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v2_gcap_v6_vacuum_wipes_freelist_and_fails_closed_on_missing_blob() {
+    let dir = temp_vault("v2_gcap_freelist");
+    let ext = temp_vault("v2_gcap_freelist_ext");
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+    let boot = rt.db().unwrap().get_bootstrap(None, None).unwrap();
+    let space_id = boot.active_space.id;
+    let page_type = boot
+        .object_types
+        .iter()
+        .find(|t| t.slug == "page")
+        .unwrap()
+        .id
+        .clone();
+
+    // Create & purge a large multi-page note to create SQLite freelist pages before export
+    let big_note = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id: space_id.clone(),
+                type_id: page_type,
+                title: "Temporary Large Note".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: None,
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: Some(vec![BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "paragraph".into(),
+                    content: "DELETED_FREELIST_SENTINEL_".repeat(1500),
+                    props: json!({}),
+                }]),
+            },
+            None,
+        )
+        .unwrap();
+    rt.db_mut()
+        .unwrap()
+        .purge_object(&big_note.object.id, None)
+        .unwrap();
+
+    let asset = rt
+        .db_mut()
+        .unwrap()
+        .store_bytes_as_file_asset(
+            &space_id,
+            false,
+            "bundle.bin",
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            OriginZone::LocalUntrusted,
+        )
+        .unwrap();
+    let _fobj = rt
+        .db_mut()
+        .unwrap()
+        .create_standalone_file_object(&space_id, &asset, false, None)
+        .unwrap();
+
+    let subkeys = rt.current_subkeys().unwrap();
+    let gcap_ok = ext.join("clean_vacuumed.gcap");
+    backup::export_encrypted_vault(
+        rt.db().unwrap(),
+        subkeys.conf_dek.as_bytes(),
+        &gcap_ok,
+        "StrongExportPass2026!",
+    )
+    .unwrap();
+
+    // Stage & inspect exported DB inside `.gcap` v6 -> `freelist_count` MUST be 0!
+    let dir_verify = temp_vault("v2_gcap_verify_dst");
+    let mut rt_verify = VaultRuntime::open(&dir_verify).unwrap();
+    rt_verify
+        .import_encrypted_vault(&gcap_ok, "StrongExportPass2026!")
+        .unwrap();
+    let freelist_cnt: i64 = rt_verify
+        .db()
+        .unwrap()
+        .conn
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(freelist_cnt, 0, "GCAP v6 export must VACUUM away all freelist pages");
+
+    // Delete underlying `.gblob` on source vault -> export MUST fail closed with Integrity error!
+    let bid: String = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row("SELECT blob_id FROM file_assets WHERE id = ?1", [&asset.id], |r| r.get(0))
+        .unwrap();
+    std::fs::remove_file(blob_store::gblob_path(&dir, &bid).unwrap()).unwrap();
+    let gcap_bad = ext.join("missing_blob.gcap");
+    let bad_res = backup::export_encrypted_vault(
+        rt.db().unwrap(),
+        subkeys.conf_dek.as_bytes(),
+        &gcap_bad,
+        "StrongExportPass2026!",
+    );
+    assert!(
+        matches!(bad_res, Err(AppError::Integrity(_))),
+        "Export must fail closed if any referenced .gblob is missing"
+    );
+
+    drop(rt);
+    drop(rt_verify);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir_verify);
+    let _ = std::fs::remove_dir_all(&ext);
+}
+
+#[test]
+fn v2_delta_sync_fractional_sort_key_minimal_changelog_and_conflict_revision_protection() {
+    let dir = temp_vault("v2_delta_sync");
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+    let boot = rt.db().unwrap().get_bootstrap(None, None).unwrap();
+    let space_id = boot.active_space.id;
+    let page_type = boot
+        .object_types
+        .iter()
+        .find(|t| t.slug == "page")
+        .unwrap()
+        .id
+        .clone();
+
+    // 1. Create a 4-block note
+    let created = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id: space_id.clone(),
+                type_id: page_type,
+                title: "Delta Sync Fractional Test".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: None,
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: Some(
+                    (1..=4)
+                        .map(|i| BlockInput {
+                            id: Some(format!("blk_fixed_{i}")),
+                            sort_key: None,
+                            block_type: "paragraph".into(),
+                            content: format!("Paragraph {i}"),
+                            props: json!({}),
+                        })
+                        .collect(),
+                ),
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(created.blocks.len(), 4);
+    assert!(created.blocks.windows(2).all(|w| w[0].sort_key < w[1].sort_key));
+
+    // Clear baseline change log so we measure ONLY the incremental mid-document insertion!
+    rt.db_mut()
+        .unwrap()
+        .conn
+        .execute("DELETE FROM sync_change_log", [])
+        .unwrap();
+
+    // 2. Insert 1 new block between block 2 and block 3, preserving existing sort_keys!
+    let mut next_inputs: Vec<BlockInput> = created
+        .blocks
+        .iter()
+        .map(|b| BlockInput {
+            id: Some(b.id.clone()),
+            sort_key: Some(b.sort_key.clone()),
+            block_type: b.block_type.clone(),
+            content: b.content.clone(),
+            props: b.props.clone(),
+        })
+        .collect();
+    next_inputs.insert(
+        2,
+        BlockInput {
+            id: Some("blk_inserted_mid".into()),
+            sort_key: None,
+            block_type: "paragraph".into(),
+            content: "Inserted Middle Block".into(),
+            props: json!({}),
+        },
+    );
+    let after_insert = rt
+        .db_mut()
+        .unwrap()
+        .save_object_blocks_detail(&created.object.id, next_inputs, None, None)
+        .unwrap();
+    assert_eq!(after_insert.blocks.len(), 5);
+    assert!(after_insert.blocks.windows(2).all(|w| w[0].sort_key < w[1].sort_key));
+
+    // Verify ONLY `blk_inserted_mid` was logged as a `block` upsert in `sync_change_log`!
+    let logged_block_ids: Vec<(String, String)> = {
+        let mut stmt = rt
+            .db()
+            .unwrap()
+            .conn
+            .prepare("SELECT entity_id, op FROM sync_change_log WHERE entity_type = 'block'")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(
+        logged_block_ids,
+        vec![("blk_inserted_mid".to_string(), "upsert".to_string())],
+        "Inserting 1 block with Fractional Indexing must emit ONLY 1 block upsert in sync_change_log"
+    );
+
+    // 3. Delete `blk_inserted_mid` -> emits `op = 'delete'` tombstone!
+    rt.db_mut()
+        .unwrap()
+        .conn
+        .execute("DELETE FROM sync_change_log", [])
+        .unwrap();
+    let without_mid: Vec<BlockInput> = after_insert
+        .blocks
+        .iter()
+        .filter(|b| b.id != "blk_inserted_mid")
+        .map(|b| BlockInput {
+            id: Some(b.id.clone()),
+            sort_key: Some(b.sort_key.clone()),
+            block_type: b.block_type.clone(),
+            content: b.content.clone(),
+            props: b.props.clone(),
+        })
+        .collect();
+    rt.db_mut()
+        .unwrap()
+        .save_object_blocks_detail(&created.object.id, without_mid, None, None)
+        .unwrap();
+    let tombstones: Vec<(String, String)> = {
+        let mut stmt = rt
+            .db()
+            .unwrap()
+            .conn
+            .prepare("SELECT entity_id, op FROM sync_change_log WHERE entity_type = 'block'")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(tombstones, vec![("blk_inserted_mid".to_string(), "delete".to_string())]);
+
+    // 4. Conflict backup revision (`is_conflict_backup = 1`) MUST survive >30 revision rotations!
+    rt.db_mut()
+        .unwrap()
+        .conn
+        .execute(
+            "UPDATE object_revisions SET is_conflict_backup = 1 WHERE id = (
+                SELECT id FROM object_revisions WHERE object_id = ?1 LIMIT 1
+            )",
+            [&created.object.id],
+        )
+        .unwrap();
+
+    for step in 0..35 {
+        let cur_detail = rt
+            .db()
+            .unwrap()
+            .get_object_detail(&created.object.id, None)
+            .unwrap();
+        let blocks_step = vec![BlockInput {
+            id: Some(cur_detail.blocks[0].id.clone()),
+            sort_key: Some(cur_detail.blocks[0].sort_key.clone()),
+            block_type: "paragraph".into(),
+            content: format!("Rotation edit step {step}"),
+            props: json!({}),
+        }];
+        rt.db_mut()
+            .unwrap()
+            .save_object_blocks_detail(&created.object.id, blocks_step, None, None)
+            .unwrap();
+    }
+
+    let detail_after_rot = rt
+        .db()
+        .unwrap()
+        .get_object_detail(&created.object.id, None)
+        .unwrap();
+    assert!(
+        detail_after_rot.has_conflict_backups,
+        "Conflict backup revision must survive 30-revision rotation indefinitely"
+    );
+    let revs = rt
+        .db()
+        .unwrap()
+        .list_object_revisions(&created.object.id, None)
+        .unwrap();
+    assert!(revs.iter().any(|r| r.is_conflict_backup));
+
+    // Dismissing conflict backups clears `has_conflict_backups`
+    rt.db_mut()
+        .unwrap()
+        .dismiss_conflict_revisions(&created.object.id)
+        .unwrap();
+    let after_dismiss = rt
+        .db()
+        .unwrap()
+        .get_object_detail(&created.object.id, None)
+        .unwrap();
+    assert!(!after_dismiss.has_conflict_backups);
 
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);

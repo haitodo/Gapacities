@@ -9,22 +9,27 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Cursor, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use crate::error::{AppError, AppResult};
-use crate::vault_crypto::{LockedKey, ProtectionMode};
+use crate::vault_crypto::{LockedKey, ProtectionMode, UnwrappedVaultKeys};
 
 pub const ENCRYPTED_PREFIX: &str = "enc:v1:";
-pub const BACKUP_MAGIC: &[u8; 8] = b"GCAP0005";
-pub const BACKUP_HEADER_LEN: usize = 36 + 12; // 8B magic + 12B argon2 + 16B salt + 12B base_nonce
+pub const BACKUP_MAGIC: &[u8; 8] = b"GCAP0006";
+pub const BACKUP_KDF_PROFILE_ARGON2_V1: u8 = 1;
+pub const BACKUP_HEADER_LEN: usize = 8 + 1 + 3 + 16 + 12; // 8B magic + 1B profile + 3B flags + 16B salt + 12B seed = 40B
 pub const BACKUP_TAG_LEN: usize = 16;
 pub const BACKUP_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB streaming AEAD chunks
-const MAX_BACKUP_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+const MAX_BACKUP_CHUNK_SIZE: usize = 1024 * 1024;
 pub const ARGON2_MEM_KIB: u32 = 65_536;
 pub const ARGON2_TIME_COST: u32 = 3;
 pub const ARGON2_LANES: u32 = 4;
-pub const MAX_MEDIA_BYTES: usize = 25 * 1024 * 1024; // 25 MiB cap per local asset
+pub const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024; // 32 MiB cap for raster image preview
+pub const MAX_TEXT_PREVIEW_BYTES: usize = 512 * 1024; // 512 KiB cap for strict UTF-8 text preview
+pub const MAX_BLOB_STREAM_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB cap per file blob
 const MAX_LOCKOUT_BACKOFF_SECS: u64 = 60;
 
 /// Runtime in-memory cryptographic session. All secret key material is page-locked & zeroized on drop or lock.
@@ -33,6 +38,11 @@ pub struct VaultCryptoState {
     pub auto_lock_minutes: u32,
     vmk: Option<LockedKey>,
     dek: Option<LockedKey>,
+    normal_att_root: Option<LockedKey>,
+    conf_att_root: Option<LockedKey>,
+    pub logical_vault_id: [u8; 16],
+    pub device_id: String,
+    pub session_epoch: Arc<AtomicU64>,
     pub failed_attempts: u32,
     pub lockout_until_epoch: Option<i64>,
     lockout_until_instant: Option<Instant>,
@@ -46,6 +56,11 @@ impl Default for VaultCryptoState {
             auto_lock_minutes: 15,
             vmk: None,
             dek: None,
+            normal_att_root: None,
+            conf_att_root: None,
+            logical_vault_id: [0u8; 16],
+            device_id: String::new(),
+            session_epoch: Arc::new(AtomicU64::new(1)),
             failed_attempts: 0,
             lockout_until_epoch: None,
             lockout_until_instant: None,
@@ -57,6 +72,14 @@ impl Default for VaultCryptoState {
 impl VaultCryptoState {
     pub fn is_locked(&self) -> bool {
         self.protection_mode.requires_passphrase() && self.vmk.is_none()
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.session_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_epoch(&self) -> u64 {
+        self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     pub fn touch(&mut self) {
@@ -86,13 +109,40 @@ impl VaultCryptoState {
         Ok(())
     }
 
+    /// Check unlocked status WITHOUT extending the idle auto-lock timer (used by background workers & polling).
+    pub fn require_unlocked_untouched(&mut self) -> AppResult<()> {
+        self.check_idle_lock();
+        if self.is_locked() {
+            return Err(AppError::VaultLocked);
+        }
+        Ok(())
+    }
+
     pub fn lock(&mut self) {
+        self.bump_epoch();
         // Dropping LockedKey overwrites key bytes in memory securely and unlocks RAM pages.
         self.vmk = None;
         self.dek = None;
+        self.normal_att_root = None;
+        self.conf_att_root = None;
+    }
+
+    pub fn set_unlocked_full(&mut self, keys: UnwrappedVaultKeys) {
+        self.bump_epoch();
+        self.vmk = Some(keys.vmk);
+        self.dek = Some(keys.conf_dek);
+        self.normal_att_root = Some(keys.normal_att_root);
+        self.conf_att_root = Some(keys.conf_att_root);
+        self.logical_vault_id = keys.logical_vault_id;
+        self.device_id = keys.device_id;
+        self.failed_attempts = 0;
+        self.lockout_until_epoch = None;
+        self.lockout_until_instant = None;
+        self.touch();
     }
 
     pub fn set_unlocked_keys(&mut self, vmk: LockedKey, dek: LockedKey) {
+        self.bump_epoch();
         self.vmk = Some(vmk);
         self.dek = Some(dek);
         self.failed_attempts = 0;
@@ -111,6 +161,14 @@ impl VaultCryptoState {
 
     pub fn conf_key_clone(&self) -> Option<LockedKey> {
         self.dek.clone()
+    }
+
+    pub fn normal_att_root(&self) -> Option<&LockedKey> {
+        self.normal_att_root.as_ref()
+    }
+
+    pub fn conf_att_root(&self) -> Option<&LockedKey> {
+        self.conf_att_root.as_ref()
     }
 
     /// Initialize persisted lockout state with monotonic clock anchoring to guard against backward NTP/wall-clock jumps.
@@ -407,11 +465,11 @@ fn chunk_aad(header: &[u8; BACKUP_HEADER_LEN], chunk_index: u64, is_final: u8) -
     aad
 }
 
-/// Streaming chunked AEAD writer for `.gcap` v5 (`GCAP0005`).
-/// Peak memory is constant (~1 MiB chunk buffer) regardless of vault/media total size.
+/// Streaming chunked `STREAM` AEAD writer for `.gcap` v6 (`GCAP0006`).
+/// Rejects unknown KDF profiles BEFORE running Argon2id; enforces fixed 1 MiB intermediate chunks + exact EOF.
 /// Wire format:
-///   Header (48B): [8B "GCAP0005"][4B m_kib][4B t_cost][4B p_cost][16B salt][12B base_nonce]
-///   Chunk frames: [4B pt_len BE][1B is_final (0|1)][pt_len ciphertext][16B GCM tag]
+///   Header (40B): [8B "GCAP0006"][1B kdf_profile_id][3B flags=0][16B salt][12B base_nonce]
+///   Chunk frames: [4B pt_len BE][1B is_final (0|1)][pt_len ciphertext][16B GCM/Poly1305 tag]
 pub struct GcapStreamWriter<W: Write> {
     inner: W,
     cipher: Aes256Gcm,
@@ -435,11 +493,10 @@ impl<W: Write> GcapStreamWriter<W> {
 
         let mut header = [0u8; BACKUP_HEADER_LEN];
         header[0..8].copy_from_slice(BACKUP_MAGIC);
-        header[8..12].copy_from_slice(&ARGON2_MEM_KIB.to_be_bytes());
-        header[12..16].copy_from_slice(&ARGON2_TIME_COST.to_be_bytes());
-        header[16..20].copy_from_slice(&ARGON2_LANES.to_be_bytes());
-        header[20..36].copy_from_slice(&salt);
-        header[36..48].copy_from_slice(&base_nonce);
+        header[8] = BACKUP_KDF_PROFILE_ARGON2_V1;
+        header[9..12].copy_from_slice(&[0u8; 3]);
+        header[12..28].copy_from_slice(&salt);
+        header[28..40].copy_from_slice(&base_nonce);
         inner.write_all(&header)?;
 
         Ok(Self {
@@ -456,6 +513,11 @@ impl<W: Write> GcapStreamWriter<W> {
 
     fn flush_chunk(&mut self, is_final: bool) -> AppResult<()> {
         let pt_len = self.buf.len();
+        if !is_final && pt_len != BACKUP_CHUNK_SIZE {
+            return Err(AppError::Crypto(
+                "Non-final GCAP0006 chunk must be exactly 1 MiB".into(),
+            ));
+        }
         let final_flag = if is_final { 1u8 } else { 0u8 };
         let nonce = chunk_nonce(&self.base_nonce, self.chunk_index);
         let aad = chunk_aad(&self.header, self.chunk_index, final_flag);
@@ -517,8 +579,8 @@ impl<W: Write> Write for GcapStreamWriter<W> {
     }
 }
 
-/// Streaming chunked AEAD reader for `.gcap` v5 (`GCAP0005`).
-/// Authenticates every chunk's order, header binding, and EOF finality (immune to truncation & reordering).
+/// Streaming chunked AEAD reader for `.gcap` v6 (`GCAP0006`).
+/// Validates KDF profile ID BEFORE running Argon2id, enforces fixed 1 MiB non-final chunks, and checks exact EOF.
 pub struct GcapStreamReader<R: Read> {
     inner: R,
     cipher: Aes256Gcm,
@@ -538,18 +600,28 @@ impl<R: Read> GcapStreamReader<R> {
         })?;
         if &header[0..8] != BACKUP_MAGIC {
             return Err(AppError::Integrity(
-                "Unrecognized backup file format header".into(),
+                "Unrecognized backup file format header (expected GCAP0006)".into(),
             ));
         }
-        let m_kib = u32::from_be_bytes(header[8..12].try_into().unwrap());
-        let t_cost = u32::from_be_bytes(header[12..16].try_into().unwrap());
-        let p_cost = u32::from_be_bytes(header[16..20].try_into().unwrap());
+        let profile_id = header[8];
+        if header[9..12] != [0u8; 3] || profile_id != BACKUP_KDF_PROFILE_ARGON2_V1 {
+            // Reject unknown KDF profiles BEFORE executing expensive Argon2id!
+            return Err(AppError::Integrity(
+                "Unsupported KDF profile or header flags in GCAP0006 archive".into(),
+            ));
+        }
         let mut salt = [0u8; 16];
-        salt.copy_from_slice(&header[20..36]);
+        salt.copy_from_slice(&header[12..28]);
         let mut base_nonce = [0u8; 12];
-        base_nonce.copy_from_slice(&header[36..48]);
+        base_nonce.copy_from_slice(&header[28..40]);
 
-        let key = derive_key_with_params(passphrase, &salt, m_kib, t_cost, p_cost)?;
+        let key = derive_key_with_params(
+            passphrase,
+            &salt,
+            ARGON2_MEM_KIB,
+            ARGON2_TIME_COST,
+            ARGON2_LANES,
+        )?;
         let cipher = Aes256Gcm::new_from_slice(&*key)
             .map_err(|_| AppError::Crypto("Invalid archive cipher key".into()))?;
 
@@ -580,6 +652,11 @@ impl<R: Read> GcapStreamReader<R> {
         let final_flag = frame_hdr[4];
         if pt_len > MAX_BACKUP_CHUNK_SIZE || (final_flag != 0 && final_flag != 1) {
             return Err(AppError::Integrity("Invalid backup chunk frame header".into()));
+        }
+        if final_flag == 0 && pt_len != BACKUP_CHUNK_SIZE {
+            return Err(AppError::Integrity(
+                "Non-final GCAP0006 chunk is smaller than 1 MiB (anti-DoS violation)".into(),
+            ));
         }
 
         self.plain_buf.clear();
@@ -793,6 +870,7 @@ pub fn validate_block_type(bt: &str) -> AppResult<&'static str> {
         "group" => Ok("group"),
         "object_ref" => Ok("object_ref"),
         "image" => Ok("image"),
+        "attachment" => Ok("attachment"),
         _ => Err(AppError::Validation(format!("Invalid block type: {bt}"))),
     }
 }

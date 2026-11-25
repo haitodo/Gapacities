@@ -1,14 +1,16 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { CircleDashed, Languages, ListTree, Network, PanelRight, Search } from "lucide-react";
+import { CircleDashed, Languages, ListTree, Network, PanelRight, Paperclip, Search } from "lucide-react";
 import { api, extractErrorCode, extractErrorMessage } from "./api/client";
 import { localizeTypePlural, translate, useI18n, type Language } from "./i18n";
 import { flushAllPendingSaves } from "./utils/flushRegistry";
+import { getActiveEditorFileDropHandler } from "./utils/fileDropBus";
 import { clearImageAssetCache } from "./utils/mediaCache";
 import { clearMentionTypeMetaCache } from "./components/BlockEditor";
 import type {
   AppRoute,
+  FileDropTicketPayload,
   ObjectDetail,
   ObjectType,
   PageLayout,
@@ -252,6 +254,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   }>({ open: false, section: "appearance", objectTypeId: null });
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [fileDragMode, setFileDragMode] = useState<null | "embed" | "import">(null);
 
   const openSettings = useCallback(
     (section: SettingsSection = "appearance", objectTypeId: string | null = null) => {
@@ -795,6 +798,24 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         setAddWeblinkState({ open: true });
         return;
       }
+      if (ot.slug === "file") {
+        try {
+          const ingested = await api.pickAndIngestFiles(bootstrap.activeSpace.id, null, true);
+          if (ingested.length === 0) return;
+          void refreshBootstrap(bootstrap.activeSpace.id);
+          const firstCreated = ingested.find((r) => r.createdObject)?.createdObject;
+          if (firstCreated) {
+            openObject(firstCreated.object.id);
+          }
+          pushToast(
+            translate(lang, "file.toast.importedAsObjects", { count: ingested.length }),
+            "success",
+          );
+        } catch (e) {
+          pushToast(extractErrorMessage(e), "error");
+        }
+        return;
+      }
       if (ot.slug === "daily_note") {
         const today = getLocalTodayYmd();
         try {
@@ -1000,6 +1021,95 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [activeTabId, tabs.length, securityStatus?.passphraseEnabled, navigate, goBack, goForward, newTab, closeTab, handleLockVault]);
 
+  // Native Tauri OS File Drag & Drop Coordinator:
+  // - Inside active BlockEditor -> delegates one-time DropTicket to embed at caret/drop Y
+  // - Anywhere else in workspace -> imports dropped file(s) as encrypted standalone File object(s)
+  const activeSpaceIdRef = useRef<string | null>(activeSpaceId);
+  activeSpaceIdRef.current = activeSpaceId;
+  const langLiveRef = useRef<Language>(lang);
+  langLiveRef.current = lang;
+
+  useEffect(() => {
+    let alive = true;
+    let unDrag: (() => void) | null = null;
+    let unDrop: (() => void) | null = null;
+
+    try {
+      listen<{ kind: string; count: number; logicalX: number; logicalY: number }>(
+        "vault:file-drag",
+        (ev) => {
+          if (!alive) return;
+          const p = ev.payload;
+          const ed = getActiveEditorFileDropHandler();
+          if (p.kind === "leave") {
+            ed?.onDragHover(0, 0, false);
+            setFileDragMode(null);
+            return;
+          }
+          if (ed && ed.isInsideEditor(p.logicalX, p.logicalY)) {
+            ed.onDragHover(p.logicalX, p.logicalY, true);
+            setFileDragMode("embed");
+          } else {
+            ed?.onDragHover(0, 0, false);
+            setFileDragMode("import");
+          }
+        },
+      )
+        .then((fn) => {
+          if (alive) unDrag = fn;
+          else fn();
+        })
+        .catch(() => {});
+
+      listen<FileDropTicketPayload>("vault:file-drop", async (ev) => {
+        if (!alive) return;
+        const payload = ev.payload;
+        const ed = getActiveEditorFileDropHandler();
+        ed?.onDragHover(0, 0, false);
+        setFileDragMode(null);
+
+        if (ed && ed.isInsideEditor(payload.logicalX, payload.logicalY)) {
+          const handled = await ed.onDropFiles(payload);
+          if (handled) return;
+        }
+
+        const sid = activeSpaceIdRef.current;
+        if (!sid) return;
+        try {
+          const results = await api.ingestDroppedFiles(payload.ticketId, sid, null, true);
+          if (results.length > 0) {
+            void refreshBootstrap(sid);
+            const firstObj = results.find((r) => r.createdObject)?.createdObject;
+            if (firstObj) {
+              openObject(firstObj.object.id);
+            }
+            pushToast(
+              translate(langLiveRef.current, "file.toast.importedAsObjects", {
+                count: results.length,
+              }),
+              "success",
+            );
+          }
+        } catch (err) {
+          pushToast(extractErrorMessage(err, langLiveRef.current), "error");
+        }
+      })
+        .then((fn) => {
+          if (alive) unDrop = fn;
+          else fn();
+        })
+        .catch(() => {});
+    } catch {
+      // Running outside Tauri (e.g. plain Vite browser dev)
+    }
+
+    return () => {
+      alive = false;
+      unDrag?.();
+      unDrop?.();
+    };
+  }, [openObject, pushToast, refreshBootstrap]);
+
   const syncActiveTabTitle = useCallback(
     (detail: ObjectDetail) => {
       setActiveObjectDetail(detail);
@@ -1041,11 +1151,12 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   const handleSwitchSpace = useCallback(
     async (sid: string) => {
       await flushAllPendingSaves(1500);
+      clearSensitiveCaches();
       setActiveSpaceId(sid);
       await refreshBootstrap(sid);
       navigate({ kind: "home" });
     },
-    [refreshBootstrap, navigate],
+    [refreshBootstrap, navigate, clearSensitiveCaches],
   );
   const handleOpenNewSpace = useCallback(() => setSimpleModal("space"), []);
   const handleOpenAddWeblink = useCallback(
@@ -1696,6 +1807,15 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
 
       {shortcutsOpen && <ShortcutsModal onClose={() => setShortcutsOpen(false)} />}
       </Suspense>
+
+      {fileDragMode && (
+        <div className="file-drop-window-banner">
+          <Paperclip size={14} style={{ color: "var(--accent)" }} />
+          <span>
+            {fileDragMode === "embed" ? t("file.drop.embedHint") : t("file.drop.importObjectHint")}
+          </span>
+        </div>
+      )}
 
       {/* Toasts */}
       <div className="toast-container">

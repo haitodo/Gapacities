@@ -80,6 +80,7 @@ const BUILTIN_TYPE_LABELS: Record<
   person: { en: "Person", enPlural: "People", ja: "人物", jaPlural: "人物" },
   meeting: { en: "Meeting", enPlural: "Meetings", ja: "ミーティング", jaPlural: "ミーティング" },
   weblink: { en: "Weblink", enPlural: "Weblinks", ja: "Webリンク", jaPlural: "Webリンク" },
+  file: { en: "File", enPlural: "Files", ja: "ファイル", jaPlural: "ファイル" },
   task: { en: "Task", enPlural: "Tasks", ja: "タスク", jaPlural: "タスク" },
 };
 
@@ -107,6 +108,8 @@ const BUILTIN_PROPERTY_LABELS_JA: Record<string, string> = {
   Attendees: "参加者",
   URL: "URL",
   Source: "ソース",
+  Format: "形式",
+  Size: "サイズ",
   Completed: "完了",
 };
 
@@ -118,6 +121,7 @@ const BUILTIN_OPTION_LABELS_JA: Record<string, string> = {
   Draft: "下書き",
   Active: "アクティブ",
   Archived: "アーカイブ",
+  Reference: "資料",
   Planning: "計画中",
   "In Progress": "進行中",
   Review: "レビュー",

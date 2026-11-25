@@ -5,23 +5,32 @@ pub mod db;
 pub mod diagnostics;
 pub mod error;
 pub mod graph;
+pub mod image_sanitizer;
 pub mod models;
 pub mod security;
+pub mod sync_primitives;
 pub mod vault_crypto;
 pub mod weblink;
+pub mod win_fs;
 pub mod window_state;
 
 #[cfg(test)]
 mod integration_tests;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
+use serde_json::json;
 use tauri::webview::NewWindowResponse;
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{DragDropEvent, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use url::Url;
 
-use crate::commands::{AppState, ReadPool, RuntimeInitState, VaultRuntime};
+use crate::commands::{
+    AppState, BlobLeaseTracker, DropTicketStore, PendingExportStore, ReadPool, RuntimeInitState,
+    VaultRuntime,
+};
 use crate::error::AppError;
+use crate::image_sanitizer::ScopedSanitizerPool;
 
 /// Strict WebView navigation allowlist: only permit the bundled local app origin
 /// (or local Vite dev server in debug builds). Any external/file/javascript navigation is denied.
@@ -55,9 +64,9 @@ pub fn run() {
                 .app_local_data_dir()
                 .expect("failed to resolve Windows LocalAppData directory");
             diagnostics::init(&app_data_dir.join("logs"));
-            diagnostics::log_event("INFO", "app", "Starting Gapacities desktop runtime");
+            diagnostics::log_event("INFO", "app", "Starting Gapacities Storage Engine v2 runtime");
 
-            let vault_dir = app_data_dir.join("vault");
+            let vault_dir = app_data_dir.join(vault_crypto::VAULT_V2_DIR_NAME);
             let webview_dir = app_data_dir.join("webview");
             let initial_bg = commands::read_saved_theme_color(&app_data_dir);
 
@@ -79,6 +88,11 @@ pub fn run() {
 
             let shared: Arc<Mutex<Option<VaultRuntime>>> = Arc::new(Mutex::new(None));
             let read_pool: Arc<Mutex<ReadPool>> = Arc::new(Mutex::new(ReadPool::default()));
+            let sanitizer_pool: Arc<ScopedSanitizerPool> = Arc::new(ScopedSanitizerPool::default());
+            let drop_tickets: Arc<DropTicketStore> = Arc::new(DropTicketStore::default());
+            let pending_exports: Arc<PendingExportStore> = Arc::new(PendingExportStore::default());
+            let blob_leases: Arc<BlobLeaseTracker> = Arc::new(BlobLeaseTracker::default());
+            let active_ingest_count: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
             let init_gate: Arc<(Mutex<RuntimeInitState>, Condvar)> =
                 Arc::new((Mutex::new(RuntimeInitState::Initializing), Condvar::new()));
             let (tx_present, rx_present) = mpsc::channel();
@@ -88,6 +102,11 @@ pub fn run() {
                 vault_dir: vault_dir.clone(),
                 inner: Arc::clone(&shared),
                 read_pool: Arc::clone(&read_pool),
+                sanitizer_pool: Arc::clone(&sanitizer_pool),
+                drop_tickets: Arc::clone(&drop_tickets),
+                pending_exports: Arc::clone(&pending_exports),
+                blob_leases: Arc::clone(&blob_leases),
+                active_ingest_count: Arc::clone(&active_ingest_count),
                 init_gate: Arc::clone(&init_gate),
                 first_presentation: Mutex::new(Some(tx_present)),
                 window_state: Arc::clone(&window_state_ctrl),
@@ -135,7 +154,7 @@ pub fn run() {
             });
 
             // Build hardened main WebView window cloaked with saved theme background (zero white flash).
-            // WebView2 user-data sits cleanly outside `vault/` in `app_data_dir/webview`.
+            // WebView2 user-data sits cleanly outside `vault-v2/` in `app_data_dir/webview`.
             let (initial_w, initial_h) = restore_plan
                 .as_ref()
                 .map(|p| p.initial_logical_size())
@@ -205,8 +224,69 @@ pub fn run() {
 
             let ws_ctrl = Arc::clone(&window_state_ctrl);
             let ws_win = window.clone();
+            let dd_shared = Arc::clone(&shared);
+            let dd_tickets = Arc::clone(&drop_tickets);
             window.on_window_event(move |event| {
                 ws_ctrl.on_window_event(&ws_win, event);
+                if let WindowEvent::DragDrop(drag_ev) = event {
+                    let scale = ws_win.scale_factor().unwrap_or(1.0).max(0.25);
+                    match drag_ev {
+                        DragDropEvent::Enter { paths, position } => {
+                            let _ = ws_win.emit(
+                                "vault:file-drag",
+                                json!({
+                                    "kind": "enter",
+                                    "count": paths.len(),
+                                    "logicalX": position.x / scale,
+                                    "logicalY": position.y / scale,
+                                }),
+                            );
+                        }
+                        DragDropEvent::Over { position } => {
+                            let _ = ws_win.emit(
+                                "vault:file-drag",
+                                json!({
+                                    "kind": "over",
+                                    "count": 0,
+                                    "logicalX": position.x / scale,
+                                    "logicalY": position.y / scale,
+                                }),
+                            );
+                        }
+                        DragDropEvent::Leave => {
+                            let _ = ws_win.emit(
+                                "vault:file-drag",
+                                json!({
+                                    "kind": "leave",
+                                    "count": 0,
+                                    "logicalX": 0.0,
+                                    "logicalY": 0.0,
+                                }),
+                            );
+                        }
+                        DragDropEvent::Drop { paths, position } => {
+                            if paths.is_empty() {
+                                return;
+                            }
+                            let epoch_opt = dd_shared.lock().ok().and_then(|g| {
+                                g.as_ref()
+                                    .filter(|rt| !rt.crypto.is_locked())
+                                    .map(|rt| rt.crypto.current_epoch())
+                            });
+                            if let Some(epoch) = epoch_opt
+                                && let Some(payload) = dd_tickets.issue_ticket(
+                                    epoch,
+                                    paths,
+                                    position.x / scale,
+                                    position.y / scale,
+                                )
+                            {
+                                let _ = ws_win.emit("vault:file-drop", payload);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             });
 
             // Failsafe: guarantee window reveal even if renderer fails to invoke `present_window`
@@ -220,9 +300,12 @@ pub fn run() {
             });
 
             // Active idle-lock watchdog: wakes every 15s to close SQLite handles, purge read pool,
-            // zeroize RAM keys, and notify the frontend even when the app sits completely untouched.
+            // kill CDR workers, zeroize RAM keys, and notify the frontend even when untouched.
             let wd_shared = Arc::clone(&shared);
             let wd_pool = Arc::clone(&read_pool);
+            let wd_san = Arc::clone(&sanitizer_pool);
+            let wd_tickets = Arc::clone(&drop_tickets);
+            let wd_exports = Arc::clone(&pending_exports);
             let wd_gate = Arc::clone(&init_gate);
             let wd_app = app.handle().clone();
             std::thread::spawn(move || {
@@ -239,6 +322,9 @@ pub fn run() {
                             if let Ok(mut rp) = wd_pool.lock() {
                                 rp.clear();
                             }
+                            wd_san.kill_all();
+                            wd_tickets.clear();
+                            wd_exports.clear();
                             true
                         } else {
                             false
@@ -256,9 +342,13 @@ pub fn run() {
             // Defer automatic 12-hour encrypted safety snapshot by 5s and run on a detached read-only connection
             let snap_shared = Arc::clone(&shared);
             let snap_gate = Arc::clone(&init_gate);
+            let snap_ingest = Arc::clone(&active_ingest_count);
             tauri::async_runtime::spawn_blocking(move || {
                 std::thread::sleep(Duration::from_secs(5));
                 if commands::wait_for_runtime_init(&snap_gate).is_err() {
+                    return;
+                }
+                if snap_ingest.load(Ordering::SeqCst) > 0 {
                     return;
                 }
                 let params = snap_shared.lock().ok().and_then(|guard| {
@@ -266,13 +356,14 @@ pub fn run() {
                         .as_ref()
                         .and_then(|rt| rt.detached_auto_snapshot_params())
                 });
-                if let Some((vdir, active_gen, db_path, gen_key, vmk)) = params {
+                if let Some((vdir, active_gen, db_path, gen_key, vmk, subkeys)) = params {
                     let _ = backup::create_atomic_snapshot_detached(
                         &vdir,
                         &active_gen,
                         &db_path,
                         &gen_key,
                         &vmk,
+                        Some(&subkeys),
                         "auto",
                     );
                 }
@@ -314,6 +405,7 @@ pub fn run() {
             commands::purge_object,
             commands::list_object_revisions,
             commands::restore_object_revision,
+            commands::dismiss_conflict_revisions,
             commands::list_templates,
             commands::upsert_template,
             commands::delete_template,
@@ -337,12 +429,22 @@ pub fn run() {
             commands::get_image_asset,
             commands::get_image_binary,
             commands::store_image_bytes,
+            commands::pick_and_ingest_files,
+            commands::ingest_dropped_files,
+            commands::store_clipboard_image,
+            commands::get_scoped_image_binary,
+            commands::get_text_file_preview,
+            commands::export_file_asset_dialog,
+            commands::rename_file_asset,
+            commands::search_reusable_file_assets,
+            commands::promote_asset_to_file_object,
             commands::fetch_url_metadata,
             commands::open_external_url,
             commands::get_vault_health,
             commands::create_snapshot,
             commands::list_snapshots,
             commands::restore_snapshot,
+            commands::purge_old_snapshots_and_gc,
             commands::export_encrypted_backup_dialog,
             commands::import_encrypted_backup_dialog,
             commands::export_markdown_dialog,

@@ -42,7 +42,9 @@ import {
   ListOrdered,
   Loader2,
   Minus,
+  Paperclip,
   Quote,
+  Search,
   Sparkles,
   Strikethrough,
   Underline,
@@ -53,7 +55,8 @@ import { loadLanguage, translate, useI18n, type TranslationKey } from "../i18n";
 import type {
   Block,
   BlockType,
-  CachedMediaAsset,
+  FileAssetSummary,
+  FileDropTicketPayload,
   ObjectDetail,
   ObjectSummary,
   ObjectType,
@@ -63,6 +66,7 @@ import type {
 import { BlockContextMenu, type BlockWidthMode } from "./BlockContextMenu";
 import { CapacitiesPlusIcon, CapacitiesSixDotsIcon } from "./BlockHandleIcons";
 import { BlockSelectionBar } from "./BlockSelectionBar";
+import { FileAttachmentCard, formatFileBytes, ScopedImageBlock } from "./FileAttachmentCard";
 import { CURATED_COLORS, StudioIcon } from "./Icon";
 import { MediaImage } from "./MediaImage";
 import {
@@ -71,13 +75,14 @@ import {
   serializeBlocksPlainText,
   type BlockRectEntry,
 } from "../utils/blockDnd";
+import { registerEditorFileDropHandler } from "../utils/fileDropBus";
 import {
   enqueueObjectSave,
   notifyObjectUpdated,
   registerFlushHandler,
   subscribeObjectUpdated,
 } from "../utils/flushRegistry";
-import { loadImageAssetCached, primeImageAssetFromBlob } from "../utils/mediaCache";
+import { buildScopedImageCacheKey, primeImageAssetFromBlob } from "../utils/mediaCache";
 import { getTagBadgeStyle, getTypeBadgeStyle } from "../utils/palette";
 import type { EditorPreferences } from "../utils/preferences";
 import {
@@ -152,6 +157,8 @@ interface BlockEditorProps {
   objectId: string;
   spaceId: string;
   initialBlocks: Block[];
+  assetRefs?: Record<string, FileAssetSummary>;
+  enableNativeDrop?: boolean;
   revision?: number;
   objectTypes: ObjectType[];
   tags?: Tag[];
@@ -200,7 +207,7 @@ interface BlockDragState {
 }
 
 interface ActivePopoverState {
-  kind: "slash" | "mention" | "tag" | "quick_create";
+  kind: "slash" | "mention" | "tag" | "quick_create" | "file_reuse";
   blockId: string;
   from: number;
   to: number;
@@ -236,7 +243,7 @@ interface HoveredHandleState {
 }
 
 const SLASH_OPTION_DEFS: {
-  type: BlockType | "insert_image" | "insert_object_ref";
+  type: BlockType | "insert_image" | "insert_file" | "reuse_file" | "insert_object_ref";
   labelKey: TranslationKey;
   descKey: TranslationKey;
   keywords: string;
@@ -257,6 +264,8 @@ const SLASH_OPTION_DEFS: {
   { type: "divider", labelKey: "editor.slash.divider.label", descKey: "editor.slash.divider.desc", keywords: "divider hr line 区切り線", icon: <Minus size={14} /> },
   { type: "insert_object_ref", labelKey: "editor.slash.embed.label", descKey: "editor.slash.embed.desc", keywords: "embed link card object ref 埋込 カード", icon: <Link2 size={14} /> },
   { type: "insert_image", labelKey: "editor.slash.image.label", descKey: "editor.slash.image.desc", keywords: "image photo picture media 画像", icon: <ImageIcon size={14} /> },
+  { type: "insert_file", labelKey: "editor.slash.file.label", descKey: "editor.slash.file.desc", keywords: "file attach pdf zip doc markdown ファイル 添付", icon: <Paperclip size={14} /> },
+  { type: "reuse_file", labelKey: "editor.slash.reuseFile.label", descKey: "editor.slash.reuseFile.desc", keywords: "reuse existing file space 再利用 保管 ファイル", icon: <Search size={14} /> },
 ];
 
 const TURN_INTO_TOOLBAR_TYPES: { type: BlockType; labelKey: TranslationKey; icon: React.ReactNode }[] = [
@@ -559,77 +568,18 @@ const EmbeddedObjectCard: React.FC<{
   );
 });
 
-const LocalImageBlock: React.FC<{
-  mediaId: string;
-  caption: string;
-  onCaptionChange: (v: string) => void;
-}> = React.memo(({ mediaId, caption, onCaptionChange }) => {
-  const { t } = useI18n();
-  const [asset, setAsset] = useState<CachedMediaAsset | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let alive = true;
-    setError(null);
-    setAsset(null);
-    loadImageAssetCached(mediaId)
-      .then((a) => {
-        if (alive) setAsset(a);
-      })
-      .catch((e) => {
-        if (alive) setError(extractErrorMessage(e));
-      });
-    return () => {
-      alive = false;
-    };
-  }, [mediaId]);
-
-  if (error) {
-    return (
-      <div className="block-callout warning">
-        <AlertTriangle size={15} />
-        <span>{t("editor.imageIntegrityError", { error })}</span>
-      </div>
-    );
-  }
-  if (!asset) {
-    return <div className="skeleton-box" style={{ height: 180, width: "100%", borderRadius: 10 }} />;
-  }
-
-  return (
-    <figure style={{ margin: "6px 0" }}>
-      <img
-        src={asset.objectUrl}
-        alt={caption || asset.filename}
-        style={{
-          maxWidth: "100%",
-          maxHeight: 460,
-          borderRadius: 10,
-          boxShadow: "var(--shadow-card)",
-          display: "block",
-        }}
-      />
-      <input
-        type="text"
-        value={caption}
-        onChange={(e) => onCaptionChange(e.target.value)}
-        placeholder={t("editor.imageCaptionPlaceholder", { filename: asset.filename })}
-        style={{
-          marginTop: 6,
-          width: "100%",
-          border: "none",
-          outline: "none",
-          background: "transparent",
-          fontSize: 12,
-          color: "var(--text-muted)",
-        }}
-      />
-    </figure>
-  );
-});
-
 const MARKDOWN_PASTE_HINT_RE =
   /(^#{1,3}\s|^[-*+]\s|^\d+\.\s|^\[[ xX]\]\s|^>\s|^```|\*\*[^*\n]+\*\*|~~[^~\n]+~~|==[^=\n]+==|`[^`\n]+`|@\[\[[^|\]]+\|[^\]]+\]\]|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/m;
+
+function buildSortKeyMap(blocks: readonly Block[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const b of blocks) {
+    if (b.id && b.sortKey) {
+      map.set(b.id, b.sortKey);
+    }
+  }
+  return map;
+}
 
 export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
   (
@@ -637,6 +587,8 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       objectId,
       spaceId,
       initialBlocks,
+      assetRefs = {},
+      enableNativeDrop = true,
       revision,
       objectTypes,
       tags = [],
@@ -689,6 +641,16 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     }>(null);
     const [popover, setPopover] = useState<ActivePopoverState | null>(null);
     const [mentionHits, setMentionHits] = useState<SearchHit[]>([]);
+    const [reusableFiles, setReusableFiles] = useState<FileAssetSummary[]>([]);
+    const [localAssetMap, setLocalAssetMap] = useState<Record<string, FileAssetSummary>>(() => ({
+      ...assetRefs,
+    }));
+    const [externalDropBar, setExternalDropBar] = useState<null | {
+      insertIndex: number;
+      top: number;
+      left: number;
+      width: number;
+    }>(null);
     const [portals, setPortals] = useState<Map<string, PortalEntry>>(() => new Map());
     const [toolbarSnap, setToolbarSnap] = useState<SelectionToolbarSnapshot | null>(null);
     const [turnIntoOpen, setTurnIntoOpen] = useState<boolean>(false);
@@ -726,6 +688,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     const objectIdRef = useRef<string>(objectId);
     const spaceIdRef = useRef<string>(spaceId);
     const revisionRef = useRef<number | undefined>(revision);
+    const knownSortKeysRef = useRef<Map<string, string>>(buildSortKeyMap(initialBlocks));
     const mountedObjectIdRef = useRef<string>(objectId);
     const dirtyTargetRef = useRef<{ objectId: string; blocks: LocalBlock[]; revision?: number } | null>(null);
     const saveTimerRef = useRef<number | null>(null);
@@ -788,10 +751,16 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     const placeholdersRef = useRef(placeholders);
     placeholdersRef.current = placeholders;
 
+    useEffect(() => {
+      if (!assetRefs) return;
+      setLocalAssetMap((prev) => ({ ...prev, ...assetRefs }));
+    }, [assetRefs]);
+
     // ---------- Persistence & Optimistic Concurrency Queue ----------
     const executeSave = useCallback(
       (targetId: string, snapBlocks: LocalBlock[], fallbackRev?: number): Promise<void> => {
-        const payload = localBlocksToBlockInputs(snapBlocks);
+        const sortMap = objectIdRef.current === targetId ? knownSortKeysRef.current : undefined;
+        const payload = localBlocksToBlockInputs(snapBlocks, sortMap);
         const queued = enqueueObjectSave(targetId, async () => {
           const liveRev = objectIdRef.current === targetId ? revisionRef.current : fallbackRev;
           try {
@@ -799,6 +768,10 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             if (objectIdRef.current === targetId) {
               ownSavedRevisionsRef.current.add(detail.object.revision);
               revisionRef.current = detail.object.revision;
+              knownSortKeysRef.current = buildSortKeyMap(detail.blocks);
+              if (detail.assetRefs) {
+                setLocalAssetMap((prev) => ({ ...prev, ...detail.assetRefs }));
+              }
               onSavedRef.current(detail);
             }
             notifyObjectUpdated(detail);
@@ -928,8 +901,12 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         setCollapsedLinkPill(null);
         return;
       } else {
-        // Keep card-mode mention popover open when explicitly launched via `/embed`
-        setPopover((prev) => (prev && prev.kind === "mention" && prev.mode === "card" ? prev : null));
+        // Keep card-mode mention or file_reuse popover open when explicitly launched via slash menu
+        setPopover((prev) =>
+          prev && ((prev.kind === "mention" && prev.mode === "card") || prev.kind === "file_reuse")
+            ? prev
+            : null,
+        );
       }
 
       // 2. Floating WYSIWYG selection toolbar (when non-empty TextSelection outside code blocks)
@@ -999,33 +976,210 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       setCollapsedLinkPill(null);
     }, []);
 
-    // ---------- Image & Weblink Helpers ----------
+    // ---------- Image, File Attachment & Weblink Helpers ----------
+    const insertAssetsAsBlocks = useCallback(
+      (
+        assets: FileAssetSummary[],
+        opts?: { replaceBlockId?: string; afterBlockId?: string; atIndex?: number },
+      ) => {
+        if (assets.length === 0) return;
+        setLocalAssetMap((prev) => {
+          const next = { ...prev };
+          for (const a of assets) next[a.id] = a;
+          return next;
+        });
+
+        const pmNodes = assets.map((asset) =>
+          asset.previewKind === "image"
+            ? gapacitiesSchema.nodes.image.create({
+                id: makeBlockId(),
+                mediaId: asset.id,
+                caption: "",
+                width: "standard",
+              })
+            : gapacitiesSchema.nodes.attachment.create({
+                id: makeBlockId(),
+                assetId: asset.id,
+                caption: "",
+                width: "standard",
+              }),
+        );
+
+        runImmediateStructuralAction((view) => {
+          const entries = listTopLevelBlocks(view.state.doc);
+          const nextChildren = entries.map((e) => e.node);
+          const trailingParaId = makeBlockId();
+          const trailingPara = gapacitiesSchema.nodes.paragraph.create({
+            id: trailingParaId,
+            width: "standard",
+          });
+
+          if (opts?.atIndex !== undefined) {
+            const clamped = Math.max(0, Math.min(nextChildren.length, opts.atIndex));
+            nextChildren.splice(clamped, 0, ...pmNodes);
+            if (clamped + pmNodes.length === nextChildren.length) {
+              nextChildren.push(trailingPara);
+            }
+          } else if (opts?.replaceBlockId) {
+            const idx = entries.findIndex((e) => e.id === opts.replaceBlockId);
+            if (idx >= 0) {
+              nextChildren.splice(idx, 1, ...pmNodes, trailingPara);
+            } else {
+              nextChildren.push(...pmNodes, trailingPara);
+            }
+          } else {
+            const targetId = opts?.afterBlockId || "";
+            const idx = entries.findIndex((e) => e.id === targetId);
+            const insertAt = idx >= 0 ? idx : Math.max(0, entries.length - 1);
+            const cur = entries[insertAt];
+            if (cur && cur.blockType === "paragraph" && cur.node.content.size === 0) {
+              nextChildren.splice(insertAt, 1, ...pmNodes, trailingPara);
+            } else {
+              nextChildren.splice(insertAt + 1, 0, ...pmNodes, trailingPara);
+            }
+          }
+
+          const tr = view.state.tr.replaceWith(
+            0,
+            view.state.doc.content.size,
+            Fragment.fromArray(nextChildren),
+          );
+          const focusTarget = findTopLevelBlockById(tr.doc, trailingParaId);
+          if (focusTarget) {
+            tr.setSelection(TextSelection.create(tr.doc, focusTarget.pos + 1));
+          }
+          view.dispatch(tr.scrollIntoView());
+          view.focus();
+        });
+      },
+      [runImmediateStructuralAction],
+    );
+
     const insertImageFile = useCallback(
       async (blockId: string, file: File) => {
         const targetId = objectIdRef.current;
         try {
           const b64 = await fileToBase64(file);
           const filename = file.name || `clipboard_${Date.now()}.png`;
-          const asset = await api.storeImageBytes(spaceIdRef.current, filename, b64);
-          primeImageAssetFromBlob(asset, file);
+          const summary = await api.storeClipboardImage(
+            spaceIdRef.current,
+            targetId,
+            b64,
+            filename,
+          );
+          const scopeKey = buildScopedImageCacheKey(
+            {
+              spaceId: spaceIdRef.current,
+              ownerKind: "object",
+              ownerId: targetId,
+              assetId: summary.id,
+            },
+            "view2048",
+          );
+          primeImageAssetFromBlob(
+            {
+              id: summary.id,
+              filename: summary.displayName,
+              mimeType: summary.mimeHint,
+              sizeBytes: summary.sizeBytes,
+              sha256: summary.id,
+            },
+            file,
+            scopeKey,
+          );
           if (objectIdRef.current !== targetId) return;
 
-          const imgNode = gapacitiesSchema.nodes.image.create({
-            id: makeBlockId(),
-            mediaId: asset.id,
-            caption: "",
-            width: "standard",
-          });
-          runImmediateStructuralAction((view) => {
-            insertNodeAfterOrReplaceEmptyBlock(view, blockId, imgNode);
-          });
+          insertAssetsAsBlocks([summary], { afterBlockId: blockId });
           onToastRef.current(translate(langRef.current, "editor.toast.imageSavedClipboard"), "success");
         } catch (err) {
           onToastRef.current(extractErrorMessage(err), "error");
         }
       },
-      [runImmediateStructuralAction],
+      [insertAssetsAsBlocks],
     );
+
+    // Register Native Tauri File Drop Target when active in main editor sheet
+    useEffect(() => {
+      if (!enableNativeDrop) return;
+      const computeDropGeometry = (logicalY: number) => {
+        const mountEl = pmMountRef.current;
+        if (!mountEl) return null;
+        const rows = mountEl.querySelectorAll<HTMLElement>(
+          ".pm-editor-content > .block-row[data-block-id]",
+        );
+        const rects: BlockRectEntry[] = [];
+        for (let i = 0; i < rows.length; i++) {
+          const id = rows[i].getAttribute("data-block-id");
+          if (!id) continue;
+          const r = rows[i].getBoundingClientRect();
+          rects.push({ id, top: r.top, bottom: r.bottom, left: r.left, right: r.right });
+        }
+        return computeBlockDropTarget(logicalY, rects, new Set());
+      };
+
+      return registerEditorFileDropHandler({
+        isInsideEditor: (logicalX: number, logicalY: number) => {
+          const root = editorRootRef.current;
+          if (!root || !root.isConnected) return false;
+          const scrollParent = findScrollContainer(root) || root;
+          const r = scrollParent.getBoundingClientRect();
+          return (
+            r.width > 0 &&
+            r.height > 0 &&
+            logicalX >= r.left &&
+            logicalX <= r.right &&
+            logicalY >= r.top &&
+            logicalY <= r.bottom
+          );
+        },
+        onDragHover: (_logicalX: number, logicalY: number, active: boolean) => {
+          if (!active) {
+            setExternalDropBar(null);
+            return;
+          }
+          const target = computeDropGeometry(logicalY);
+          if (target) {
+            setExternalDropBar({
+              insertIndex: target.insertIndex,
+              top: target.indicatorY,
+              left: target.indicatorLeft,
+              width: target.indicatorWidth,
+            });
+          }
+        },
+        onDropFiles: async (payload: FileDropTicketPayload) => {
+          setExternalDropBar(null);
+          const targetObjId = objectIdRef.current;
+          const targetSpaceId = spaceIdRef.current;
+          const dropGeo = computeDropGeometry(payload.logicalY);
+          try {
+            const ingested = await api.ingestDroppedFiles(
+              payload.ticketId,
+              targetSpaceId,
+              targetObjId,
+              false,
+            );
+            if (ingested.length === 0) return true;
+            if (objectIdRef.current === targetObjId) {
+              insertAssetsAsBlocks(
+                ingested.map((r) => r.asset),
+                dropGeo ? { atIndex: dropGeo.insertIndex } : undefined,
+              );
+              onToastRef.current(
+                translate(langRef.current, "editor.toast.filesAttached", {
+                  count: ingested.length,
+                }),
+                "success",
+              );
+            }
+            return true;
+          } catch (err) {
+            onToastRef.current(extractErrorMessage(err, langRef.current), "error");
+            return true;
+          }
+        },
+      });
+    }, [enableNativeDrop, insertAssetsAsBlocks]);
 
     const handleConvertPastedUrlToWeblink = useCallback(async () => {
       const prompt = urlPastePromptRef.current;
@@ -1218,8 +1372,28 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       };
     }, [popover?.kind === "mention" ? popover.query : null, spaceId, objectId]);
 
+    // Fetch reusable non-confidential files in Space when `file_reuse` popover is open
+    useEffect(() => {
+      if (!popover || popover.kind !== "file_reuse") return;
+      let alive = true;
+      api
+        .searchReusableFileAssets(spaceId, popover.query, 20)
+        .then((items) => {
+          if (alive) setReusableFiles(items);
+        })
+        .catch(() => {
+          if (alive) setReusableFiles([]);
+        });
+      return () => {
+        alive = false;
+      };
+    }, [popover?.kind === "file_reuse" ? popover.query : null, spaceId]);
+
     const applySlashAction = useCallback(
-      async (pop: ActivePopoverState, action: BlockType | "insert_image" | "insert_object_ref") => {
+      async (
+        pop: ActivePopoverState,
+        action: BlockType | "insert_image" | "insert_file" | "reuse_file" | "insert_object_ref",
+      ) => {
         const view = viewRef.current;
         if (!view) return;
         setPopover(null);
@@ -1243,25 +1417,67 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           return;
         }
 
+        if (action === "reuse_file") {
+          runImmediateStructuralAction((v) => {
+            v.dispatch(v.state.tr.delete(pop.from, pop.to));
+          });
+          setPopover({
+            kind: "file_reuse",
+            blockId: pop.blockId,
+            from: pop.from,
+            to: pop.from,
+            query: "",
+            index: 0,
+            mode: "card",
+            trigger: "@",
+            coords: pop.coords,
+          });
+          return;
+        }
+
+        if (action === "insert_file") {
+          runImmediateStructuralAction((v) => {
+            v.dispatch(v.state.tr.delete(pop.from, pop.to));
+          });
+          const targetId = objectIdRef.current;
+          try {
+            const ingested = await api.pickAndIngestFiles(spaceIdRef.current, targetId, false);
+            if (ingested.length === 0 || objectIdRef.current !== targetId) return;
+            insertAssetsAsBlocks(
+              ingested.map((r) => r.asset),
+              { replaceBlockId: pop.blockId },
+            );
+            onToastRef.current(
+              translate(langRef.current, "editor.toast.filesAttached", { count: ingested.length }),
+              "success",
+            );
+          } catch (e) {
+            onToastRef.current(extractErrorMessage(e), "error");
+          }
+          return;
+        }
+
         if (action === "insert_image") {
           runImmediateStructuralAction((v) => {
             v.dispatch(v.state.tr.delete(pop.from, pop.to));
           });
           const targetId = objectIdRef.current;
           try {
-            const asset = await api.pickAndStoreImage(spaceIdRef.current);
-            if (!asset || objectIdRef.current !== targetId) return;
-            const imgNode = gapacitiesSchema.nodes.image.create({
-              id: makeBlockId(),
-              mediaId: asset.id,
-              caption: "",
-              width: "standard",
-            });
-            runImmediateStructuralAction((v) => {
-              replaceBlockWithNode(v, pop.blockId, imgNode, true);
-            });
+            const ingested = await api.pickAndIngestFiles(spaceIdRef.current, targetId, false);
+            if (ingested.length === 0 || objectIdRef.current !== targetId) return;
+            insertAssetsAsBlocks(
+              ingested.map((r) => r.asset),
+              { replaceBlockId: pop.blockId },
+            );
+            const first = ingested[0].asset;
             onToastRef.current(
-              translate(langRef.current, "editor.toast.imageSavedLocal", { filename: asset.filename }),
+              first.previewKind === "image"
+                ? translate(langRef.current, "editor.toast.imageSavedLocal", {
+                    filename: first.displayName,
+                  })
+                : translate(langRef.current, "editor.toast.filesAttached", {
+                    count: ingested.length,
+                  }),
               "success",
             );
           } catch (e) {
@@ -1299,7 +1515,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           focusBlockById(v, pop.blockId, "start");
         });
       },
-      [runImmediateStructuralAction],
+      [insertAssetsAsBlocks, runImmediateStructuralAction],
     );
 
     const applyMentionPick = useCallback(
@@ -1467,7 +1683,9 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             ? mentionHits.length + inlineCreateTypes.length
             : pop.kind === "tag"
               ? filteredInlineTags.length + (pop.query.trim() && !exactInlineTagMatch ? 1 : 0)
-              : filteredQuickTypes.length;
+              : pop.kind === "file_reuse"
+                ? reusableFiles.length
+                : filteredQuickTypes.length;
 
       if (e.key === "ArrowDown" && count > 0) {
         e.preventDefault();
@@ -1505,6 +1723,12 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             void applyInlineTagPick(pop, filteredInlineTags[pop.index], filteredInlineTags[pop.index].name);
           } else {
             void applyInlineTagPick(pop, null, pop.query);
+          }
+        } else if (pop.kind === "file_reuse") {
+          const picked = reusableFiles[pop.index];
+          if (picked) {
+            setPopover(null);
+            insertAssetsAsBlocks([picked], { replaceBlockId: pop.blockId });
           }
         } else if (pop.kind === "quick_create") {
           const ot = filteredQuickTypes[pop.index];
@@ -2130,6 +2354,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     // ---------- Reset State when Switching Object ----------
     const resetDocInView = useCallback(
       (nextBlocks: Block[]) => {
+        knownSortKeysRef.current = buildSortKeyMap(nextBlocks);
         const view = viewRef.current;
         const freshDoc = parseBlocksToDoc(nextBlocks);
         const serialized = serializeDocToLocalBlocks(freshDoc);
@@ -2154,6 +2379,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       objectIdRef.current = objectId;
       revisionRef.current = revision;
       ownSavedRevisionsRef.current.clear();
+      setLocalAssetMap({ ...assetRefs });
       resetDocInView(initialBlocks);
       setFocusedBlockId(null);
       setSelectedIds(new Set());
@@ -2175,6 +2401,9 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         const incomingRev = updated.object.revision;
         if (revisionRef.current !== undefined && incomingRev < revisionRef.current) return;
         revisionRef.current = incomingRev;
+        if (updated.assetRefs) {
+          setLocalAssetMap((prev) => ({ ...prev, ...updated.assetRefs }));
+        }
         if (ownSavedRevisionsRef.current.delete(incomingRev)) return;
 
         const view = viewRef.current;
@@ -2777,11 +3006,15 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           ),
         );
       } else if (entry.kind === "image") {
+        const mediaId = String(entry.node.attrs.mediaId || "");
         portalElements.push(
           createPortal(
-            <LocalImageBlock
+            <ScopedImageBlock
               key={entry.key}
-              mediaId={String(entry.node.attrs.mediaId || "")}
+              spaceId={spaceId}
+              objectId={objectId}
+              mediaId={mediaId}
+              summary={localAssetMap[mediaId] ?? null}
               caption={String(entry.node.attrs.caption || "")}
               onCaptionChange={(cap) => {
                 const view = viewRef.current;
@@ -2791,6 +3024,42 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
                 if (!cur || cur.type.name !== "image") return;
                 view.dispatch(view.state.tr.setNodeMarkup(pos, undefined, { ...cur.attrs, caption: cap }));
               }}
+              onOpenObject={onOpenObject}
+              onBootstrapRefresh={onBootstrapRefresh}
+              onToast={onToast}
+            />,
+            entry.container,
+            entry.key,
+          ),
+        );
+      } else if (entry.kind === "attachment") {
+        const assetId = String(entry.node.attrs.assetId || "");
+        portalElements.push(
+          createPortal(
+            <FileAttachmentCard
+              key={entry.key}
+              spaceId={spaceId}
+              ownerKind="object"
+              ownerId={objectId}
+              assetId={assetId}
+              summary={localAssetMap[assetId] ?? null}
+              caption={String(entry.node.attrs.caption || "")}
+              onCaptionChange={(cap) => {
+                const view = viewRef.current;
+                const pos = entry.getPos();
+                if (!view || pos === undefined) return;
+                const cur = view.state.doc.nodeAt(pos);
+                if (!cur || cur.type.name !== "attachment") return;
+                view.dispatch(
+                  view.state.tr.setNodeMarkup(pos, undefined, { ...cur.attrs, caption: cap }),
+                );
+              }}
+              onSummaryUpdated={(updated) => {
+                setLocalAssetMap((prev) => ({ ...prev, [updated.id]: updated }));
+              }}
+              onOpenObject={onOpenObject}
+              onBootstrapRefresh={onBootstrapRefresh}
+              onToast={onToast}
             />,
             entry.container,
             entry.key,
@@ -3435,6 +3704,90 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
                 </>
               )}
 
+              {popover.kind === "file_reuse" && (
+                <>
+                  <div className="popover-heading">{t("editor.popover.reuseFileHeading")}</div>
+                  <div className="popover-search-box" onMouseDown={(e) => e.stopPropagation()}>
+                    <Search size={12} style={{ color: "var(--text-muted)" }} />
+                    <input
+                      autoFocus
+                      value={popover.query}
+                      placeholder={t("file.card.renamePlaceholder")}
+                      onChange={(e) =>
+                        setPopover((cur) =>
+                          cur && cur.kind === "file_reuse"
+                            ? { ...cur, query: e.target.value, index: 0 }
+                            : cur,
+                        )
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "ArrowDown" && reusableFiles.length > 0) {
+                          e.preventDefault();
+                          setPopover((cur) =>
+                            cur && cur.kind === "file_reuse"
+                              ? { ...cur, index: (cur.index + 1) % reusableFiles.length }
+                              : cur,
+                          );
+                        } else if (e.key === "ArrowUp" && reusableFiles.length > 0) {
+                          e.preventDefault();
+                          setPopover((cur) =>
+                            cur && cur.kind === "file_reuse"
+                              ? {
+                                  ...cur,
+                                  index: (cur.index - 1 + reusableFiles.length) % reusableFiles.length,
+                                }
+                              : cur,
+                          );
+                        } else if (e.key === "Enter" && reusableFiles[popover.index]) {
+                          e.preventDefault();
+                          const picked = reusableFiles[popover.index];
+                          setPopover(null);
+                          insertAssetsAsBlocks([picked], { replaceBlockId: popover.blockId });
+                        } else if (e.key === "Escape") {
+                          e.preventDefault();
+                          setPopover(null);
+                          viewRef.current?.focus();
+                        }
+                      }}
+                    />
+                  </div>
+                  {reusableFiles.length === 0 ? (
+                    <div style={{ padding: 10, fontSize: 12.5, color: "var(--text-muted)" }}>
+                      {t("editor.popover.noReusableFiles")}
+                    </div>
+                  ) : (
+                    reusableFiles.map((item, idx) => (
+                      <button
+                        key={item.id}
+                        className={`popover-item ${popover.index === idx ? "active" : ""}`}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          setPopover(null);
+                          insertAssetsAsBlocks([item], { replaceBlockId: popover.blockId });
+                        }}
+                      >
+                        <Paperclip size={13.5} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div
+                            style={{
+                              fontWeight: 500,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {item.displayName}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {(item.originalExt || "file").toUpperCase()} · {formatFileBytes(item.sizeBytes)}
+                          </div>
+                        </div>
+                      </button>
+                    ))
+                  )}
+                </>
+              )}
+
               {popover.kind === "quick_create" && (
                 <>
                   <div className="popover-heading">{t("editor.popover.quickCreateEmbed")}</div>
@@ -3550,6 +3903,22 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
                 )}
               </div>
             </>,
+            document.body,
+          )}
+
+        {/* Native OS File Drag Horizontal Insertion Line */}
+        {externalDropBar &&
+          typeof document !== "undefined" &&
+          createPortal(
+            <div
+              className="editor-file-drop-indicator"
+              aria-hidden="true"
+              style={{
+                left: externalDropBar.left,
+                top: externalDropBar.top,
+                width: externalDropBar.width,
+              }}
+            />,
             document.body,
           )}
 

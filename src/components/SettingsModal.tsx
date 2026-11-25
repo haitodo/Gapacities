@@ -154,6 +154,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [protectionMode, setProtectionMode] = useState<"two_factor" | "passphrase">("two_factor");
   const [autoLockMins, setAutoLockMins] = useState(securityStatus.autoLockMinutes);
   const [archivePass, setArchivePass] = useState("");
+  const [includeAttachmentsOnMd, setIncludeAttachmentsOnMd] = useState(false);
   const [weblinkAutoFetch, setWeblinkAutoFetch] = useState(() => isWeblinkAutoFetchEnabled());
 
   // Space Settings form
@@ -518,10 +519,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleExportMarkdown = async () => {
     setBusy(true);
     try {
-      const count = await api.exportMarkdownDialog(bootstrap.activeSpace.id);
+      const count = await api.exportMarkdownDialog(
+        bootstrap.activeSpace.id,
+        includeAttachmentsOnMd,
+      );
       if (count !== null) {
         onToast(t("settings.backup.toast.mdExported", { count }), "success");
       }
+    } catch (err) {
+      onToast(extractErrorMessage(err), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePurgeOldSnapshotsAndGc = async () => {
+    setBusy(true);
+    try {
+      const nextHealth = await api.purgeOldSnapshotsAndGc();
+      setHealth(nextHealth);
+      const snaps = await api.listSnapshots(false);
+      setSnapshots(snaps);
+      onToast(t("settings.backup.toast.purgedGc"), "success");
     } catch (err) {
       onToast(extractErrorMessage(err), "error");
     } finally {
@@ -2741,6 +2760,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <div style={{ fontWeight: 600 }}>{health.totalLinks}</div>
                       </div>
                     </div>
+                    <div
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "repeat(3, 1fr)",
+                        gap: 10,
+                        fontSize: 12,
+                        marginTop: 10,
+                        paddingTop: 10,
+                        borderTop: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div>
+                        <div style={{ color: "var(--text-muted)", fontSize: 11 }}>
+                          {t("settings.backup.activeBlobsLabel")}
+                        </div>
+                        <div style={{ fontWeight: 600 }}>
+                          {formatBytes(health.activeBlobBytes ?? health.mediaSizeBytes)} ·{" "}
+                          {t("settings.backup.fileAssetsCount", {
+                            count: health.totalFileAssets ?? 0,
+                          })}
+                        </div>
+                      </div>
+                      <div>
+                        <div style={{ color: "var(--text-muted)", fontSize: 11 }}>
+                          {t("settings.backup.snapshotBlobsLabel")}
+                        </div>
+                        <div style={{ fontWeight: 600 }}>
+                          {formatBytes(health.snapshotOnlyBlobBytes ?? 0)}
+                        </div>
+                      </div>
+                      <div>
+                        <div style={{ color: "var(--text-muted)", fontSize: 11 }}>
+                          {t("settings.backup.thumbCacheLabel")}
+                        </div>
+                        <div style={{ fontWeight: 600 }}>
+                          {formatBytes(health.thumbCacheBytes ?? 0)}
+                        </div>
+                      </div>
+                    </div>
                     <div style={{ marginTop: 8, fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
                       Vault: {health.vaultDirectory}
                     </div>
@@ -2782,6 +2840,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button type="button" className="btn btn-sm" disabled={busy} onClick={handleExportMarkdown}>
                       <FileOutput size={13} /> {t("settings.backup.exportMarkdown")}
                     </button>
+                    <label
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 5,
+                        fontSize: 12,
+                        color: "var(--text-secondary)",
+                        cursor: "pointer",
+                        marginRight: 6,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={includeAttachmentsOnMd}
+                        onChange={(e) => setIncludeAttachmentsOnMd(e.target.checked)}
+                      />
+                      <span>{t("settings.backup.includeAttachmentsLabel")}</span>
+                    </label>
                     <button type="button" className="btn btn-sm" disabled={busy} onClick={() => handleImportMarkdownOrJson("file")}>
                       <Upload size={13} /> {t("settings.backup.importFile")}
                     </button>
@@ -2792,13 +2868,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
                     <span style={{ fontWeight: 650, fontSize: 13.5 }}>
                       {t("settings.backup.snapshotsHeading", { count: snapshots.length })}
                     </span>
-                    <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={handleCreateSnapshot}>
-                      <DatabaseBackup size={13} /> {t("settings.backup.createSnapshotNow")}
-                    </button>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      {snapshots.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy}
+                          onClick={handlePurgeOldSnapshotsAndGc}
+                        >
+                          <Trash2 size={12.5} /> {t("settings.backup.purgeGcBtn")}
+                        </button>
+                      )}
+                      <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={handleCreateSnapshot}>
+                        <DatabaseBackup size={13} /> {t("settings.backup.createSnapshotNow")}
+                      </button>
+                    </div>
                   </div>
 
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>

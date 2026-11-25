@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { gapacitiesSchema } from "../schema";
 import {
+  computePreservedSortKeys,
+  localBlocksToBlockInputs,
   parseBlocksToDoc,
   parseInlineMarkdownToNodes,
   parseMarkdownTextToBlockNodes,
@@ -182,5 +184,56 @@ describe("ProseMirror WYSIWYG serializer (lossless dual AST + Markdown projectio
         "これは**太字**と*斜体*と<u>下線</u>と~~取消~~と==強調==と[リンク](https://example.com)と@[[uuid-1|設計書]]",
       ),
     ).toBe("これは太字と斜体と下線と取消と強調とリンクと@設計書");
+  });
+
+  it("round-trips attachment blocks with assetId, caption, and width", () => {
+    const doc = parseBlocksToDoc([
+      {
+        id: "att1",
+        blockType: "attachment",
+        content: "",
+        props: { assetId: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", caption: "仕様書 PDF", width: "wide" },
+      },
+    ]);
+    const serialized = serializeDocToLocalBlocks(doc);
+    expect(serialized).toHaveLength(1);
+    expect(serialized[0].blockType).toBe("attachment");
+    expect(serialized[0].props.assetId).toBe(
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    );
+    expect(serialized[0].props.caption).toBe("仕様書 PDF");
+    expect(serialized[0].props.width).toBe("wide");
+
+    const reloaded = parseBlocksToDoc(serialized);
+    expect(reloaded.toJSON()).toEqual(doc.toJSON());
+  });
+
+  it("preserves fractional sortKeys on unmoved blocks via LIS while nulling inserted or moved blocks", () => {
+    const known = new Map<string, string>([
+      ["b1", "a0"],
+      ["b2", "a1"],
+      ["b3", "a2"],
+      ["b4", "a3"],
+    ]);
+
+    // Insert new block "b_new" in the middle -> b1..b4 all keep their sortKey, only b_new gets null
+    const withInsert = [
+      { id: "b1", blockType: "paragraph" as const, content: "1", props: {} },
+      { id: "b2", blockType: "paragraph" as const, content: "2", props: {} },
+      { id: "b_new", blockType: "paragraph" as const, content: "new", props: {} },
+      { id: "b3", blockType: "paragraph" as const, content: "3", props: {} },
+      { id: "b4", blockType: "paragraph" as const, content: "4", props: {} },
+    ];
+    expect(computePreservedSortKeys(withInsert, known)).toEqual(["a0", "a1", null, "a2", "a3"]);
+
+    // Move b4 to index 1 -> b1, b2, b3 stay strictly increasing ("a0" < "a1" < "a2"), only moved b4 gets null!
+    const withMove = [
+      { id: "b1", blockType: "paragraph" as const, content: "1", props: {} },
+      { id: "b4", blockType: "paragraph" as const, content: "4", props: {} },
+      { id: "b2", blockType: "paragraph" as const, content: "2", props: {} },
+      { id: "b3", blockType: "paragraph" as const, content: "3", props: {} },
+    ];
+    const inputs = localBlocksToBlockInputs(withMove, known);
+    expect(inputs.map((i) => i.sortKey)).toEqual(["a0", null, "a1", "a2"]);
   });
 });

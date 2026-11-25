@@ -453,6 +453,13 @@ export function blockToPMNode(block: BlockLikeInput): PMNode {
         caption: typeof props.caption === "string" ? props.caption : "",
         width,
       });
+    case "attachment":
+      return schema.nodes.attachment.create({
+        id,
+        assetId: typeof props.assetId === "string" ? props.assetId : "",
+        caption: typeof props.caption === "string" ? props.caption : "",
+        width,
+      });
     case "object_ref":
       return schema.nodes.object_ref.create({
         id,
@@ -516,6 +523,10 @@ export function pmNodeToLocalBlock(node: PMNode): LocalBlock {
       props.mediaId = String(node.attrs.mediaId || "");
       props.caption = String(node.attrs.caption || "");
       return { id, blockType: "image", content: "", props };
+    case "attachment":
+      props.assetId = String(node.attrs.assetId || "");
+      props.caption = String(node.attrs.caption || "");
+      return { id, blockType: "attachment", content: "", props };
     case "object_ref":
       props.refObjectId = String(node.attrs.refObjectId || "");
       props.display = normalizeEmbedDisplay(node.attrs.display);
@@ -595,9 +606,75 @@ export function serializeDocToLocalBlocks(doc: PMNode): LocalBlock[] {
   return out;
 }
 
-export function localBlocksToBlockInputs(blocks: readonly LocalBlock[]): BlockInput[] {
-  return blocks.map((b) => ({
+/**
+ * Computes the Longest Increasing Subsequence (LIS) of known Base-62 fractional `sortKey`s
+ * so unmoved blocks preserve their exact `sortKey` while newly inserted or moved blocks
+ * receive `null` (instructing the Rust storage engine to generate fresh fractional keys
+ * between their neighbors and emit minimal delta-sync log entries).
+ */
+export function computePreservedSortKeys(
+  blocks: readonly { id: string }[],
+  knownSortKeys?: ReadonlyMap<string, string>,
+): (string | null)[] {
+  const n = blocks.length;
+  const result: (string | null)[] = new Array(n).fill(null);
+  if (!knownSortKeys || knownSortKeys.size === 0 || n === 0) {
+    return result;
+  }
+
+  const candidateIndices: number[] = [];
+  const candidateKeys: string[] = [];
+  for (let i = 0; i < n; i++) {
+    const sk = knownSortKeys.get(blocks[i].id);
+    if (sk && sk.length > 0) {
+      candidateIndices.push(i);
+      candidateKeys.push(sk);
+    }
+  }
+  const m = candidateKeys.length;
+  if (m === 0) return result;
+
+  // Patience-sorting O(m log m) strictly increasing subsequence on ASCII Base-62 keys
+  const tailsIdx: number[] = [];
+  const prevIdx: number[] = new Array(m).fill(-1);
+  for (let i = 0; i < m; i++) {
+    const key = candidateKeys[i];
+    let lo = 0;
+    let hi = tailsIdx.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (candidateKeys[tailsIdx[mid]] < key) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    if (lo > 0) {
+      prevIdx[i] = tailsIdx[lo - 1];
+    }
+    if (lo === tailsIdx.length) {
+      tailsIdx.push(i);
+    } else {
+      tailsIdx[lo] = i;
+    }
+  }
+
+  let cur = tailsIdx[tailsIdx.length - 1];
+  while (cur >= 0) {
+    result[candidateIndices[cur]] = candidateKeys[cur];
+    cur = prevIdx[cur];
+  }
+  return result;
+}
+
+export function localBlocksToBlockInputs(
+  blocks: readonly LocalBlock[],
+  knownSortKeys?: ReadonlyMap<string, string>,
+): BlockInput[] {
+  const preserved = computePreservedSortKeys(blocks, knownSortKeys);
+  return blocks.map((b, idx) => ({
     id: b.id,
+    sortKey: preserved[idx],
     blockType: b.blockType,
     content: b.content,
     props: b.props,

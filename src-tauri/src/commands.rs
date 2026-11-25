@@ -1,9 +1,14 @@
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use rusqlite::params;
+use serde::Serialize;
 use serde_json::Value;
 use tauri::{webview::Color, Manager, State, WebviewWindow};
 use tempfile::TempDir;
@@ -11,38 +16,260 @@ use zeroize::Zeroizing;
 
 use crate::backup;
 use crate::blob_store;
-use crate::db::{now_iso, Database};
+use crate::db::{decode_strict_utf8_text_preview, now_iso, sniff_and_stage_reader, Database};
 use crate::diagnostics;
 use crate::error::{AppError, AppResult};
 use crate::graph;
+use crate::image_sanitizer::{SanitizedImageOutput, ScopedSanitizerPool, CDR_POLICY_VERSION};
 use crate::models::*;
 use crate::security::{self, VaultCryptoState};
+use crate::sync_primitives::HlcClock;
 use crate::vault_crypto::{
-    self, LockedKey, ProtectionMode, VaultKeyEnvelope, GEN_DB_FILE, GEN_KEY_FILE, VAULTS_DIR_NAME,
+    self, generate_hex_id_128, GenerationSubkeys, LockedKey, ProtectionMode, UnwrappedVaultKeys,
+    VaultKeyEnvelope, GEN_DB_FILE, GEN_KEY_FILE, GEN_SUBKEYS_FILE, VAULTS_DIR_NAME,
 };
 use crate::weblink;
+use crate::win_fs::{self, OriginZone};
+
+const DROP_TICKET_TTL: Duration = Duration::from_secs(30);
+const EXPORT_CONFIRM_TTL: Duration = Duration::from_secs(60);
+const MAX_DROP_FILES_PER_BATCH: usize = 64;
+
+struct DropTicketEntry {
+    epoch: u64,
+    created_at: Instant,
+    paths: Vec<PathBuf>,
+}
+
+/// Bounded in-memory store for native OS file-drop tickets so raw host filesystem paths
+/// are NEVER exposed to the WebView renderer.
+#[derive(Default)]
+pub struct DropTicketStore {
+    inner: Mutex<HashMap<String, DropTicketEntry>>,
+}
+
+impl DropTicketStore {
+    pub fn clear(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.clear();
+        }
+    }
+
+    pub fn issue_ticket(
+        &self,
+        epoch: u64,
+        raw_paths: &[PathBuf],
+        logical_x: f64,
+        logical_y: f64,
+    ) -> Option<FileDropTicketPayload> {
+        let mut g = self.inner.lock().ok()?;
+        g.retain(|_, v| v.created_at.elapsed() < DROP_TICKET_TTL);
+        if g.len() >= 16 {
+            g.clear();
+        }
+        let capped: Vec<PathBuf> = raw_paths
+            .iter()
+            .take(MAX_DROP_FILES_PER_BATCH)
+            .cloned()
+            .collect();
+        if capped.is_empty() {
+            return None;
+        }
+        let file_names: Vec<String> = capped
+            .iter()
+            .map(|p| {
+                let raw = p.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+                win_fs::normalize_imported_display_name(raw)
+            })
+            .collect();
+        let (_, ticket_id) = generate_hex_id_128();
+        g.insert(
+            ticket_id.clone(),
+            DropTicketEntry {
+                epoch,
+                created_at: Instant::now(),
+                paths: capped,
+            },
+        );
+        Some(FileDropTicketPayload {
+            ticket_id,
+            file_names,
+            logical_x,
+            logical_y,
+        })
+    }
+
+    pub fn consume_ticket(&self, ticket_id: &str, expected_epoch: u64) -> AppResult<Vec<PathBuf>> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| AppError::Io("Drop ticket mutex poisoned".into()))?;
+        g.retain(|_, v| v.created_at.elapsed() < DROP_TICKET_TTL);
+        let entry = g.remove(ticket_id).ok_or_else(|| {
+            AppError::Validation(
+                "ドロップ操作の有効期限が切れたか無効です。もう一度ドロップしてください。".into(),
+            )
+        })?;
+        if entry.epoch != expected_epoch {
+            return Err(AppError::VaultLocked);
+        }
+        Ok(entry.paths)
+    }
+}
+
+struct PendingExportEntry {
+    epoch: u64,
+    created_at: Instant,
+    asset_id: String,
+    dest_path: PathBuf,
+}
+
+/// One-time token store for OS Save-As paths requiring explicit user security confirmation
+/// (executable extensions or non-NTFS volumes lacking Mark-of-the-Web ADS).
+/// Ensures WebView can NEVER inject an unapproved filesystem path!
+#[derive(Default)]
+pub struct PendingExportStore {
+    inner: Mutex<HashMap<String, PendingExportEntry>>,
+}
+
+impl PendingExportStore {
+    pub fn clear(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.clear();
+        }
+    }
+
+    pub fn insert(&self, epoch: u64, asset_id: &str, dest_path: PathBuf) -> AppResult<String> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| AppError::Io("Pending export mutex poisoned".into()))?;
+        g.retain(|_, v| v.created_at.elapsed() < EXPORT_CONFIRM_TTL);
+        if g.len() >= 16 {
+            g.clear();
+        }
+        let (_, token) = generate_hex_id_128();
+        g.insert(
+            token.clone(),
+            PendingExportEntry {
+                epoch,
+                created_at: Instant::now(),
+                asset_id: asset_id.to_string(),
+                dest_path,
+            },
+        );
+        Ok(token)
+    }
+
+    pub fn consume(
+        &self,
+        token: &str,
+        expected_epoch: u64,
+        expected_asset_id: &str,
+    ) -> AppResult<PathBuf> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| AppError::Io("Pending export mutex poisoned".into()))?;
+        g.retain(|_, v| v.created_at.elapsed() < EXPORT_CONFIRM_TTL);
+        let entry = g.remove(token).ok_or_else(|| {
+            AppError::Validation(
+                "保存確認の有効期限が切れました。もう一度「名前を付けて保存」を実行してください。".into(),
+            )
+        })?;
+        if entry.epoch != expected_epoch {
+            return Err(AppError::VaultLocked);
+        }
+        if entry.asset_id != expected_asset_id {
+            return Err(AppError::Validation("保存対象ファイルが一致しません。".into()));
+        }
+        Ok(entry.dest_path)
+    }
+}
+
+/// Tracks in-flight blob reads/exports so GC sweeps never delete a `.gblob` mid-stream.
+#[derive(Default)]
+pub struct BlobLeaseTracker {
+    counts: Mutex<HashMap<String, usize>>,
+}
+
+impl BlobLeaseTracker {
+    pub fn acquire(self: &Arc<Self>, blob_id: &str) -> BlobLeaseGuard {
+        if let Ok(mut g) = self.counts.lock() {
+            *g.entry(blob_id.to_string()).or_insert(0) += 1;
+        }
+        BlobLeaseGuard {
+            tracker: Arc::clone(self),
+            blob_id: blob_id.to_string(),
+        }
+    }
+
+    pub fn active_set(&self) -> HashSet<String> {
+        self.counts
+            .lock()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+pub struct BlobLeaseGuard {
+    tracker: Arc<BlobLeaseTracker>,
+    blob_id: String,
+}
+
+impl Drop for BlobLeaseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.tracker.counts.lock()
+            && let Some(cnt) = g.get_mut(&self.blob_id)
+        {
+            if *cnt <= 1 {
+                g.remove(&self.blob_id);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+}
+
+struct IngestCounterGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl IngestCounterGuard {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self {
+            counter: Arc::clone(counter),
+        }
+    }
+}
+
+impl Drop for IngestCounterGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+// ---------- VaultRuntime (v2) ----------
 
 pub struct VaultRuntime {
     pub vault_dir: PathBuf,
     _lock_file: File,
     pub envelope: VaultKeyEnvelope,
     pub crypto: VaultCryptoState,
+    pub hlc: Arc<HlcClock>,
     pub active_gen: Option<String>,
     pub db: Option<Database>,
     pub recovery_error: Option<String>,
 }
 
 impl VaultRuntime {
-    /// Opens the encrypted local vault (acquiring exclusive `vault.lock` for the full process lifetime,
-    /// including while locked or in recovery mode).
-    /// - Fresh vault -> generates random 256-bit VMK & ConfDEK, wraps in DPAPI envelope, seeds encrypted DB.
-    /// - Existing `vault.key.json` -> auto-opens in DPAPI mode (entering Recovery Mode if DB is damaged); stays locked (DB closed!) in Passphrase / TwoFactor modes.
+    /// Opens the encrypted local v2 vault (`vault-v2/`, acquiring exclusive `vault.lock` for process lifetime).
     pub fn open(vault_dir: &Path) -> AppResult<Self> {
         vault_crypto::validate_local_disk_path(vault_dir)?;
         fs::create_dir_all(vault_dir)?;
         fs::create_dir_all(vault_dir.join(VAULTS_DIR_NAME))?;
 
-        // Acquire exclusive single-instance OS lock on vault/vault.lock
         let lock_path = vault_dir.join("vault.lock");
         let mut lock_file = OpenOptions::new()
             .create(true)
@@ -66,33 +293,41 @@ impl VaultRuntime {
             }
         }
 
-        // Clean up any orphaned `.tmp*` staging dirs left by prior abrupt crashes
+        // Sweep orphaned crash artifacts in vault root, `vaults/`, and `staging/`
         vault_crypto::cleanup_orphaned_staging_dirs(vault_dir);
         vault_crypto::cleanup_orphaned_staging_dirs(&vault_dir.join(VAULTS_DIR_NAME));
+        if let Ok(entries) = fs::read_dir(vault_dir.join(blob_store::STAGING_DIR_NAME)) {
+            for e in entries.flatten() {
+                let _ = fs::remove_file(e.path());
+            }
+        }
 
         if let Some(envelope) = VaultKeyEnvelope::load(vault_dir)? {
             let mut crypto = VaultCryptoState::default();
             crypto.protection_mode = envelope.protection_mode;
             crypto.auto_lock_minutes = envelope.auto_lock_minutes;
+            crypto.device_id = envelope.device_id.clone();
             crypto.restore_persisted_lockout(
                 envelope.failed_attempts,
                 envelope.lockout_until_epoch,
             );
+            let hlc = Arc::new(HlcClock::new(&envelope.device_id));
 
             let mut rt = Self {
                 vault_dir: vault_dir.to_path_buf(),
                 _lock_file: lock_file,
                 envelope,
                 crypto,
+                hlc,
                 active_gen: None,
                 db: None,
                 recovery_error: None,
             };
 
             if rt.envelope.protection_mode == ProtectionMode::Dpapi {
-                match rt.envelope.unwrap_dpapi() {
-                    Ok((vmk, conf_dek)) => {
-                        rt.crypto.set_unlocked_keys(vmk, conf_dek);
+                match rt.envelope.unwrap_dpapi_full() {
+                    Ok(keys) => {
+                        rt.crypto.set_unlocked_full(keys);
                         rt.try_open_active_generation();
                     }
                     Err(e) => {
@@ -103,16 +338,28 @@ impl VaultRuntime {
             return Ok(rt);
         }
 
-        // Brand-new vault: create random 256-bit VMK & ConfDEK, wrap with DPAPI, seed encrypted generation
+        // Brand-new v2 vault: generate 256-bit VMK, ConfDEK, NormalAttRoot, ConfAttRoot, LogicalVaultID & DeviceID
+        let (logical_vault_id, vid_hex) = generate_hex_id_128();
+        let (_, did_hex) = generate_hex_id_128();
         let vmk = LockedKey::random();
         let conf_dek = LockedKey::random();
-        let envelope = VaultKeyEnvelope::new_dpapi(&vmk, &conf_dek, 15)?;
+        let normal_att_root = LockedKey::random();
+        let conf_att_root = LockedKey::random();
+        let envelope = VaultKeyEnvelope::new_dpapi_full(
+            vid_hex,
+            did_hex.clone(),
+            &vmk,
+            &conf_dek,
+            &normal_att_root,
+            &conf_att_root,
+            15,
+        )?;
         envelope.save(vault_dir)?;
 
+        let hlc = Arc::new(HlcClock::new(&did_hex));
         let vaults_dir = vault_dir.join(VAULTS_DIR_NAME);
         let gen_name = vault_crypto::new_generation_name("live");
         let gen_key = LockedKey::random();
-        let media_key = blob_store::derive_media_key(&vmk);
         let staging = TempDir::new_in(&vaults_dir)?;
         let staging_db = staging.path().join(GEN_DB_FILE);
 
@@ -122,14 +369,28 @@ impl VaultRuntime {
                 &staging_db,
                 gen_name.clone(),
                 gen_key.clone(),
-                media_key.clone(),
+                normal_att_root.clone(),
+                conf_att_root.clone(),
+                logical_vault_id,
+                Arc::clone(&hlc),
                 true,
             )?;
             vault_crypto::verify_sqlite_integrity(&db.conn)?;
         }
 
+        let subkeys = GenerationSubkeys {
+            logical_vault_id,
+            conf_dek: conf_dek.clone(),
+            normal_att_root: normal_att_root.clone(),
+            conf_att_root: conf_att_root.clone(),
+        };
         let wrapped_gen = vault_crypto::wrap_generation_key(&vmk, &gen_name, &gen_key)?;
+        let wrapped_sub = vault_crypto::wrap_generation_subkeys(&vmk, &gen_name, &subkeys)?;
         vault_crypto::atomic_write_file(&staging.path().join(GEN_KEY_FILE), wrapped_gen.as_bytes())?;
+        vault_crypto::atomic_write_file(
+            &staging.path().join(GEN_SUBKEYS_FILE),
+            wrapped_sub.as_bytes(),
+        )?;
 
         let final_dir = vaults_dir.join(&gen_name);
         let staging_path = staging.keep();
@@ -144,30 +405,70 @@ impl VaultRuntime {
             &final_dir.join(GEN_DB_FILE),
             gen_name.clone(),
             gen_key,
-            media_key,
+            normal_att_root.clone(),
+            conf_att_root.clone(),
+            logical_vault_id,
+            Arc::clone(&hlc),
             false,
         )?;
 
         let mut crypto = VaultCryptoState::default();
         crypto.protection_mode = ProtectionMode::Dpapi;
         crypto.auto_lock_minutes = 15;
-        crypto.set_unlocked_keys(vmk, conf_dek);
+        crypto.set_unlocked_full(UnwrappedVaultKeys {
+            vmk,
+            conf_dek,
+            normal_att_root,
+            conf_att_root,
+            logical_vault_id,
+            device_id: did_hex,
+        });
 
         Ok(Self {
             vault_dir: vault_dir.to_path_buf(),
             _lock_file: lock_file,
             envelope,
             crypto,
+            hlc,
             active_gen: Some(gen_name),
             db: Some(db),
             recovery_error: None,
         })
     }
 
+    pub fn current_subkeys(&self) -> AppResult<GenerationSubkeys> {
+        let conf_dek = self.crypto.conf_key_clone().ok_or(AppError::VaultLocked)?;
+        let normal_att_root = self
+            .crypto
+            .normal_att_root()
+            .cloned()
+            .ok_or(AppError::VaultLocked)?;
+        let conf_att_root = self
+            .crypto
+            .conf_att_root()
+            .cloned()
+            .ok_or(AppError::VaultLocked)?;
+        Ok(GenerationSubkeys {
+            logical_vault_id: self.crypto.logical_vault_id,
+            conf_dek,
+            normal_att_root,
+            conf_att_root,
+        })
+    }
+
+    /// O(1) cold-boot generation open: relies on SQLite3MC page-1 Poly1305 authentication
+    /// (`PRAGMA user_version == 2` inside `Database::open_encrypted`) with zero full-DB B-tree scans!
     fn try_open_active_generation(&mut self) {
-        let Some(vmk) = self.crypto.vmk().cloned() else {
+        let (Some(vmk), Some(norm_root), Some(conf_root)) = (
+            self.crypto.vmk().cloned(),
+            self.crypto.normal_att_root().cloned(),
+            self.crypto.conf_att_root().cloned(),
+        ) else {
             return;
         };
+        let logical_vault_id = self.crypto.logical_vault_id;
+        let hlc = Arc::clone(&self.hlc);
+
         let res = (|| -> AppResult<(String, Database)> {
             let gen_name = vault_crypto::read_current_generation(&self.vault_dir)?
                 .ok_or_else(|| {
@@ -185,23 +486,17 @@ impl VaultRuntime {
             }
             let wrapped = fs::read_to_string(&key_path)?;
             let gen_key = vault_crypto::unwrap_generation_key(&vmk, &gen_name, &wrapped)?;
-            let media_key = blob_store::derive_media_key(&vmk);
             let db = Database::open_encrypted(
                 &self.vault_dir,
                 &db_path,
                 gen_name.clone(),
                 gen_key,
-                media_key,
+                norm_root,
+                conf_root,
+                logical_vault_id,
+                hlc,
                 false,
             )?;
-            let ok: String = db
-                .conn
-                .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-            if !ok.eq_ignore_ascii_case("ok") {
-                return Err(AppError::Integrity(format!(
-                    "データベースの破損を検出しました: {ok}"
-                )));
-            }
             Ok((gen_name, db))
         })();
 
@@ -210,17 +505,20 @@ impl VaultRuntime {
                 self.active_gen = Some(gen_name);
                 self.db = Some(db);
                 self.recovery_error = None;
-                diagnostics::log_event("INFO", "vault", "Opened active encrypted generation");
+                diagnostics::log_event("INFO", "vault", "Opened active v2 encrypted generation");
             }
             Err(e) => {
-                diagnostics::log_event("ERROR", "vault", &format!("Entered recovery mode: {}", e.code()));
+                diagnostics::log_event(
+                    "ERROR",
+                    "vault",
+                    &format!("Entered recovery mode: {}", e.code()),
+                );
                 self.db = None;
                 self.recovery_error = Some(e.to_string());
             }
         }
     }
 
-    /// Close the SQLite connection immediately (purging decrypted page cache) and zeroize all RAM keys.
     pub fn lock(&mut self) {
         self.db = None;
         self.crypto.lock();
@@ -247,22 +545,31 @@ impl VaultRuntime {
         self.crypto.require_unlocked()?;
         let err_msg = self.recovery_error.clone();
         self.db.as_mut().ok_or_else(|| {
-            AppError::Integrity(
-                err_msg.unwrap_or_else(|| {
-                    "データベースを開けません。リカバリ画面から復元してください。".into()
-                }),
-            )
+            AppError::Integrity(err_msg.unwrap_or_else(|| {
+                "データベースを開けません。リカバリ画面から復元してください。".into()
+            }))
         })
     }
 
-    /// Return cloned parameters for a detached read-only background auto-snapshot if due,
-    /// allowing callers to drop the runtime mutex immediately before copying.
     pub fn detached_auto_snapshot_params(
         &self,
-    ) -> Option<(PathBuf, String, PathBuf, LockedKey, LockedKey)> {
-        let (Some(db), Some(vmk), Some(active_gen)) =
-            (self.db.as_ref(), self.crypto.vmk(), self.active_gen.as_deref())
-        else {
+    ) -> Option<(
+        PathBuf,
+        String,
+        PathBuf,
+        LockedKey,
+        LockedKey,
+        GenerationSubkeys,
+    )> {
+        if self.crypto.is_locked() {
+            return None;
+        }
+        let (Some(db), Some(vmk), Some(active_gen), Ok(subkeys)) = (
+            self.db.as_ref(),
+            self.crypto.vmk(),
+            self.active_gen.as_deref(),
+            self.current_subkeys(),
+        ) else {
             return None;
         };
         if !backup::needs_auto_snapshot(&self.vault_dir, Some(active_gen)) {
@@ -274,6 +581,7 @@ impl VaultRuntime {
             db.db_path.clone(),
             db.gen_key.clone(),
             vmk.clone(),
+            subkeys,
         ))
     }
 
@@ -310,7 +618,7 @@ impl VaultRuntime {
             synchronous_mode: "FULL".into(),
             secure_delete: true,
             protection_mode: self.crypto.protection_mode.as_str().to_string(),
-            db_encryption_cipher: "ChaCha20-Poly1305".into(),
+            db_encryption_cipher: "ChaCha20-Poly1305 + XChaCha20-STREAM".into(),
             has_recovery_key: self.envelope.has_recovery_key(),
             recovery_mode: self.recovery_error.is_some(),
             recovery_error: self.recovery_error.clone(),
@@ -342,8 +650,8 @@ impl VaultRuntime {
             ProtectionMode::Dpapi => self.crypto.protection_mode,
             other => other,
         };
-        let (vmk, conf_dek) = match self.envelope.verify_and_unwrap_passphrase(current_passphrase) {
-            Ok(pair) => pair,
+        let keys = match self.envelope.verify_and_unwrap_passphrase_full(current_passphrase) {
+            Ok(k) => k,
             Err(AppError::AuthenticationFailed) => {
                 self.record_failed_unlock();
                 return Err(AppError::AuthenticationFailed);
@@ -351,8 +659,8 @@ impl VaultRuntime {
             Err(e) => return Err(e),
         };
         let next_env = self.envelope.with_passphrase(
-            &vmk,
-            &conf_dek,
+            &keys.vmk,
+            &keys.conf_dek,
             new_passphrase,
             auto_lock_minutes,
             target_mode == ProtectionMode::TwoFactor,
@@ -361,13 +669,11 @@ impl VaultRuntime {
         self.envelope = next_env;
         self.crypto.protection_mode = target_mode;
         self.crypto.auto_lock_minutes = auto_lock_minutes.min(240);
-        self.apply_unlocked_keys(vmk, conf_dek)?;
+        self.apply_unlocked_keys(keys)?;
         diagnostics::log_event("INFO", "security", "Passphrase rotated cleanly");
         self.security_status()
     }
 
-    /// Unlock & recover a locked/DPAPI-lost vault using the offline 160-bit Recovery Key.
-    /// Optionally sets a new passphrase right away (or reverts to local DPAPI if `None`).
     pub fn recover_with_key(
         &mut self,
         recovery_key: &str,
@@ -375,8 +681,8 @@ impl VaultRuntime {
         protection_mode: Option<&str>,
     ) -> AppResult<SecurityStatus> {
         self.crypto.check_rate_limit()?;
-        let (vmk, conf_dek) = match self.envelope.unwrap_with_recovery_key(recovery_key) {
-            Ok(pair) => pair,
+        let keys = match self.envelope.unwrap_with_recovery_key_full(recovery_key) {
+            Ok(k) => k,
             Err(AppError::AuthenticationFailed) => {
                 self.record_failed_unlock();
                 return Err(AppError::AuthenticationFailed);
@@ -389,20 +695,20 @@ impl VaultRuntime {
                 other => other,
             };
             self.envelope.with_passphrase(
-                &vmk,
-                &conf_dek,
+                &keys.vmk,
+                &keys.conf_dek,
                 new_pass,
                 self.crypto.auto_lock_minutes,
                 target_mode == ProtectionMode::TwoFactor,
             )?
         } else {
-            self.envelope.with_dpapi(&vmk, &conf_dek)?
+            self.envelope.with_dpapi(&keys.vmk, &keys.conf_dek)?
         };
         let next_mode = next_env.protection_mode;
         next_env.save(&self.vault_dir)?;
         self.envelope = next_env;
         self.crypto.protection_mode = next_mode;
-        self.apply_unlocked_keys(vmk, conf_dek)?;
+        self.apply_unlocked_keys(keys)?;
         diagnostics::log_event("INFO", "security", "Vault recovered using offline recovery key");
         self.security_status()
     }
@@ -421,14 +727,11 @@ impl VaultRuntime {
             other => other,
         };
         let vmk = self.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
-        let conf_dek = self
-            .crypto
-            .conf_key_clone()
-            .ok_or(AppError::VaultLocked)?;
+        let subkeys = self.current_subkeys()?;
 
         let next_env = self.envelope.with_passphrase(
             &vmk,
-            &conf_dek,
+            &subkeys.conf_dek,
             passphrase,
             auto_lock_minutes,
             target_mode == ProtectionMode::TwoFactor,
@@ -438,7 +741,14 @@ impl VaultRuntime {
 
         self.crypto.protection_mode = target_mode;
         self.crypto.auto_lock_minutes = auto_lock_minutes.min(240);
-        self.crypto.set_unlocked_keys(vmk, conf_dek);
+        self.crypto.set_unlocked_full(UnwrappedVaultKeys {
+            vmk,
+            conf_dek: subkeys.conf_dek,
+            normal_att_root: subkeys.normal_att_root,
+            conf_att_root: subkeys.conf_att_root,
+            logical_vault_id: subkeys.logical_vault_id,
+            device_id: self.envelope.device_id.clone(),
+        });
         self.security_status()
     }
 
@@ -448,9 +758,9 @@ impl VaultRuntime {
         }
         self.crypto.check_rate_limit()?;
 
-        match self.envelope.verify_and_unwrap_passphrase(passphrase) {
-            Ok((vmk, conf_dek)) => {
-                self.apply_unlocked_keys(vmk, conf_dek)?;
+        match self.envelope.verify_and_unwrap_passphrase_full(passphrase) {
+            Ok(keys) => {
+                self.apply_unlocked_keys(keys)?;
                 self.security_status()
             }
             Err(AppError::AuthenticationFailed) => {
@@ -461,8 +771,8 @@ impl VaultRuntime {
         }
     }
 
-    fn apply_unlocked_keys(&mut self, vmk: LockedKey, conf_dek: LockedKey) -> AppResult<()> {
-        self.crypto.set_unlocked_keys(vmk, conf_dek);
+    fn apply_unlocked_keys(&mut self, keys: UnwrappedVaultKeys) -> AppResult<()> {
+        self.crypto.set_unlocked_full(keys);
         self.persist_envelope()?;
         if self.db.is_none() {
             self.try_open_active_generation();
@@ -482,30 +792,27 @@ impl VaultRuntime {
             return self.security_status();
         }
         self.crypto.check_rate_limit()?;
-        let (vmk, conf_dek) = match self.envelope.verify_and_unwrap_passphrase(current_passphrase) {
-            Ok(pair) => pair,
+        let keys = match self.envelope.verify_and_unwrap_passphrase_full(current_passphrase) {
+            Ok(k) => k,
             Err(AppError::AuthenticationFailed) => {
                 self.record_failed_unlock();
                 return Err(AppError::AuthenticationFailed);
             }
             Err(e) => return Err(e),
         };
-        self.finish_disable_passphrase(vmk, conf_dek)
+        self.finish_disable_passphrase(keys)
     }
 
-    fn finish_disable_passphrase(
-        &mut self,
-        vmk: LockedKey,
-        conf_dek: LockedKey,
-    ) -> AppResult<SecurityStatus> {
-        // Ensure active DB is open without redundantly reopening if already open
-        self.crypto.set_unlocked_keys(vmk.clone(), conf_dek.clone());
+    fn finish_disable_passphrase(&mut self, keys: UnwrappedVaultKeys) -> AppResult<SecurityStatus> {
+        let vmk = keys.vmk.clone();
+        let conf_dek = keys.conf_dek.clone();
+        let dek_copy = *conf_dek.as_bytes();
+        self.crypto.set_unlocked_full(keys.clone());
         if self.db.is_none() {
             self.try_open_active_generation();
         }
-        let dek_copy = *conf_dek.as_bytes();
 
-        // Decrypt second-layer confidential fields cleanly (while keeping full-DB ChaCha20-Poly1305 encryption ON!)
+        // Downgrade second-layer confidential objects cleanly (migrating confidential blobs to normal domain!)
         if let Some(db) = self.db.as_mut() {
             let conf_ids: Vec<String> = {
                 let mut stmt = db
@@ -524,26 +831,57 @@ impl VaultRuntime {
         self.envelope = next_env;
 
         self.crypto.protection_mode = ProtectionMode::Dpapi;
-        self.crypto.set_unlocked_keys(vmk, conf_dek);
+        self.crypto.set_unlocked_full(keys);
         self.security_status()
     }
 
-    pub fn activate_generation(&mut self, new_gen: String, new_key: LockedKey) -> AppResult<()> {
+    pub fn activate_generation(
+        &mut self,
+        new_gen: String,
+        new_key: LockedKey,
+        updated_subkeys: Option<GenerationSubkeys>,
+    ) -> AppResult<()> {
         let vmk = self.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
-        let media_key = blob_store::derive_media_key(&vmk);
+        if let Some(sub) = updated_subkeys {
+            let next_env = self.envelope.with_imported_subkeys(&vmk, &sub)?;
+            next_env.save(&self.vault_dir)?;
+            self.envelope = next_env;
+            self.crypto.set_unlocked_full(UnwrappedVaultKeys {
+                vmk,
+                conf_dek: sub.conf_dek,
+                normal_att_root: sub.normal_att_root,
+                conf_att_root: sub.conf_att_root,
+                logical_vault_id: sub.logical_vault_id,
+                device_id: self.envelope.device_id.clone(),
+            });
+        }
+        let norm_root = self
+            .crypto
+            .normal_att_root()
+            .cloned()
+            .ok_or(AppError::VaultLocked)?;
+        let conf_root = self
+            .crypto
+            .conf_att_root()
+            .cloned()
+            .ok_or(AppError::VaultLocked)?;
+        let logical_vault_id = self.crypto.logical_vault_id;
         let db_path = self
             .vault_dir
             .join(VAULTS_DIR_NAME)
             .join(&new_gen)
             .join(GEN_DB_FILE);
-        // Drop old DB handle cleanly before switching
+
         self.db = None;
         let db = Database::open_encrypted(
             &self.vault_dir,
             &db_path,
             new_gen.clone(),
             new_key,
-            media_key,
+            norm_root,
+            conf_root,
+            logical_vault_id,
+            Arc::clone(&self.hlc),
             false,
         )?;
         self.active_gen = Some(new_gen);
@@ -555,75 +893,80 @@ impl VaultRuntime {
     pub fn restore_snapshot(&mut self, gen_name: &str) -> AppResult<()> {
         self.crypto.require_unlocked()?;
         let vmk = self.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
-        let (new_gen, new_key) =
-            backup::restore_snapshot_generation(&self.vault_dir, self.db.as_ref(), &vmk, gen_name)?;
-        diagnostics::log_event("INFO", "backup", "Restored snapshot generation");
-        self.activate_generation(new_gen, new_key)
-    }
-
-    pub fn activate_staged_gcap_import(
-        &mut self,
-        staged: backup::StagedGcapImport,
-        minted_recovery_vmk: Option<LockedKey>,
-    ) -> AppResult<()> {
-        // Allow importing a `.gcap` backup even in Recovery Mode (if VMK was lost due to DPAPI profile loss,
-        // use the pre-minted recovery VMK whose derived media_key already encrypted the staged CAS blobs!)
-        let (vmk, target_conf_opt, minted_recovery) = if let Some(existing_vmk) =
-            self.crypto.vmk().cloned()
-        {
-            let existing_conf = self.crypto.dek().copied();
-            (existing_vmk, existing_conf, false)
-        } else if self.recovery_error.is_some() && !self.crypto.protection_mode.requires_passphrase()
-        {
-            let fresh_vmk = minted_recovery_vmk.unwrap_or_else(LockedKey::random);
-            (fresh_vmk, None, true)
-        } else {
-            self.crypto.require_unlocked()?;
-            let existing_vmk = self.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
-            let existing_conf = self.crypto.dek().copied();
-            (existing_vmk, existing_conf, false)
-        };
-
-        let (new_gen, new_key, effective_conf) = backup::activate_staged_gcap(
+        let cur_sub = self.current_subkeys()?;
+        let (new_gen, new_key, restored_sub) = backup::restore_snapshot_generation(
             &self.vault_dir,
             self.db.as_ref(),
             &vmk,
-            target_conf_opt.as_ref(),
+            &cur_sub,
+            gen_name,
+        )?;
+        diagnostics::log_event("INFO", "backup", "Restored snapshot generation");
+        self.activate_generation(new_gen, new_key, restored_sub)
+    }
+
+    pub fn activate_staged_gcap_import(&mut self, staged: backup::StagedGcapImport) -> AppResult<()> {
+        let (vmk, current_sub_opt, minted_recovery) = if let Some(existing_vmk) =
+            self.crypto.vmk().cloned()
+        {
+            (existing_vmk, self.current_subkeys().ok(), false)
+        } else if self.recovery_error.is_some() && !self.crypto.protection_mode.requires_passphrase()
+        {
+            (LockedKey::random(), None, true)
+        } else {
+            self.crypto.require_unlocked()?;
+            let existing_vmk = self.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
+            (existing_vmk, self.current_subkeys().ok(), false)
+        };
+
+        let (new_gen, new_key, imported_sub) = backup::activate_staged_gcap(
+            &self.vault_dir,
+            self.db.as_ref(),
+            &vmk,
+            current_sub_opt.as_ref(),
             staged,
         )?;
 
         if minted_recovery {
-            let fresh_env = VaultKeyEnvelope::new_dpapi(
+            let vid_hex = security::bytes_to_hex(&imported_sub.logical_vault_id);
+            let did_hex = if self.envelope.device_id.len() == 32 {
+                self.envelope.device_id.clone()
+            } else {
+                generate_hex_id_128().1
+            };
+            let fresh_env = VaultKeyEnvelope::new_dpapi_full(
+                vid_hex,
+                did_hex.clone(),
                 &vmk,
-                &effective_conf,
+                &imported_sub.conf_dek,
+                &imported_sub.normal_att_root,
+                &imported_sub.conf_att_root,
                 self.crypto.auto_lock_minutes,
             )?;
             fresh_env.save(&self.vault_dir)?;
             self.envelope = fresh_env;
-            self.crypto.set_unlocked_keys(vmk, effective_conf);
+            self.crypto.set_unlocked_full(UnwrappedVaultKeys {
+                vmk,
+                conf_dek: imported_sub.conf_dek.clone(),
+                normal_att_root: imported_sub.normal_att_root.clone(),
+                conf_att_root: imported_sub.conf_att_root.clone(),
+                logical_vault_id: imported_sub.logical_vault_id,
+                device_id: did_hex,
+            });
+            self.activate_generation(new_gen, new_key, None)
+        } else {
+            diagnostics::log_event("INFO", "backup", "Activated staged .gcap v6 import");
+            self.activate_generation(new_gen, new_key, Some(imported_sub))
         }
-
-        diagnostics::log_event("INFO", "backup", "Activated staged .gcap v5 import");
-        self.activate_generation(new_gen, new_key)
     }
 
     pub fn import_encrypted_vault(&mut self, src_path: &Path, passphrase: &str) -> AppResult<()> {
-        let (target_vmk, minted) = if let Some(v) = self.crypto.vmk().cloned() {
-            (v, None)
-        } else {
-            let fresh = LockedKey::random();
-            (fresh.clone(), Some(fresh))
-        };
-        let target_media_key = blob_store::derive_media_key(&target_vmk);
-        let staged =
-            backup::stage_decrypted_gcap(&self.vault_dir, &target_media_key, src_path, passphrase)?;
-        self.activate_staged_gcap_import(staged, minted)
+        let staged = backup::stage_decrypted_gcap(&self.vault_dir, src_path, passphrase)?;
+        self.activate_staged_gcap_import(staged)
     }
 }
 
 /// Small pool of WAL read-only encrypted SQLite connections keyed by active generation.
-/// Enables concurrent reads (images, search, graph, dashboard, calendar) alongside writes while
-/// guaranteeing immediate purge of every decrypted SQLite page cache on lock or generation switch.
 #[derive(Default)]
 pub struct ReadPool {
     pub gen_name: Option<String>,
@@ -648,6 +991,11 @@ pub struct AppState {
     pub vault_dir: PathBuf,
     pub inner: Arc<Mutex<Option<VaultRuntime>>>,
     pub read_pool: Arc<Mutex<ReadPool>>,
+    pub sanitizer_pool: Arc<ScopedSanitizerPool>,
+    pub drop_tickets: Arc<DropTicketStore>,
+    pub pending_exports: Arc<PendingExportStore>,
+    pub blob_leases: Arc<BlobLeaseTracker>,
+    pub active_ingest_count: Arc<AtomicUsize>,
     pub init_gate: Arc<(Mutex<RuntimeInitState>, Condvar)>,
     pub first_presentation: Mutex<Option<mpsc::Sender<()>>>,
     pub window_state: Arc<crate::window_state::WindowStateController>,
@@ -660,7 +1008,7 @@ pub fn theme_background_color(theme: &str) -> Color {
         "light" => Color(250, 250, 249, 255),
         "light-dimmed" => Color(240, 240, 238, 255),
         "dark" => Color(13, 13, 16, 255),
-        _ => Color(26, 26, 29, 255), // dark-dimmed default
+        _ => Color(26, 26, 29, 255),
     }
 }
 
@@ -729,6 +1077,9 @@ where
 {
     let arc = Arc::clone(&state.inner);
     let pool = Arc::clone(&state.read_pool);
+    let san = Arc::clone(&state.sanitizer_pool);
+    let tickets = Arc::clone(&state.drop_tickets);
+    let exports = Arc::clone(&state.pending_exports);
     let gate = Arc::clone(&state.init_gate);
     tauri::async_runtime::spawn_blocking(move || {
         wait_for_runtime_init(&gate)?;
@@ -740,11 +1091,13 @@ where
             .ok_or_else(|| AppError::Database("Vault runtime unavailable".into()))?;
         let was_locked = rt.crypto.is_locked();
         let res = f(rt);
-        if !was_locked
-            && rt.crypto.is_locked()
-            && let Ok(mut rp) = pool.lock()
-        {
-            rp.clear();
+        if !was_locked && rt.crypto.is_locked() {
+            if let Ok(mut rp) = pool.lock() {
+                rp.clear();
+            }
+            san.kill_all();
+            tickets.clear();
+            exports.clear();
         }
         res
     })
@@ -753,18 +1106,30 @@ where
 }
 
 /// Execute a read-only database query on a pooled WAL read-only connection without holding `AppState.inner`!
-/// Acquires `state.inner` only for microseconds to verify unlock status & snapshot generation metadata.
 async fn run_read_query<T, F>(state: &State<'_, AppState>, f: F) -> AppResult<T>
 where
     T: Send + 'static,
-    F: FnOnce(&Database, Option<&[u8; 32]>) -> AppResult<T> + Send + 'static,
+    F: FnOnce(&Database, Option<&[u8; 32]>, Arc<AtomicU64>, u64) -> AppResult<T> + Send + 'static,
 {
     let arc = Arc::clone(&state.inner);
     let pool = Arc::clone(&state.read_pool);
+    let san = Arc::clone(&state.sanitizer_pool);
     let gate = Arc::clone(&state.init_gate);
     tauri::async_runtime::spawn_blocking(move || {
         wait_for_runtime_init(&gate)?;
-        let (vault_dir, gen_name, db_path, gen_key, media_key, dek) = {
+        let (
+            vault_dir,
+            gen_name,
+            db_path,
+            gen_key,
+            norm_root,
+            conf_root,
+            logical_vault_id,
+            hlc,
+            dek,
+            epoch_arc,
+            expected_epoch,
+        ) = {
             let mut guard = arc
                 .lock()
                 .map_err(|_| AppError::Database("State lock poisoned".into()))?;
@@ -776,6 +1141,7 @@ where
                 if let Ok(mut rp) = pool.lock() {
                     rp.clear();
                 }
+                san.kill_all();
             }
             rt.crypto.require_unlocked()?;
             let db = rt.db.as_ref().ok_or_else(|| {
@@ -785,17 +1151,23 @@ where
                         .unwrap_or_else(|| "データベースを開けません。リカバリ画面から復元してください。".into()),
                 )
             })?;
+            let ep_arc = Arc::clone(&rt.crypto.session_epoch);
+            let ep_val = rt.crypto.current_epoch();
             (
                 rt.vault_dir.clone(),
                 db.gen_name.clone(),
                 db.db_path.clone(),
                 db.gen_key.clone(),
-                db.media_key.clone(),
+                db.normal_att_root.clone(),
+                db.conf_att_root.clone(),
+                db.logical_vault_id,
+                Arc::clone(&db.hlc),
                 rt.crypto.dek().copied(),
+                ep_arc,
+                ep_val,
             )
         };
 
-        // Check out a cached read-only connection for this generation, or open one quickly (`raw:bin:` = ~0.2ms)
         let ro_db = {
             let mut rp = pool
                 .lock()
@@ -807,7 +1179,12 @@ where
             rp.conns.pop()
         };
         let ro_db = match ro_db {
-            Some(db) => db,
+            Some(mut db) => {
+                db.normal_att_root = norm_root;
+                db.conf_att_root = conf_root;
+                db.logical_vault_id = logical_vault_id;
+                db
+            }
             None => {
                 let conn =
                     vault_crypto::open_encrypted_connection(&db_path, gen_key.as_bytes(), true)?;
@@ -817,15 +1194,18 @@ where
                     vault_dir,
                     gen_name: gen_name.clone(),
                     gen_key,
-                    media_key,
+                    normal_att_root: norm_root,
+                    conf_att_root: conf_root,
+                    logical_vault_id,
+                    hlc,
                 }
             }
         };
 
-        let result = f(&ro_db, dek.as_ref());
+        let result = f(&ro_db, dek.as_ref(), Arc::clone(&epoch_arc), expected_epoch);
 
-        // Return connection to pool only if the vault wasn't locked or switched while the query ran
-        if let Ok(mut rp) = pool.lock()
+        if epoch_arc.load(Ordering::SeqCst) == expected_epoch
+            && let Ok(mut rp) = pool.lock()
             && rp.gen_name.as_deref() == Some(gen_name.as_str())
             && rp.conns.len() < 3
         {
@@ -929,19 +1309,18 @@ pub async fn enable_passphrase(
         ProtectionMode::Dpapi => ProtectionMode::Passphrase,
         other => other,
     };
-    let (envelope_snap, vmk, conf_dek) = run_blocking(&state, |rt| {
+    let (envelope_snap, vmk, subkeys, did) = run_blocking(&state, |rt| {
         if rt.crypto.protection_mode.requires_passphrase() {
             rt.crypto.require_unlocked()?;
         }
         let vmk = rt.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
-        let conf_dek = rt.crypto.conf_key_clone().ok_or(AppError::VaultLocked)?;
-        Ok((rt.envelope.clone(), vmk, conf_dek))
+        let subkeys = rt.current_subkeys()?;
+        Ok((rt.envelope.clone(), vmk, subkeys, rt.envelope.device_id.clone()))
     })
     .await?;
 
-    // Run CPU-heavy Argon2id outside the global runtime mutex!
     let vmk_for_kdf = vmk.clone();
-    let conf_for_kdf = conf_dek.clone();
+    let conf_for_kdf = subkeys.conf_dek.clone();
     let next_env = spawn_io(move || {
         envelope_snap.with_passphrase(
             &vmk_for_kdf,
@@ -961,7 +1340,14 @@ pub async fn enable_passphrase(
         rt.envelope = next_env;
         rt.crypto.protection_mode = target_mode;
         rt.crypto.auto_lock_minutes = auto_lock_minutes.min(240);
-        rt.crypto.set_unlocked_keys(vmk, conf_dek);
+        rt.crypto.set_unlocked_full(UnwrappedVaultKeys {
+            vmk,
+            conf_dek: subkeys.conf_dek,
+            normal_att_root: subkeys.normal_att_root,
+            conf_att_root: subkeys.conf_att_root,
+            logical_vault_id: subkeys.logical_vault_id,
+            device_id: did,
+        });
         rt.security_status()
     })
     .await
@@ -986,12 +1372,12 @@ pub async fn unlock_vault(
         return run_blocking(&state, |rt| rt.security_status()).await;
     };
 
-    // Run Argon2id verification completely outside the global runtime mutex!
-    let unwrap_res = spawn_io(move || Ok(envelope_snap.verify_and_unwrap_passphrase(&passphrase))).await?;
+    let unwrap_res =
+        spawn_io(move || Ok(envelope_snap.verify_and_unwrap_passphrase_full(&passphrase))).await?;
 
     run_blocking(&state, move |rt| match unwrap_res {
-        Ok((vmk, conf_dek)) => {
-            rt.apply_unlocked_keys(vmk, conf_dek)?;
+        Ok(keys) => {
+            rt.apply_unlocked_keys(keys)?;
             rt.security_status()
         }
         Err(AppError::AuthenticationFailed) => {
@@ -1006,10 +1392,16 @@ pub async fn unlock_vault(
 #[tauri::command]
 pub async fn lock_vault(state: State<'_, AppState>) -> AppResult<SecurityStatus> {
     let pool = Arc::clone(&state.read_pool);
+    let san = Arc::clone(&state.sanitizer_pool);
+    let tickets = Arc::clone(&state.drop_tickets);
+    let exports = Arc::clone(&state.pending_exports);
     run_blocking(&state, move |rt| {
         if let Ok(mut rp) = pool.lock() {
             rp.clear();
         }
+        san.kill_all();
+        tickets.clear();
+        exports.clear();
         rt.lock();
         rt.security_status()
     })
@@ -1036,11 +1428,11 @@ pub async fn disable_passphrase(
     };
 
     let unwrap_res =
-        spawn_io(move || Ok(envelope_snap.verify_and_unwrap_passphrase(&current_passphrase)))
+        spawn_io(move || Ok(envelope_snap.verify_and_unwrap_passphrase_full(&current_passphrase)))
             .await?;
 
     run_blocking(&state, move |rt| match unwrap_res {
-        Ok((vmk, conf_dek)) => rt.finish_disable_passphrase(vmk, conf_dek),
+        Ok(keys) => rt.finish_disable_passphrase(keys),
         Err(AppError::AuthenticationFailed) => {
             rt.record_failed_unlock();
             Err(AppError::AuthenticationFailed)
@@ -1091,18 +1483,17 @@ pub async fn change_passphrase(
     })
     .await?;
 
-    // Perform both Argon2id verification and new-passphrase wrapping outside the global mutex!
     let kdf_result = spawn_io(move || {
-        match envelope_snap.verify_and_unwrap_passphrase(&current_passphrase) {
-            Ok((vmk, conf_dek)) => {
+        match envelope_snap.verify_and_unwrap_passphrase_full(&current_passphrase) {
+            Ok(keys) => {
                 let next_env = envelope_snap.with_passphrase(
-                    &vmk,
-                    &conf_dek,
+                    &keys.vmk,
+                    &keys.conf_dek,
                     &new_passphrase,
                     auto_lock_minutes,
                     target_mode == ProtectionMode::TwoFactor,
                 )?;
-                Ok(Ok((next_env, vmk, conf_dek)))
+                Ok(Ok((next_env, keys)))
             }
             Err(AppError::AuthenticationFailed) => Ok(Err(AppError::AuthenticationFailed)),
             Err(e) => Err(e),
@@ -1111,12 +1502,12 @@ pub async fn change_passphrase(
     .await?;
 
     run_blocking(&state, move |rt| match kdf_result {
-        Ok((next_env, vmk, conf_dek)) => {
+        Ok((next_env, keys)) => {
             next_env.save(&rt.vault_dir)?;
             rt.envelope = next_env;
             rt.crypto.protection_mode = target_mode;
             rt.crypto.auto_lock_minutes = auto_lock_minutes.min(240);
-            rt.apply_unlocked_keys(vmk, conf_dek)?;
+            rt.apply_unlocked_keys(keys)?;
             diagnostics::log_event("INFO", "security", "Passphrase changed");
             rt.security_status()
         }
@@ -1158,24 +1549,24 @@ pub async fn recover_vault_with_key(
 
     let target_mode_opt = protection_mode.clone();
     let rec_result = spawn_io(move || {
-        match envelope_snap.unwrap_with_recovery_key(&recovery_key) {
-            Ok((vmk, conf_dek)) => {
+        match envelope_snap.unwrap_with_recovery_key_full(&recovery_key) {
+            Ok(keys) => {
                 let next_env = if let Some(ref np) = new_passphrase {
                     let target_mode = match ProtectionMode::from_str_opt(target_mode_opt.as_deref())? {
                         ProtectionMode::Dpapi => ProtectionMode::Passphrase,
                         other => other,
                     };
                     envelope_snap.with_passphrase(
-                        &vmk,
-                        &conf_dek,
+                        &keys.vmk,
+                        &keys.conf_dek,
                         np,
                         auto_lock_minutes,
                         target_mode == ProtectionMode::TwoFactor,
                     )?
                 } else {
-                    envelope_snap.with_dpapi(&vmk, &conf_dek)?
+                    envelope_snap.with_dpapi(&keys.vmk, &keys.conf_dek)?
                 };
-                Ok(Ok((next_env, vmk, conf_dek)))
+                Ok(Ok((next_env, keys)))
             }
             Err(AppError::AuthenticationFailed) => Ok(Err(AppError::AuthenticationFailed)),
             Err(e) => Err(e),
@@ -1185,7 +1576,7 @@ pub async fn recover_vault_with_key(
 
     let pool = Arc::clone(&state.read_pool);
     run_blocking(&state, move |rt| match rec_result {
-        Ok((next_env, vmk, conf_dek)) => {
+        Ok((next_env, keys)) => {
             if let Ok(mut rp) = pool.lock() {
                 rp.clear();
             }
@@ -1193,7 +1584,7 @@ pub async fn recover_vault_with_key(
             next_env.save(&rt.vault_dir)?;
             rt.envelope = next_env;
             rt.crypto.protection_mode = next_mode;
-            rt.apply_unlocked_keys(vmk, conf_dek)?;
+            rt.apply_unlocked_keys(keys)?;
             diagnostics::log_event("INFO", "security", "Vault recovered via recovery key");
             rt.security_status()
         }
@@ -1260,7 +1651,7 @@ pub async fn get_space_dashboard(
     space_id: String,
     today_override: Option<String>,
 ) -> AppResult<SpaceDashboard> {
-    run_read_query(&state, move |db, dek| {
+    run_read_query(&state, move |db, dek, _, _| {
         db.get_space_dashboard(&space_id, today_override.as_deref(), dek)
     })
     .await
@@ -1308,7 +1699,7 @@ pub async fn list_objects(
     state: State<'_, AppState>,
     filter: ListObjectsFilter,
 ) -> AppResult<Vec<ObjectSummary>> {
-    run_read_query(&state, move |db, dek| db.list_objects(filter, dek)).await
+    run_read_query(&state, move |db, dek, _, _| db.list_objects(filter, dek)).await
 }
 
 #[tauri::command]
@@ -1316,7 +1707,10 @@ pub async fn get_object_detail(
     state: State<'_, AppState>,
     object_id: String,
 ) -> AppResult<ObjectDetail> {
-    run_read_query(&state, move |db, dek| db.get_object_detail(&object_id, dek)).await
+    run_read_query(&state, move |db, dek, _, _| {
+        db.get_object_detail(&object_id, dek)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1376,10 +1770,15 @@ pub async fn set_object_confidential(
     object_id: String,
     confidential: bool,
 ) -> AppResult<ObjectDetail> {
+    let san = Arc::clone(&state.sanitizer_pool);
     run_blocking(&state, move |rt| {
         let dek = rt.crypto.dek().copied();
-        rt.db_mut()?
-            .set_object_confidential(&object_id, confidential, dek.as_ref())
+        let res = rt
+            .db_mut()?
+            .set_object_confidential(&object_id, confidential, dek.as_ref());
+        // Kill warm CDR worker on confidentiality domain transition
+        san.kill_all();
+        res
     })
     .await
 }
@@ -1400,9 +1799,21 @@ pub async fn restore_object(state: State<'_, AppState>, object_id: String) -> Ap
 
 #[tauri::command]
 pub async fn purge_object(state: State<'_, AppState>, object_id: String) -> AppResult<()> {
+    let leases = Arc::clone(&state.blob_leases);
     run_blocking(&state, move |rt| {
         let dek = rt.crypto.dek().copied();
-        rt.db_mut()?.purge_object(&object_id, dek.as_ref())
+        let vmk = rt.crypto.vmk().cloned();
+        let active_gen = rt.active_gen.clone();
+        rt.db_mut()?.purge_object(&object_id, dek.as_ref())?;
+        // Opportunistically sweep GC candidates if snapshot manifests can be verified cleanly
+        if let Some(ref v) = vmk
+            && let Ok(retained) =
+                backup::collect_snapshot_retained_blobs(&rt.vault_dir, active_gen.as_deref(), v)
+        {
+            let active_leased = leases.active_set();
+            let _ = rt.db_mut()?.run_gc_sweep(&retained, &active_leased);
+        }
+        Ok(())
     })
     .await
 }
@@ -1414,7 +1825,7 @@ pub async fn list_object_revisions(
     state: State<'_, AppState>,
     object_id: String,
 ) -> AppResult<Vec<ObjectRevision>> {
-    run_read_query(&state, move |db, dek| {
+    run_read_query(&state, move |db, dek, _, _| {
         db.list_object_revisions(&object_id, dek)
     })
     .await
@@ -1430,6 +1841,17 @@ pub async fn restore_object_revision(
         let dek = rt.crypto.dek().copied();
         rt.db_mut()?
             .restore_object_revision(&object_id, &revision_id, dek.as_ref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn dismiss_conflict_revisions(
+    state: State<'_, AppState>,
+    object_id: String,
+) -> AppResult<()> {
+    run_blocking(&state, move |rt| {
+        rt.db_mut()?.dismiss_conflict_revisions(&object_id)
     })
     .await
 }
@@ -1479,7 +1901,7 @@ pub async fn search_objects(
     query: String,
     limit: Option<i64>,
 ) -> AppResult<Vec<SearchHit>> {
-    run_read_query(&state, move |db, dek| {
+    run_read_query(&state, move |db, dek, _, _| {
         db.search_objects(&space_id, &query, limit.unwrap_or(25), dek)
     })
     .await
@@ -1508,7 +1930,7 @@ pub async fn get_calendar_range(
     start_date: String,
     end_date: String,
 ) -> AppResult<Vec<CalendarDaySummary>> {
-    run_read_query(&state, move |db, dek| {
+    run_read_query(&state, move |db, dek, _, _| {
         db.get_calendar_range(&space_id, &start_date, &end_date, dek)
     })
     .await
@@ -1520,7 +1942,7 @@ pub async fn get_calendar_day(
     space_id: String,
     date: String,
 ) -> AppResult<CalendarDayDetail> {
-    run_read_query(&state, move |db, dek| {
+    run_read_query(&state, move |db, dek, _, _| {
         db.get_calendar_day(&space_id, &date, dek)
     })
     .await
@@ -1533,7 +1955,7 @@ pub async fn list_tasks(
     state: State<'_, AppState>,
     space_id: String,
 ) -> AppResult<Vec<AggregatedTask>> {
-    run_read_query(&state, move |db, dek| db.list_tasks(&space_id, dek)).await
+    run_read_query(&state, move |db, dek, _, _| db.list_tasks(&space_id, dek)).await
 }
 
 #[tauri::command]
@@ -1626,7 +2048,7 @@ pub async fn get_graph(
     include_tags: bool,
     include_daily: bool,
 ) -> AppResult<GraphPayload> {
-    run_read_query(&state, move |db, dek| {
+    run_read_query(&state, move |db, dek, _, _| {
         graph::build_graph(
             db,
             &space_id,
@@ -1639,7 +2061,678 @@ pub async fn get_graph(
     .await
 }
 
-// ---------- Local Media (Encrypted SQLite BLOBs + Zero-Base64 Binary IPC) ----------
+// ---------- Storage Engine v2: File Ingestion, CDR Image Preview, Text Preview, & Export ----------
+
+/// Shared outside-mutex streaming ingestion pipeline for `pick_and_ingest_files` and `ingest_dropped_files`.
+async fn ingest_verified_paths(
+    state: &State<'_, AppState>,
+    paths: Vec<PathBuf>,
+    space_id: String,
+    owner_object_id: Option<String>,
+    create_as_file_objects: bool,
+) -> AppResult<Vec<IngestedFileResult>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _ingest_guard = IngestCounterGuard::new(&state.active_ingest_count);
+
+    // 1. Short mutex acquisition: verify unlock, check owner confidentiality, derive domain keys & capture epoch
+    let sid_clone = space_id.clone();
+    let owner_clone = owner_object_id.clone();
+    let (vault_dir, is_confidential, domain, epoch_arc, expected_epoch) =
+        run_blocking(state, move |rt| {
+            let db = rt.db()?;
+            let is_conf = if let Some(ref oid) = owner_clone {
+                let (obj_space, conf): (String, bool) = db
+                    .conn
+                    .prepare_cached(
+                        "SELECT space_id, is_confidential FROM objects WHERE id = ?1 AND deleted_at IS NULL",
+                    )?
+                    .query_row(params![oid], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+                    })?;
+                if obj_space != sid_clone {
+                    return Err(AppError::Validation(
+                        "指定されたオブジェクトは現在のスペースに属していません。".into(),
+                    ));
+                }
+                conf
+            } else {
+                false
+            };
+            let domain = db.domain_keys(&sid_clone, is_conf);
+            Ok((
+                rt.vault_dir.clone(),
+                is_conf,
+                domain,
+                Arc::clone(&rt.crypto.session_epoch),
+                rt.crypto.current_epoch(),
+            ))
+        })
+        .await?;
+
+    // 2. Heavy handle-consistent streaming encryption + HMAC completely OUTSIDE `AppState.inner`!
+    let domain_arc = Arc::new(domain);
+    let mut staged_items = Vec::with_capacity(paths.len());
+    for p in paths {
+        let vdir = vault_dir.clone();
+        let dom = Arc::clone(&domain_arc);
+        let ep_arc = Arc::clone(&epoch_arc);
+        let item = spawn_io(move || {
+            let (file, src_meta) = win_fs::open_source_file_verified(&p, &vdir)?;
+            let (cls, staged) = sniff_and_stage_reader(
+                &vdir,
+                &dom,
+                &src_meta.original_filename,
+                file,
+                src_meta.byte_len,
+                Some((&ep_arc, expected_epoch)),
+            )?;
+            Ok((src_meta, cls, staged))
+        })
+        .await?;
+        staged_items.push(item);
+    }
+
+    // 3. Short atomic DB commit per staged file (verifies `session_epoch` hasn't locked mid-flight!)
+    run_blocking(state, move |rt| {
+        if rt.crypto.current_epoch() != expected_epoch || rt.crypto.is_locked() {
+            return Err(AppError::VaultLocked);
+        }
+        let dek = rt.crypto.dek().copied();
+        let db = rt.db_mut()?;
+        let mut results = Vec::with_capacity(staged_items.len());
+        for (src_meta, cls, staged) in staged_items {
+            let asset = db.commit_staged_file_asset(
+                &space_id,
+                is_confidential,
+                &src_meta.original_filename,
+                src_meta.origin_zone,
+                &cls,
+                staged,
+            )?;
+            let created_object = if create_as_file_objects {
+                Some(db.create_standalone_file_object(
+                    &space_id,
+                    &asset,
+                    is_confidential,
+                    dek.as_ref(),
+                )?)
+            } else {
+                None
+            };
+            results.push(IngestedFileResult {
+                asset,
+                created_object,
+            });
+        }
+        Ok(results)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn pick_and_ingest_files(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    space_id: String,
+    owner_object_id: Option<String>,
+    create_as_file_objects: bool,
+) -> AppResult<Vec<IngestedFileResult>> {
+    run_blocking(&state, |rt| rt.crypto.require_unlocked()).await?;
+
+    let parent_win = app.get_webview_window("main");
+    let picked = spawn_io(move || {
+        let mut dlg = rfd::FileDialog::new().set_title("ファイルを選択して暗号化保管（複数選択可）");
+        if let Some(ref w) = parent_win {
+            dlg = dlg.set_parent(w);
+        }
+        Ok(dlg.pick_files().unwrap_or_default())
+    })
+    .await?;
+
+    if picked.is_empty() {
+        return Ok(Vec::new());
+    }
+    if picked.len() > MAX_DROP_FILES_PER_BATCH {
+        return Err(AppError::Validation(format!(
+            "一度に取り込めるファイル数は最大 {MAX_DROP_FILES_PER_BATCH} 件です。"
+        )));
+    }
+
+    ingest_verified_paths(
+        &state,
+        picked,
+        space_id,
+        owner_object_id,
+        create_as_file_objects,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn ingest_dropped_files(
+    state: State<'_, AppState>,
+    ticket_id: String,
+    space_id: String,
+    owner_object_id: Option<String>,
+    create_as_file_objects: bool,
+) -> AppResult<Vec<IngestedFileResult>> {
+    let expected_epoch = run_blocking(&state, |rt| {
+        rt.crypto.require_unlocked()?;
+        Ok(rt.crypto.current_epoch())
+    })
+    .await?;
+    let paths = state
+        .drop_tickets
+        .consume_ticket(&ticket_id, expected_epoch)?;
+    ingest_verified_paths(
+        &state,
+        paths,
+        space_id,
+        owner_object_id,
+        create_as_file_objects,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn store_clipboard_image(
+    state: State<'_, AppState>,
+    space_id: String,
+    owner_object_id: Option<String>,
+    bytes_base64: String,
+    filename: Option<String>,
+) -> AppResult<FileAssetSummary> {
+    let max_b64_len = (security::MAX_MEDIA_BYTES / 3 + 2) * 4 + 64;
+    if bytes_base64.len() > max_b64_len {
+        return Err(AppError::Validation(
+            "クリップボード画像サイズが上限（32 MiB）を超えています。".into(),
+        ));
+    }
+
+    let sid_clone = space_id.clone();
+    let owner_clone = owner_object_id.clone();
+    let (is_confidential, epoch_arc, expected_epoch) = run_blocking(&state, move |rt| {
+        let db = rt.db()?;
+        let is_conf = if let Some(ref oid) = owner_clone {
+            let (obj_space, conf): (String, bool) = db
+                .conn
+                .prepare_cached(
+                    "SELECT space_id, is_confidential FROM objects WHERE id = ?1 AND deleted_at IS NULL",
+                )?
+                .query_row(params![oid], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+                })?;
+            if obj_space != sid_clone {
+                return Err(AppError::Validation("スペースが一致しません。".into()));
+            }
+            conf
+        } else {
+            false
+        };
+        Ok((
+            is_conf,
+            Arc::clone(&rt.crypto.session_epoch),
+            rt.crypto.current_epoch(),
+        ))
+    })
+    .await?;
+
+    // Decode & run CDR sanitization in isolated worker so clipboard screenshots are stored as clean PNG!
+    let san = Arc::clone(&state.sanitizer_pool);
+    let sid_san = space_id.clone();
+    let prot = u8::from(is_confidential);
+    let ep_san = Arc::clone(&epoch_arc);
+    let clean_png = spawn_io(move || {
+        let raw = Zeroizing::new(
+            B64.decode(bytes_base64.trim())
+                .map_err(|_| AppError::Validation("画像データのデコードに失敗しました。".into()))?,
+        );
+        let sanitized = san.sanitize_scoped(&ep_san, expected_epoch, &sid_san, prot, &raw, 4096)?;
+        Ok(sanitized.bytes)
+    })
+    .await?;
+
+    let effective_name = filename
+        .filter(|s| !s.trim().is_empty())
+        .map(|n| {
+            let clean = win_fs::normalize_imported_display_name(&n);
+            if clean.to_ascii_lowercase().ends_with(".png") {
+                clean
+            } else {
+                format!("{clean}.png")
+            }
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "clipboard_{}.png",
+                chrono::Local::now().format("%Y%m%d_%H%M%S")
+            )
+        });
+
+    run_blocking(&state, move |rt| {
+        if rt.crypto.current_epoch() != expected_epoch || rt.crypto.is_locked() {
+            return Err(AppError::VaultLocked);
+        }
+        rt.db_mut()?.store_image_asset_with_protection(
+            &space_id,
+            is_confidential,
+            &effective_name,
+            &clean_png,
+            OriginZone::Internet,
+        )
+    })
+    .await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopedImagePacketMeta {
+    id: String,
+    display_name: String,
+    mime_type: String,
+    size_bytes: i64,
+    width: u32,
+    height: u32,
+    is_animated_source: bool,
+}
+
+fn encode_binary_image_packet(
+    summary: &FileAssetSummary,
+    sanitized: &SanitizedImageOutput,
+) -> AppResult<Vec<u8>> {
+    let meta = ScopedImagePacketMeta {
+        id: summary.id.clone(),
+        display_name: summary.display_name.clone(),
+        mime_type: sanitized.mime_type.clone(),
+        size_bytes: summary.size_bytes,
+        width: sanitized.width,
+        height: sanitized.height,
+        is_animated_source: sanitized.is_animated_source,
+    };
+    let meta_bytes = serde_json::to_vec(&meta)?;
+    let mut packet = Vec::with_capacity(4 + meta_bytes.len() + sanitized.bytes.len());
+    packet.extend_from_slice(&(meta_bytes.len() as u32).to_be_bytes());
+    packet.extend_from_slice(&meta_bytes);
+    packet.extend_from_slice(&sanitized.bytes);
+    Ok(packet)
+}
+
+fn load_or_sanitize_image(
+    vault_dir: &Path,
+    san_pool: &ScopedSanitizerPool,
+    access: &crate::db::AuthorizedBlobAccess,
+    size_class: &str,
+    epoch_arc: &Arc<AtomicU64>,
+    expected_epoch: u64,
+) -> AppResult<SanitizedImageOutput> {
+    let (norm_class, max_edge) = match size_class {
+        "view2048" => ("view2048", 2048u32),
+        _ => ("thumb384", 384u32),
+    };
+    if access.summary.preview_kind != "image" {
+        return Err(AppError::Validation(
+            "このファイルは画像プレビューの対象外です。".into(),
+        ));
+    }
+    if access.byte_len == 0 || access.byte_len > security::MAX_MEDIA_BYTES as u64 {
+        return Err(AppError::Validation(
+            "画像サイズが表示上限（32 MiB）を超えています。".into(),
+        ));
+    }
+
+    // 1. Check encrypted `.gthumb` cache first (`O(1)` fast path)
+    if let Some(cached_payload) = blob_store::read_encrypted_thumb_cache(
+        vault_dir,
+        &access.dek,
+        &access.blob_id_hex,
+        norm_class,
+        CDR_POLICY_VERSION,
+    ) && let Some(hit) = SanitizedImageOutput::from_cache_payload(&cached_payload)
+    {
+        return Ok(hit);
+    }
+
+    // 2. Cache miss -> full-stream authenticate & decrypt bounded image bytes
+    let raw_plain = blob_store::read_verified_blob_bounded(
+        vault_dir,
+        &access.domain,
+        &access.blob_id_hex,
+        &access.dek,
+        access.byte_len,
+        &access.content_hmac,
+        security::MAX_MEDIA_BYTES,
+        Some((epoch_arc, expected_epoch)),
+    )?;
+
+    // 3. Run isolated CDR worker subprocess (strips all metadata, normalizes EXIF, static frame 0)
+    let sanitized = san_pool.sanitize_scoped(
+        epoch_arc,
+        expected_epoch,
+        &access.summary.space_id,
+        access.summary.protection,
+        &raw_plain,
+        max_edge,
+    )?;
+
+    // 4. Persist encrypted `.gthumb` cache only if session epoch did not lock
+    if epoch_arc.load(Ordering::SeqCst) == expected_epoch {
+        let packed = sanitized.to_cache_payload();
+        let _ = blob_store::write_encrypted_thumb_cache(
+            vault_dir,
+            &access.dek,
+            &access.blob_id_hex,
+            norm_class,
+            CDR_POLICY_VERSION,
+            &packed,
+        );
+    }
+
+    Ok(sanitized)
+}
+
+#[tauri::command]
+pub async fn get_scoped_image_binary(
+    state: State<'_, AppState>,
+    scope: AssetOwnerScope,
+    size_class: Option<String>,
+) -> AppResult<tauri::ipc::Response> {
+    let san = Arc::clone(&state.sanitizer_pool);
+    let leases = Arc::clone(&state.blob_leases);
+    let sclass = size_class.unwrap_or_else(|| "thumb384".into());
+
+    let (vault_dir, access, _lease, epoch_arc, expected_epoch) =
+        run_read_query(&state, move |db, dek, ep_arc, ep_val| {
+            let access = db.authorize_asset_access(&scope, dek.is_some())?;
+            let lease = leases.acquire(&access.blob_id_hex);
+            Ok((db.vault_dir.clone(), access, lease, ep_arc, ep_val))
+        })
+        .await?;
+
+    let packet = spawn_io(move || {
+        let sanitized = load_or_sanitize_image(
+            &vault_dir,
+            &san,
+            &access,
+            &sclass,
+            &epoch_arc,
+            expected_epoch,
+        )?;
+        encode_binary_image_packet(&access.summary, &sanitized)
+    })
+    .await?;
+
+    Ok(tauri::ipc::Response::new(packet))
+}
+
+#[tauri::command]
+pub async fn get_text_file_preview(
+    state: State<'_, AppState>,
+    scope: AssetOwnerScope,
+) -> AppResult<TextPreviewPayload> {
+    let leases = Arc::clone(&state.blob_leases);
+    let (vault_dir, access, _lease, epoch_arc, expected_epoch) =
+        run_read_query(&state, move |db, dek, ep_arc, ep_val| {
+            let access = db.authorize_asset_access(&scope, dek.is_some())?;
+            let lease = leases.acquire(&access.blob_id_hex);
+            Ok((db.vault_dir.clone(), access, lease, ep_arc, ep_val))
+        })
+        .await?;
+
+    spawn_io(move || {
+        if access.summary.preview_kind != "text" {
+            return Ok(TextPreviewPayload {
+                asset_id: access.summary.id,
+                display_name: access.summary.display_name,
+                original_ext: access.summary.original_ext,
+                size_bytes: access.summary.size_bytes,
+                total_lines: 0,
+                text: String::new(),
+                previewable: false,
+                fallback_reason: access.summary.preview_reason,
+            });
+        }
+        let raw_bytes = match blob_store::read_verified_blob_bounded(
+            &vault_dir,
+            &access.domain,
+            &access.blob_id_hex,
+            &access.dek,
+            access.byte_len,
+            &access.content_hmac,
+            security::MAX_TEXT_PREVIEW_BYTES,
+            Some((&epoch_arc, expected_epoch)),
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                return Ok(TextPreviewPayload {
+                    asset_id: access.summary.id,
+                    display_name: access.summary.display_name,
+                    original_ext: access.summary.original_ext,
+                    size_bytes: access.summary.size_bytes,
+                    total_lines: 0,
+                    text: String::new(),
+                    previewable: false,
+                    fallback_reason: Some(e.to_string()),
+                });
+            }
+        };
+        Ok(decode_strict_utf8_text_preview(&access.summary, &raw_bytes))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn export_file_asset_dialog(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    scope: AssetOwnerScope,
+    allow_warned: Option<bool>,
+    confirm_token: Option<String>,
+) -> AppResult<ExportFileOutcome> {
+    let leases = Arc::clone(&state.blob_leases);
+    let (vault_dir, access, _lease, epoch_arc, expected_epoch) =
+        run_read_query(&state, move |db, dek, ep_arc, ep_val| {
+            let access = db.authorize_asset_access(&scope, dek.is_some())?;
+            let lease = leases.acquire(&access.blob_id_hex);
+            Ok((db.vault_dir.clone(), access, lease, ep_arc, ep_val))
+        })
+        .await?;
+
+    let allow = allow_warned.unwrap_or(false);
+    let dest_path = if let Some(ref tok) = confirm_token {
+        state
+            .pending_exports
+            .consume(tok, expected_epoch, &access.summary.id)?
+    } else {
+        let default_name = win_fs::sanitize_and_validate_export_filename(&access.summary.display_name)
+            .unwrap_or_else(|_| "exported_file.bin".into());
+        let parent_win = app.get_webview_window("main");
+        let picked = spawn_io(move || {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("ファイルを名前を付けて保存（原本書き出し）")
+                .set_file_name(&default_name);
+            if let Some(ref w) = parent_win {
+                dlg = dlg.set_parent(w);
+            }
+            Ok(dlg.save_file())
+        })
+        .await?;
+        let Some(p) = picked else {
+            return Ok(ExportFileOutcome {
+                status: "cancelled".into(),
+                saved_path: None,
+                confirm_reason: None,
+                suggested_path: None,
+            });
+        };
+        p
+    };
+
+    vault_crypto::validate_local_disk_path(&dest_path)?;
+    vault_crypto::reject_path_inside_vault(&dest_path, &vault_dir)?;
+
+    let dest_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| AppError::Validation("保存先ファイル名が不正です。".into()))?;
+    let _ = win_fs::sanitize_and_validate_export_filename(dest_name)?;
+    let dest_parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| AppError::Validation("保存先フォルダが不正です。".into()))?
+        .to_path_buf();
+
+    let origin_zone = OriginZone::from_i64(access.summary.origin_zone);
+    let is_exec =
+        access.summary.is_executable || win_fs::is_dangerous_executable_ext(dest_name);
+    let supports_ads = win_fs::volume_supports_named_streams(&dest_parent).unwrap_or(false);
+
+    // Require explicit user confirmation for executable exports or non-NTFS MotW loss!
+    if !allow {
+        let mut warnings = Vec::new();
+        if is_exec {
+            warnings.push(
+                "このファイルは実行可能形式またはスクリプトです。信頼できるファイルである場合のみ保存してください。"
+                    .to_string(),
+            );
+        }
+        if origin_zone.requires_motw() && !supports_ads {
+            warnings.push(
+                "保存先ドライブ（exFAT / FAT32 等）は Windows 保護マーク（Zone.Identifier / SmartScreen 保護）に非対応です。"
+                    .to_string(),
+            );
+        }
+        if !warnings.is_empty() {
+            let tok = state.pending_exports.insert(
+                expected_epoch,
+                &access.summary.id,
+                dest_path,
+            )?;
+            return Ok(ExportFileOutcome {
+                status: "needs_confirm".into(),
+                saved_path: None,
+                confirm_reason: Some(warnings.join("\n")),
+                suggested_path: Some(tok),
+            });
+        }
+    }
+
+    let saved_str = spawn_io(move || {
+        win_fs::check_volume_free_space(&dest_parent, access.byte_len, 64 * 1024 * 1024)?;
+        let (mut stg_file, stg_path) =
+            win_fs::create_exclusive_staging_file(&dest_parent, ".gcap_part")?;
+
+        let dec_res = blob_store::stream_decrypt_verified_blob(
+            &vault_dir,
+            &access.domain,
+            &access.blob_id_hex,
+            &access.dek,
+            access.byte_len,
+            &access.content_hmac,
+            Some((&epoch_arc, expected_epoch)),
+            &mut stg_file,
+        );
+        if let Err(e) = dec_res {
+            drop(stg_file);
+            let _ = fs::remove_file(&stg_path);
+            return Err(e);
+        }
+        if let Err(e) = stg_file.sync_all() {
+            drop(stg_file);
+            let _ = fs::remove_file(&stg_path);
+            return Err(e.into());
+        }
+
+        if origin_zone.requires_motw() && supports_ads {
+            if let Err(e) = win_fs::write_and_verify_motw(&stg_path, origin_zone) {
+                drop(stg_file);
+                let _ = fs::remove_file(&stg_path);
+                return Err(e);
+            }
+        }
+
+        // Publish atomically (allowing replacement ONLY because the path came directly from OS Save-As dialog)
+        match win_fs::atomic_publish_export_handle(&stg_file, &dest_path, true) {
+            Ok(true) => {
+                drop(stg_file);
+                #[cfg(not(target_os = "windows"))]
+                {
+                    fs::rename(&stg_path, &dest_path)?;
+                }
+                Ok(dest_path.to_string_lossy().to_string())
+            }
+            Ok(false) => {
+                drop(stg_file);
+                let _ = fs::remove_file(&stg_path);
+                Err(AppError::Conflict("保存先ファイルが既に使用中です。".into()))
+            }
+            Err(e) => {
+                drop(stg_file);
+                let _ = fs::remove_file(&stg_path);
+                Err(e)
+            }
+        }
+    })
+    .await?;
+
+    Ok(ExportFileOutcome {
+        status: "saved".into(),
+        saved_path: Some(saved_str),
+        confirm_reason: None,
+        suggested_path: None,
+    })
+}
+
+#[tauri::command]
+pub async fn rename_file_asset(
+    state: State<'_, AppState>,
+    space_id: String,
+    asset_id: String,
+    new_name: String,
+) -> AppResult<FileAssetSummary> {
+    run_blocking(&state, move |rt| {
+        let dek_unlocked = rt.crypto.dek().is_some();
+        rt.db_mut()?
+            .rename_file_asset(&space_id, &asset_id, &new_name, dek_unlocked)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn search_reusable_file_assets(
+    state: State<'_, AppState>,
+    space_id: String,
+    query: String,
+    limit: Option<usize>,
+) -> AppResult<Vec<FileAssetSummary>> {
+    run_read_query(&state, move |db, _, _, _| {
+        db.search_reusable_file_assets(&space_id, &query, limit.unwrap_or(50), None)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn promote_asset_to_file_object(
+    state: State<'_, AppState>,
+    scope: AssetOwnerScope,
+) -> AppResult<ObjectDetail> {
+    run_blocking(&state, move |rt| {
+        let dek = rt.crypto.dek().copied();
+        let db = rt.db_mut()?;
+        let access = db.authorize_asset_access(&scope, dek.is_some())?;
+        let is_conf = access.summary.protection == 1;
+        db.create_standalone_file_object(
+            &scope.space_id,
+            &access.summary,
+            is_conf,
+            dek.as_ref(),
+        )
+    })
+    .await
+}
+
+// ---------- Legacy Image Command Compatibility Wrappers (All Hardened via CDR!) ----------
 
 #[tauri::command]
 pub async fn pick_and_store_image(
@@ -1664,30 +2757,26 @@ pub async fn pick_and_store_image(
     let Some(path) = picked else {
         return Ok(None);
     };
-    vault_crypto::validate_local_disk_path(&path)?;
-
-    let (filename, bytes) = spawn_io(move || {
-        let meta = std::fs::metadata(&path)?;
-        if meta.len() == 0 || meta.len() > security::MAX_MEDIA_BYTES as u64 {
-            return Err(AppError::Validation(
-                "画像ファイルサイズが上限（25 MiB）を超えているか空です。".into(),
-            ));
-        }
-        let filename = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("image.png")
-            .to_string();
-        let bytes = std::fs::read(&path)?;
-        Ok((filename, bytes))
-    })
-    .await?;
-
-    run_blocking(&state, move |rt| {
-        let payload = rt.db_mut()?.store_image_asset(&space_id, &filename, &bytes)?;
-        Ok(Some(payload))
-    })
-    .await
+    let ingested =
+        ingest_verified_paths(&state, vec![path], space_id, None, false).await?;
+    let Some(first) = ingested.into_iter().next() else {
+        return Ok(None);
+    };
+    if first.asset.preview_kind != "image" {
+        return Err(AppError::Validation(
+            first
+                .asset
+                .preview_reason
+                .unwrap_or_else(|| "有効な画像ファイル（PNG / JPEG / GIF / WebP）ではありません。".into()),
+        ));
+    }
+    Ok(Some(MediaAssetPayload {
+        id: first.asset.id.clone(),
+        filename: first.asset.display_name,
+        mime_type: first.asset.mime_hint,
+        size_bytes: first.asset.size_bytes,
+        sha256: first.asset.id,
+    }))
 }
 
 #[tauri::command]
@@ -1695,32 +2784,39 @@ pub async fn get_image_asset(
     state: State<'_, AppState>,
     media_id: String,
 ) -> AppResult<MediaAssetPayload> {
-    run_read_query(&state, move |db, _| db.load_image_asset(&media_id)).await
+    run_read_query(&state, move |db, _, _, _| db.load_image_asset(&media_id)).await
 }
 
-/// Stream raw encrypted image bytes directly via Tauri binary IPC (`application/octet-stream`),
-/// completely eliminating Base64 encoding/decoding and JSON serialization overhead!
-/// Packet layout: [u32 BE meta_json_len][meta_json_utf8][raw_image_bytes]
 #[tauri::command]
 pub async fn get_image_binary(
     state: State<'_, AppState>,
     media_id: String,
 ) -> AppResult<tauri::ipc::Response> {
-    let packet = run_read_query(&state, move |db, _| {
-        let (filename, mime_type, size_bytes, sha256, bytes) = db.load_image_bytes(&media_id)?;
-        let meta = MediaAssetPayload {
-            id: media_id,
-            filename,
-            mime_type,
-            size_bytes,
-            sha256,
-        };
-        let meta_bytes = serde_json::to_vec(&meta)?;
-        let mut packet = Vec::with_capacity(4 + meta_bytes.len() + bytes.len());
-        packet.extend_from_slice(&(meta_bytes.len() as u32).to_be_bytes());
-        packet.extend_from_slice(&meta_bytes);
-        packet.extend_from_slice(&bytes);
-        Ok(packet)
+    let san = Arc::clone(&state.sanitizer_pool);
+    let leases = Arc::clone(&state.blob_leases);
+    let (vault_dir, access, _lease, epoch_arc, expected_epoch) =
+        run_read_query(&state, move |db, dek, ep_arc, ep_val| {
+            let space_id: String = db
+                .conn
+                .prepare_cached("SELECT space_id FROM file_assets WHERE id = ?1")?
+                .query_row(params![&media_id], |r| r.get(0))?;
+            let access =
+                db.load_authorized_blob_by_asset_id(&media_id, &space_id, dek.is_some(), true)?;
+            let lease = leases.acquire(&access.blob_id_hex);
+            Ok((db.vault_dir.clone(), access, lease, ep_arc, ep_val))
+        })
+        .await?;
+
+    let packet = spawn_io(move || {
+        let sanitized = load_or_sanitize_image(
+            &vault_dir,
+            &san,
+            &access,
+            "view2048",
+            &epoch_arc,
+            expected_epoch,
+        )?;
+        encode_binary_image_packet(&access.summary, &sanitized)
     })
     .await?;
     Ok(tauri::ipc::Response::new(packet))
@@ -1733,23 +2829,15 @@ pub async fn store_image_bytes(
     filename: String,
     bytes_base64: String,
 ) -> AppResult<MediaAssetPayload> {
-    run_blocking(&state, |rt| rt.crypto.require_unlocked()).await?;
-    let max_b64_len = (security::MAX_MEDIA_BYTES / 3 + 2) * 4 + 64;
-    if bytes_base64.len() > max_b64_len {
-        return Err(AppError::Validation(
-            "画像データサイズが上限（25 MiB）を超えています。".into(),
-        ));
-    }
-    let bytes = spawn_io(move || {
-        B64.decode(bytes_base64.trim())
-            .map_err(|_| AppError::Validation("画像データのBase64デコードに失敗しました。".into()))
+    let summary =
+        store_clipboard_image(state, space_id, None, bytes_base64, Some(filename)).await?;
+    Ok(MediaAssetPayload {
+        id: summary.id.clone(),
+        filename: summary.display_name,
+        mime_type: summary.mime_hint,
+        size_bytes: summary.size_bytes,
+        sha256: summary.id,
     })
-    .await?;
-
-    run_blocking(&state, move |rt| {
-        rt.db_mut()?.store_image_asset(&space_id, &filename, &bytes)
-    })
-    .await
 }
 
 // ---------- Weblink Metadata & Safe External URL ----------
@@ -1769,33 +2857,12 @@ pub async fn open_external_url(state: State<'_, AppState>, url: String) -> AppRe
     spawn_io(move || weblink::open_external_url(&url)).await
 }
 
-// ---------- Data Safety, Backups, Recovery, Export & Import ----------
+// ---------- Data Safety, Backups, Recovery, GC, Export & Import ----------
 
 #[tauri::command]
 pub async fn get_vault_health(state: State<'_, AppState>) -> AppResult<VaultHealthReport> {
-    let (vault_dir, gen_name, db_path, gen_key) = run_blocking(&state, |rt| {
-        let db = rt.db()?;
-        Ok((
-            db.vault_dir.clone(),
-            db.gen_name.clone(),
-            db.db_path.clone(),
-            db.gen_key.clone(),
-        ))
-    })
-    .await?;
-    // Run full PRAGMA integrity_check on a detached read-only connection without locking UI!
-    spawn_io(move || backup::verify_vault_health_detached(&vault_dir, &gen_name, &db_path, &gen_key))
-        .await
-}
-
-#[tauri::command]
-pub async fn create_snapshot(
-    state: State<'_, AppState>,
-    tag: Option<String>,
-) -> AppResult<BackupSnapshotInfo> {
     let (vault_dir, gen_name, db_path, gen_key, vmk) = run_blocking(&state, |rt| {
-        rt.crypto.require_unlocked()?;
-        let vmk = rt.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
+        let vmk = rt.crypto.vmk().cloned();
         let db = rt.db()?;
         Ok((
             db.vault_dir.clone(),
@@ -1806,10 +2873,42 @@ pub async fn create_snapshot(
         ))
     })
     .await?;
+    spawn_io(move || {
+        backup::verify_vault_health_detached(&vault_dir, &gen_name, &db_path, &gen_key, vmk.as_ref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn create_snapshot(
+    state: State<'_, AppState>,
+    tag: Option<String>,
+) -> AppResult<BackupSnapshotInfo> {
+    let (vault_dir, gen_name, db_path, gen_key, vmk, subkeys) = run_blocking(&state, |rt| {
+        rt.crypto.require_unlocked()?;
+        let vmk = rt.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
+        let subkeys = rt.current_subkeys()?;
+        let db = rt.db()?;
+        Ok((
+            db.vault_dir.clone(),
+            db.gen_name.clone(),
+            db.db_path.clone(),
+            db.gen_key.clone(),
+            vmk,
+            subkeys,
+        ))
+    })
+    .await?;
     let tag_str = tag.unwrap_or_else(|| "manual".to_string());
     spawn_io(move || {
         backup::create_atomic_snapshot_detached(
-            &vault_dir, &gen_name, &db_path, &gen_key, &vmk, &tag_str,
+            &vault_dir,
+            &gen_name,
+            &db_path,
+            &gen_key,
+            &vmk,
+            Some(&subkeys),
+            &tag_str,
         )
     })
     .await
@@ -1821,7 +2920,6 @@ pub async fn list_snapshots(
     verify_hashes: Option<bool>,
 ) -> AppResult<Vec<BackupSnapshotInfo>> {
     let (vault_dir, active_gen) = run_blocking(&state, |rt| {
-        // Accessible even in Recovery Mode so users can pick a healthy generation to restore!
         if rt.crypto.is_locked() {
             return Err(AppError::VaultLocked);
         }
@@ -1829,18 +2927,48 @@ pub async fn list_snapshots(
     })
     .await?;
     let verify = verify_hashes.unwrap_or(false);
-    // Run filesystem metadata scan / optional SHA-256 hashing completely outside the global mutex!
     spawn_io(move || backup::list_snapshots_ex(&vault_dir, active_gen.as_deref(), verify)).await
 }
 
 #[tauri::command]
 pub async fn restore_snapshot(state: State<'_, AppState>, filename: String) -> AppResult<()> {
     let pool = Arc::clone(&state.read_pool);
+    let san = Arc::clone(&state.sanitizer_pool);
     run_blocking(&state, move |rt| {
         if let Ok(mut rp) = pool.lock() {
             rp.clear();
         }
+        san.kill_all();
         rt.restore_snapshot(&filename)
+    })
+    .await
+}
+
+/// Purge all non-active local snapshots and immediately run GC to reclaim snapshot-pinned `.gblob` disk space.
+#[tauri::command]
+pub async fn purge_old_snapshots_and_gc(
+    state: State<'_, AppState>,
+) -> AppResult<VaultHealthReport> {
+    let leases = Arc::clone(&state.blob_leases);
+    run_blocking(&state, move |rt| {
+        rt.crypto.require_unlocked()?;
+        let vmk = rt.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
+        let active_gen = rt.active_gen.clone();
+        backup::purge_all_inactive_snapshots(&rt.vault_dir, active_gen.as_deref())?;
+        let retained =
+            backup::collect_snapshot_retained_blobs(&rt.vault_dir, active_gen.as_deref(), &vmk)?;
+        let active_leased = leases.active_set();
+        // Queue any unreferenced file_assets just in case, then sweep
+        rt.db_mut()?.conn.execute_batch(
+            "INSERT OR IGNORE INTO gc_candidates (asset_id, queued_at)
+             SELECT a.id, datetime('now') FROM file_assets a
+             WHERE NOT EXISTS (SELECT 1 FROM object_asset_refs r WHERE r.asset_id = a.id)
+               AND NOT EXISTS (SELECT 1 FROM revision_asset_refs rr WHERE rr.asset_id = a.id)
+               AND NOT EXISTS (SELECT 1 FROM template_asset_refs tr WHERE tr.asset_id = a.id);",
+        )?;
+        let _ = rt.db_mut()?.run_gc_sweep(&retained, &active_leased)?;
+        let db = rt.db()?;
+        backup::verify_vault_health(db, Some(&vmk))
     })
     .await
 }
@@ -1862,7 +2990,7 @@ pub async fn export_encrypted_backup_dialog(
     let parent_win = app.get_webview_window("main");
     let picked = spawn_io(move || {
         let mut dlg = rfd::FileDialog::new()
-            .set_title("暗号化バックアップを保存 (.gcap — 全DB＋画像＋機密鍵暗号化)")
+            .set_title("暗号化バックアップを保存 (.gcap v6 — 全DB＋全添付ファイル＋機密鍵暗号化)")
             .set_file_name(&default_name)
             .add_filter("Gapacities Encrypted Vault", &["gcap"]);
         if let Some(ref w) = parent_win {
@@ -1876,28 +3004,25 @@ pub async fn export_encrypted_backup_dialog(
         return Ok(None);
     };
 
-    let (vault_dir, db_path, gen_key, media_key, conf_dek) = run_blocking(&state, |rt| {
+    let (vault_dir, db_path, gen_key, subkeys) = run_blocking(&state, |rt| {
         rt.crypto.require_unlocked()?;
-        let conf_dek = rt.crypto.conf_key_clone().ok_or(AppError::VaultLocked)?;
+        let subkeys = rt.current_subkeys()?;
         let db = rt.db()?;
         Ok((
             db.vault_dir.clone(),
             db.db_path.clone(),
             db.gen_key.clone(),
-            db.media_key.clone(),
-            conf_dek,
+            subkeys,
         ))
     })
     .await?;
 
-    // Stream detached online backup + Argon2id + chunked AES-GCM (.gcap v5 + CAS blobs) outside global mutex!
     spawn_io(move || {
         backup::export_encrypted_vault_detached(
             &vault_dir,
             &db_path,
             &gen_key,
-            &media_key,
-            &conf_dek,
+            &subkeys,
             &dest,
             &passphrase,
         )?;
@@ -1913,28 +3038,18 @@ pub async fn import_encrypted_backup_dialog(
     passphrase: String,
 ) -> AppResult<bool> {
     let passphrase = Zeroizing::new(passphrase);
-    let (vault_dir, target_media_key, minted_recovery_vmk) = run_blocking(&state, |rt| {
+    let vault_dir = run_blocking(&state, |rt| {
         if rt.crypto.is_locked() && rt.recovery_error.is_none() {
             return Err(AppError::VaultLocked);
         }
-        let (vmk, minted) = if let Some(v) = rt.crypto.vmk().cloned() {
-            (v, None)
-        } else {
-            let fresh = LockedKey::random();
-            (fresh.clone(), Some(fresh))
-        };
-        Ok((
-            rt.vault_dir.clone(),
-            blob_store::derive_media_key(&vmk),
-            minted,
-        ))
+        Ok(rt.vault_dir.clone())
     })
     .await?;
 
     let parent_win = app.get_webview_window("main");
     let picked = spawn_io(move || {
         let mut dlg = rfd::FileDialog::new()
-            .set_title("暗号化バックアップを復元 (.gcap)")
+            .set_title("暗号化バックアップを復元 (.gcap v6)")
             .add_filter("Gapacities Encrypted Vault", &["gcap"]);
         if let Some(ref w) = parent_win {
             dlg = dlg.set_parent(w);
@@ -1947,18 +3062,16 @@ pub async fn import_encrypted_backup_dialog(
         return Ok(false);
     };
 
-    // Stream-decrypt & re-encrypt bundled CAS blobs completely outside the global mutex!
-    let staged = spawn_io(move || {
-        backup::stage_decrypted_gcap(&vault_dir, &target_media_key, &src, &passphrase)
-    })
-    .await?;
+    let staged = spawn_io(move || backup::stage_decrypted_gcap(&vault_dir, &src, &passphrase)).await?;
 
     let pool = Arc::clone(&state.read_pool);
+    let san = Arc::clone(&state.sanitizer_pool);
     run_blocking(&state, move |rt| {
         if let Ok(mut rp) = pool.lock() {
             rp.clear();
         }
-        rt.activate_staged_gcap_import(staged, minted_recovery_vmk)?;
+        san.kill_all();
+        rt.activate_staged_gcap_import(staged)?;
         Ok(true)
     })
     .await
@@ -1969,13 +3082,19 @@ pub async fn export_markdown_dialog(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     space_id: String,
+    include_attachments: Option<bool>,
 ) -> AppResult<Option<usize>> {
     run_blocking(&state, |rt| rt.crypto.require_unlocked()).await?;
 
+    let with_files = include_attachments.unwrap_or(false);
     let parent_win = app.get_webview_window("main");
     let picked = spawn_io(move || {
-        let mut dlg = rfd::FileDialog::new()
-            .set_title("Markdown + JSON + 画像 エクスポート先フォルダを選択");
+        let title = if with_files {
+            "Markdown + JSON + 添付ファイル エクスポート先フォルダを選択"
+        } else {
+            "Markdown + JSON（添付は参照リンクのみ）エクスポート先フォルダを選択"
+        };
+        let mut dlg = rfd::FileDialog::new().set_title(title);
         if let Some(ref w) = parent_win {
             dlg = dlg.set_parent(w);
         }
@@ -1987,31 +3106,34 @@ pub async fn export_markdown_dialog(
         return Ok(None);
     };
 
-    let (vault_dir, gen_name, db_path, gen_key, media_key, dek) = run_blocking(&state, |rt| {
+    let (vault_dir, gen_name, db_path, gen_key, subkeys, hlc, dek) = run_blocking(&state, |rt| {
         let dek = rt.crypto.dek().copied();
+        let subkeys = rt.current_subkeys()?;
         let db = rt.db()?;
         Ok((
             db.vault_dir.clone(),
             db.gen_name.clone(),
             db.db_path.clone(),
             db.gen_key.clone(),
-            db.media_key.clone(),
+            subkeys,
+            Arc::clone(&db.hlc),
             dek,
         ))
     })
     .await?;
 
-    // Stream Markdown + JSON export on a detached read-only WAL connection without blocking UI!
     spawn_io(move || {
         let count = backup::export_markdown_bundle_detached(
             &vault_dir,
             &gen_name,
             &db_path,
             &gen_key,
-            &media_key,
+            &subkeys,
+            hlc,
             &space_id,
             &dir,
             dek.as_ref(),
+            with_files,
         )?;
         Ok(Some(count))
     })
@@ -2051,25 +3173,32 @@ pub async fn import_markdown_or_json_dialog(
         return Ok(None);
     };
 
-    // Capture a detached safety snapshot before mutating the space with bulk imports
     let snap_params = run_blocking(&state, |rt| {
         let vmk = rt.crypto.vmk().cloned();
+        let subkeys = rt.current_subkeys().ok();
         let db = rt.db()?;
-        Ok(vmk.map(|v| {
+        Ok(vmk.zip(subkeys).map(|(v, sub)| {
             (
                 db.vault_dir.clone(),
                 db.gen_name.clone(),
                 db.db_path.clone(),
                 db.gen_key.clone(),
                 v,
+                sub,
             )
         }))
     })
     .await?;
-    if let Some((vdir, gen_name, db_path, gen_key, vmk)) = snap_params {
+    if let Some((vdir, gen_name, db_path, gen_key, vmk, subkeys)) = snap_params {
         let _ = spawn_io(move || {
             backup::create_atomic_snapshot_detached(
-                &vdir, &gen_name, &db_path, &gen_key, &vmk, "pre_import",
+                &vdir,
+                &gen_name,
+                &db_path,
+                &gen_key,
+                &vmk,
+                Some(&subkeys),
+                "pre_import",
             )
         })
         .await;

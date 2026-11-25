@@ -7,6 +7,7 @@ export type EmbedDisplayMode = "inline" | "small_card" | "wide_card" | "embed";
 
 export const NON_TEXT_BLOCK_TYPES: ReadonlySet<BlockType> = new Set([
   "image",
+  "attachment",
   "object_ref",
   "divider",
 ]);
@@ -27,6 +28,9 @@ export const TEXT_BLOCK_TYPES: ReadonlySet<BlockType> = new Set([
 let blockIdCounter = 0;
 
 export function makeBlockId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `blk_${crypto.randomUUID().replace(/-/g, "")}`;
+  }
   blockIdCounter = (blockIdCounter + 1) % 1_000_000;
   return `blk_${Date.now().toString(36)}_${blockIdCounter.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
@@ -98,6 +102,8 @@ export function nodeToBlockType(node: PMNode): BlockType {
       return "object_ref";
     case "image":
       return "image";
+    case "attachment":
+      return "attachment";
     default:
       return "paragraph";
   }
@@ -596,6 +602,42 @@ const nodes: Record<string, NodeSpec> = {
           class: blockRowClassName(node),
           "data-block-id": node.attrs.id || "",
           "data-media-id": String(node.attrs.mediaId || ""),
+          "data-caption": String(node.attrs.caption || ""),
+        },
+        ["div", { class: "block-content-wrap" }],
+      ];
+    },
+  },
+
+  attachment: {
+    group: "block",
+    atom: true,
+    selectable: true,
+    attrs: {
+      id: { default: "" },
+      assetId: { default: "" },
+      caption: { default: "" },
+      width: { default: "standard" },
+    },
+    parseDOM: [
+      {
+        tag: "div.block-type-attachment[data-asset-id]",
+        getAttrs: (el) => {
+          const dom = el as HTMLElement;
+          return {
+            assetId: dom.getAttribute("data-asset-id") || "",
+            caption: dom.getAttribute("data-caption") || "",
+          };
+        },
+      },
+    ],
+    toDOM(node) {
+      return [
+        "div",
+        {
+          class: blockRowClassName(node),
+          "data-block-id": node.attrs.id || "",
+          "data-asset-id": String(node.attrs.assetId || ""),
           "data-caption": String(node.attrs.caption || ""),
         },
         ["div", { class: "block-content-wrap" }],

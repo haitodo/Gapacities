@@ -26,33 +26,35 @@ impl Database {
         let lim = limit.clamp(1, 100);
         if trimmed.is_empty() {
             // Direct lightweight query (skips unnecessary tag/collection/backlink hydration!)
-            let mut stmt = self.conn.prepare_cached(
-                "SELECT o.id, o.title, o.subtitle, o.type_id, ot.name, ot.icon, ot.color,
-                        o.daily_date, o.excerpt, o.updated_at, o.is_confidential
-                 FROM objects o
-                 JOIN object_types ot ON ot.id = o.type_id
-                 WHERE o.space_id = ?1 AND o.deleted_at IS NULL
-                 ORDER BY o.updated_at DESC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![space_id, lim], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, i64>(10)? != 0,
-                ))
-            })?;
-            let mut hits = Vec::new();
-            for r in rows {
-                let (id, raw_t, raw_s, type_id, type_name, type_icon, type_color, daily_date, excerpt, updated_at, is_conf) = r?;
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT o.id, o.title, o.subtitle, o.type_id, ot.name, ot.icon, ot.color,
+                            o.daily_date, o.excerpt, o.updated_at, o.is_confidential, ot.slug
+                     FROM objects o
+                     JOIN object_types ot ON ot.id = o.type_id
+                     WHERE o.space_id = ?1 AND o.deleted_at IS NULL
+                       AND NOT (o.is_confidential = 1 AND ot.slug = 'file')
+                     ORDER BY o.updated_at DESC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![space_id, lim], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, i64>(10)? != 0,
+                        r.get::<_, String>(11)?,
+                    ))
+                })?;
+                let mut hits = Vec::new();
+                for r in rows {
+                    let (id, raw_t, raw_s, type_id, type_name, type_icon, type_color, daily_date, excerpt, updated_at, is_conf, _slug) = r?;
                 let title = if is_conf && raw_t.starts_with(security::ENCRYPTED_PREFIX) {
                     decrypt_field_or_placeholder(dek, &id, "title", &raw_t, "[Encrypted Object]")
                 } else {
@@ -259,6 +261,7 @@ impl Database {
                      FROM objects o
                      JOIN object_types ot ON ot.id = o.type_id
                      WHERE o.space_id = ?1 AND o.deleted_at IS NULL AND o.is_confidential = 1
+                       AND ot.slug != 'file'
                      ORDER BY o.updated_at DESC
                      LIMIT 500",
                 )?;

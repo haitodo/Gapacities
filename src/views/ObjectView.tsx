@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeftRight,
   BookmarkPlus,
   BookOpen,
@@ -26,6 +27,7 @@ import {
   MoreHorizontal,
   Network,
   PanelRight,
+  Paperclip,
   Pin,
   Plus,
   RefreshCw,
@@ -37,12 +39,14 @@ import {
   Tag as TagIcon,
   Trash2,
   Type,
+  Upload,
   UserCircle2,
   X,
 } from "lucide-react";
 import { api, extractErrorCode, extractErrorMessage } from "../api/client";
 import type {
   Block,
+  FileAssetSummary,
   ObjectDetail,
   ObjectRevision,
   PageLayout,
@@ -50,6 +54,7 @@ import type {
   SpaceBootstrap,
 } from "../types/models";
 import { BlockEditor, type BlockEditorHandle } from "../components/BlockEditor";
+import { FileAttachmentCard, formatFileBytes } from "../components/FileAttachmentCard";
 import { stripInlineFormattingToPlainText } from "../editor/serializer";
 import { CURATED_COLORS, StudioIcon } from "../components/Icon";
 import { MediaImage } from "../components/MediaImage";
@@ -130,7 +135,12 @@ function getOptionBadgeStyle(value: string): { bg: string; color: string } {
   return { bg: "var(--bg-input)", color: "var(--text-secondary)" };
 }
 
-function serializeBlocksToMarkdown(title: string, subtitle: string, blocks: Block[]): string {
+function serializeBlocksToMarkdown(
+  title: string,
+  subtitle: string,
+  blocks: Block[],
+  assetRefs?: Record<string, FileAssetSummary>,
+): string {
   const lines: string[] = [`# ${title}`];
   if (subtitle.trim()) {
     lines.push("", `> ${subtitle.trim()}`);
@@ -170,6 +180,12 @@ function serializeBlocksToMarkdown(title: string, subtitle: string, blocks: Bloc
       case "divider":
         lines.push("---");
         break;
+      case "attachment": {
+        const aid = typeof b.props?.assetId === "string" ? b.props.assetId : "";
+        const fname = (aid && assetRefs?.[aid]?.displayName) || aid || "attachment";
+        lines.push(`- 📎 ${fname}`);
+        break;
+      }
       case "toggle":
         lines.push(`- **${clean}**`);
         if (b.props?.details) lines.push(`  ${String(b.props.details)}`);
@@ -508,6 +524,19 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   const displayTypePlural = objType ? typePlural(objType) : displayTypeName;
   const accentColor = obj.coverColor || obj.typeColor;
   const isWeblink = obj.typeSlug === "weblink";
+  const isFileObject = obj.typeSlug === "file";
+  const primaryFileAsset: FileAssetSummary | null = (() => {
+    const refs = detail.assetRefs || {};
+    if (refs["primary_file"]) return refs["primary_file"];
+    const propAssetId =
+      typeof obj.properties?.primaryAssetId === "string"
+        ? obj.properties.primaryAssetId
+        : typeof obj.properties?.fileAssetId === "string"
+          ? obj.properties.fileAssetId
+          : "";
+    if (propAssetId && refs[propAssetId]) return refs[propAssetId];
+    return null;
+  })();
   const pageLayout: PageLayout = objType?.layout ?? "standard";
   const effectiveWide = obj.wideMode || (pageLayout === "standard" && typeCfg.defaultWideLayout);
   const weblinkUrl = typeof obj.properties?.url === "string" ? obj.properties.url.trim() : "";
@@ -804,10 +833,61 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   const handlePickCoverImage = async () => {
     const targetId = obj.id;
     try {
-      const asset = await api.pickAndStoreImage(obj.spaceId);
-      if (!asset || objectIdRef.current !== targetId) return;
-      await updateMeta({ id: targetId, coverMediaId: asset.id });
+      if (obj.isConfidential) {
+        const ingested = await api.pickAndIngestFiles(obj.spaceId, targetId, false);
+        const first = ingested[0]?.asset;
+        if (!first || objectIdRef.current !== targetId) return;
+        if (first.previewKind !== "image") {
+          onToast(first.previewReason || t("common.unexpectedError"), "error");
+          return;
+        }
+        await updateMeta({ id: targetId, coverMediaId: first.id });
+      } else {
+        const asset = await api.pickAndStoreImage(obj.spaceId);
+        if (!asset || objectIdRef.current !== targetId) return;
+        await updateMeta({ id: targetId, coverMediaId: asset.id });
+      }
       onToast(t("object.toast.coverSet"), "success");
+    } catch (e) {
+      onToast(extractErrorMessage(e, lang), "error");
+    }
+  };
+
+  const handleAttachOrReplacePrimaryFile = async () => {
+    const targetId = obj.id;
+    try {
+      const ingested = await api.pickAndIngestFiles(obj.spaceId, targetId, false);
+      const first = ingested[0]?.asset;
+      if (!first || objectIdRef.current !== targetId) return;
+      const liveObj = detailRef.current?.object.id === targetId ? detailRef.current.object : obj;
+      const shouldAdoptTitle = isUntitledTitle(liveObj.title);
+      const nextProps: Record<string, unknown> = {
+        ...(liveObj.properties || {}),
+        primaryAssetId: first.id,
+        fileExt: first.originalExt ? first.originalExt.toUpperCase() : "BIN",
+        fileSize: formatFileBytes(first.sizeBytes),
+      };
+      await updateMeta({
+        id: targetId,
+        ...(shouldAdoptTitle ? { title: first.displayName } : {}),
+        properties: nextProps,
+      });
+      onToast(t("editor.toast.filesAttached", { count: 1 }), "success");
+    } catch (e) {
+      onToast(extractErrorMessage(e, lang), "error");
+    }
+  };
+
+  const handleDismissConflictBackups = async () => {
+    const targetId = obj.id;
+    try {
+      await api.dismissConflictRevisions(targetId);
+      if (objectIdRef.current === targetId && detailRef.current) {
+        const nextDetail = { ...detailRef.current, hasConflictBackups: false };
+        detailRef.current = nextDetail;
+        setDetail(nextDetail);
+      }
+      onToast(t("object.conflictBanner.dismissedToast"), "info");
     } catch (e) {
       onToast(extractErrorMessage(e, lang), "error");
     }
@@ -915,7 +995,12 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   const handleCopyMarkdown = async () => {
     setActivePopover(null);
     try {
-      const md = serializeBlocksToMarkdown(title || obj.title, subtitle, detail.blocks);
+      const md = serializeBlocksToMarkdown(
+        title || obj.title,
+        subtitle,
+        detail.blocks,
+        detail.assetRefs,
+      );
       await navigator.clipboard.writeText(md);
       onToast(t("object.toast.markdownCopied"), "success");
     } catch {
@@ -982,7 +1067,17 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
             onClick={() => weblinkUrl && handleOpenExternal(weblinkUrl)}
             title={weblinkUrl ? t("common.openInBrowser") : undefined}
           >
-            <MediaImage mediaId={obj.coverMediaId} alt={obj.title} />
+            <MediaImage
+              mediaId={obj.coverMediaId}
+              scope={{
+                spaceId: obj.spaceId,
+                ownerKind: "object",
+                ownerId: obj.id,
+                assetId: obj.coverMediaId,
+              }}
+              sizeClass="view2048"
+              alt={obj.title}
+            />
           </div>
         )}
         <div className="weblink-banner-footer">
@@ -1069,7 +1164,17 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
             typeCfg.coverFit === "contain" ? "contain" : ""
           }`}
         >
-          <MediaImage mediaId={obj.coverMediaId} alt={obj.title} />
+          <MediaImage
+            mediaId={obj.coverMediaId}
+            scope={{
+              spaceId: obj.spaceId,
+              ownerKind: "object",
+              ownerId: obj.id,
+              assetId: obj.coverMediaId,
+            }}
+            sizeClass="view2048"
+            alt={obj.title}
+          />
           <div className="object-cover-actions">
             <button className="cover-overlay-btn" onClick={handlePickCoverImage}>
               <ImagePlus size={12} /> {t("object.cover.change")}
@@ -1807,8 +1912,96 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     </>
   );
 
+  const renderConflictBanner = () => {
+    if (!detail.hasConflictBackups) return null;
+    return (
+      <div className="conflict-backup-banner">
+        <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+          <AlertTriangle size={15} style={{ color: "var(--warning)", flexShrink: 0 }} />
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontWeight: 650, fontSize: 12.5 }}>{t("object.conflictBanner.title")}</div>
+            <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+              {t("object.conflictBanner.desc")}
+            </div>
+          </div>
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <button type="button" className="btn btn-sm" onClick={handleOpenHistory}>
+            <History size={12.5} /> {t("object.conflictBanner.reviewBtn")}
+          </button>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={handleDismissConflictBackups}>
+            {t("object.conflictBanner.dismissBtn")}
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderFileObjectHero = () => {
+    if (!isFileObject) return null;
+    if (!primaryFileAsset) {
+      return (
+        <div className="file-hero-empty-card">
+          <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+            <span className="type-icon-pill" style={getTypeBadgeStyle(accentColor)}>
+              <Paperclip size={14} />
+            </span>
+            <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+              {t("file.card.emptyPrimaryHint")}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            style={{ flexShrink: 0 }}
+            onClick={handleAttachOrReplacePrimaryFile}
+          >
+            <Upload size={13} /> {t("file.card.attachPrimaryBtn")}
+          </button>
+        </div>
+      );
+    }
+    return (
+      <div style={{ marginBottom: 14 }}>
+        <FileAttachmentCard
+          spaceId={obj.spaceId}
+          ownerKind="object"
+          ownerId={obj.id}
+          assetId={primaryFileAsset.id}
+          summary={primaryFileAsset}
+          isHero={true}
+          onSummaryUpdated={(updated) => {
+            if (detailRef.current) {
+              const nextRefs = {
+                ...(detailRef.current.assetRefs || {}),
+                primary_file: updated,
+                [updated.id]: updated,
+              };
+              const nextDetail = { ...detailRef.current, assetRefs: nextRefs };
+              detailRef.current = nextDetail;
+              setDetail(nextDetail);
+            }
+          }}
+          onBootstrapRefresh={onBootstrapRefresh}
+          onToast={onToast}
+        />
+        <div style={{ display: "flex", justifyContent: "flex-end", marginTop: -10 }}>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            style={{ height: 24, fontSize: 11.5 }}
+            onClick={handleAttachOrReplacePrimaryFile}
+          >
+            <Upload size={12} /> {t("file.card.replacePrimaryBtn")}
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   const renderHeaderBlock = () => (
     <div className="object-header-zone">
+      {renderConflictBanner()}
       {renderEyebrowRow()}
       {isWeblink && renderWeblinkHero()}
       {renderTitleAndSubtitle()}
@@ -1816,25 +2009,29 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   );
 
   const editorElement = (
-    <BlockEditor
-      ref={editorRef}
-      objectId={obj.id}
-      spaceId={obj.spaceId}
-      initialBlocks={detail.blocks}
-      revision={obj.revision}
-      objectTypes={bootstrap.objectTypes}
-      tags={bootstrap.tags}
-      knownObjects={knownObjectsForEditor}
-      editorPrefs={editorPrefs}
-      onAttachTag={handleAttachTagFromEditor}
-      onBootstrapRefresh={onBootstrapRefresh}
-      onFocusTitle={handleFocusTitleFromEditor}
-      onOpenAddWeblink={onOpenAddWeblink}
-      onSaved={handleEditorSaved}
-      onConflict={handleEditorConflict}
-      onOpenObject={onOpenObject}
-      onToast={onToast}
-    />
+    <>
+      {renderFileObjectHero()}
+      <BlockEditor
+        ref={editorRef}
+        objectId={obj.id}
+        spaceId={obj.spaceId}
+        initialBlocks={detail.blocks}
+        assetRefs={detail.assetRefs}
+        revision={obj.revision}
+        objectTypes={bootstrap.objectTypes}
+        tags={bootstrap.tags}
+        knownObjects={knownObjectsForEditor}
+        editorPrefs={editorPrefs}
+        onAttachTag={handleAttachTagFromEditor}
+        onBootstrapRefresh={onBootstrapRefresh}
+        onFocusTitle={handleFocusTitleFromEditor}
+        onOpenAddWeblink={onOpenAddWeblink}
+        onSaved={handleEditorSaved}
+        onConflict={handleEditorConflict}
+        onOpenObject={onOpenObject}
+        onToast={onToast}
+      />
+    </>
   );
 
   const headings = detail.blocks.filter(
@@ -2308,7 +2505,16 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
                 title={t("object.profile.avatarTooltip")}
               >
                 {obj.coverMediaId ? (
-                  <MediaImage mediaId={obj.coverMediaId} alt={obj.title} />
+                  <MediaImage
+                    mediaId={obj.coverMediaId}
+                    scope={{
+                      spaceId: obj.spaceId,
+                      ownerKind: "object",
+                      ownerId: obj.id,
+                      assetId: obj.coverMediaId,
+                    }}
+                    alt={obj.title}
+                  />
                 ) : (
                   obj.title.trim().slice(0, 1).toUpperCase() || "?"
                 )}
@@ -2419,8 +2625,13 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
                       }}
                     >
                       <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ fontWeight: 600, fontSize: 13 }}>
-                          Rev.{rev.revision} · {rev.title}
+                        <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 13 }}>
+                          <span>Rev.{rev.revision} · {rev.title}</span>
+                          {rev.isConflictBackup && (
+                            <span className="file-badge-pill warning">
+                              {t("object.history.conflictBadge")}
+                            </span>
+                          )}
                         </div>
                         <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
                           {new Date(rev.createdAt).toLocaleString(locale)} ·{" "}

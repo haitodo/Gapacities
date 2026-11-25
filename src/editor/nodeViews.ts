@@ -11,7 +11,7 @@ import {
 
 export interface PortalEntry {
   key: string;
-  kind: "image" | "object_ref" | "mention";
+  kind: "image" | "attachment" | "object_ref" | "mention";
   container: HTMLElement;
   node: PMNode;
   getPos: () => number | undefined;
@@ -581,11 +581,11 @@ class ReactPortalBlockNodeView implements NodeView {
   dom: HTMLElement;
   private portalTarget: HTMLElement;
   private portalKey: string;
-  private kind: "image" | "object_ref";
+  private kind: "image" | "attachment" | "object_ref";
   private ctx: NodeViewContext;
 
   constructor(
-    kind: "image" | "object_ref",
+    kind: "image" | "attachment" | "object_ref",
     node: PMNode,
     getPos: () => number | undefined,
     ctx: NodeViewContext,
@@ -707,6 +707,9 @@ export function createGapacitiesNodeViews(ctx: NodeViewContext) {
     },
     image(node: PMNode, _view: EditorView, getPos: () => number | undefined) {
       return new ReactPortalBlockNodeView("image", node, getPos, ctx);
+    },
+    attachment(node: PMNode, _view: EditorView, getPos: () => number | undefined) {
+      return new ReactPortalBlockNodeView("attachment", node, getPos, ctx);
     },
     object_ref(node: PMNode, _view: EditorView, getPos: () => number | undefined) {
       return new ReactPortalBlockNodeView("object_ref", node, getPos, ctx);

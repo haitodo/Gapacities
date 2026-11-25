@@ -1,13 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, OptionalExtension};
-use serde_json::json;
+use serde_json::{json, Value};
 
-use crate::blob_store;
 use crate::error::{AppError, AppResult};
 use crate::models::*;
 use crate::security;
+use crate::sync_primitives::{
+    compact_unpaired_tombstones_conn, record_sync_change_conn, ChangeOp,
+};
 
 use super::helpers::{
     count_words_bilingual, decrypt_field_if_encrypted, decrypt_field_or_placeholder,
@@ -15,12 +17,54 @@ use super::helpers::{
     map_raw_object_summary, new_id, now_iso, prepare_blocks_payload, strip_inline_markdown,
     sync_object_links_conn, truncate_snippet,
 };
-use super::media::gc_orphaned_media_assets_conn;
+use super::media::{
+    extract_object_asset_slots, sync_object_asset_refs_conn, sync_revision_asset_refs_conn,
+    PreparedBlockRef,
+};
 use super::search::{
     delete_object_fts_conn, normalize_search_text, rebuild_object_fts_conn, to_unigram_hex,
     write_object_fts_conn,
 };
 use super::Database;
+
+fn remap_props_assets(props: &mut Value, remap: &HashMap<String, String>) {
+    if remap.is_empty() {
+        return;
+    }
+    if let Some(map) = props.as_object_mut() {
+        for key in ["primaryAssetId", "faviconAssetId", "assetId", "mediaId"] {
+            if let Some(cur) = map.get(key).and_then(|v| v.as_str()).map(String::from)
+                && let Some(next_id) = remap.get(&cur)
+            {
+                map.insert(key.to_string(), Value::String(next_id.clone()));
+            }
+        }
+    }
+}
+
+fn collect_props_asset_ids(props: &Value, out: &mut HashSet<String>) {
+    if let Some(map) = props.as_object() {
+        for key in ["primaryAssetId", "faviconAssetId", "assetId", "mediaId"] {
+            if let Some(id) = map
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.insert(id.to_string());
+            }
+        }
+    }
+}
+
+/// Mask confidential standalone `File` titles in list/recent/pinned summaries per Spec §3,
+/// revealing the decrypted filename-derived title only inside `get_object_detail`.
+fn mask_confidential_file_in_list(summary: &mut ObjectSummary) {
+    if summary.is_confidential && summary.type_slug == "file" {
+        summary.title = "機密ファイル".to_string();
+        summary.subtitle.clear();
+    }
+}
 
 impl Database {
     // ---------- Objects ----------
@@ -34,7 +78,7 @@ impl Database {
     }
 
     /// Lightweight object creation returning only the generated ID (skips `get_object_detail` readback).
-    /// Uses a savepoint so callers (e.g., bulk imports) can batch many calls inside an outer transaction.
+    /// Uses a savepoint so callers (e.g., bulk imports & workspace seed) can batch inside an outer transaction.
     pub fn create_object_id_with_confidential(
         &mut self,
         input: CreateObjectInput,
@@ -52,9 +96,7 @@ impl Database {
 
         let type_color: String = self
             .conn
-            .prepare_cached(
-                "SELECT color FROM object_types WHERE id = ?1 AND space_id = ?2",
-            )?
+            .prepare_cached("SELECT color FROM object_types WHERE id = ?1 AND space_id = ?2")?
             .query_row(params![input.type_id, input.space_id], |r| r.get(0))?;
 
         if let Some(ref d) = input.daily_date {
@@ -64,18 +106,29 @@ impl Database {
             Some(c) if !c.trim().is_empty() => Some(security::validate_color(&c)?),
             _ => Some(type_color),
         };
-        let props_str = serde_json::to_string(&input.properties.unwrap_or_else(|| json!({})))?;
+        let props_val = input.properties.unwrap_or_else(|| json!({}));
+        let props_str = serde_json::to_string(&props_val)?;
         if is_confidential && dek.is_none() {
             return Err(AppError::VaultLocked);
         }
 
         let id = new_id();
         let now = now_iso();
+        let hlc = self.hlc.tick();
         let created_day = local_today_ymd();
+
+        let mut prop_hlcs = BTreeMap::new();
+        if let Some(map) = props_val.as_object() {
+            for k in map.keys() {
+                prop_hlcs.insert(k.clone(), hlc.clone());
+            }
+        }
+        let prop_hlcs_str = serde_json::to_string(&prop_hlcs)?;
 
         let initial_blocks = input.initial_blocks.unwrap_or_else(|| {
             vec![BlockInput {
                 id: None,
+                sort_key: None,
                 block_type: "paragraph".into(),
                 content: String::new(),
                 props: json!({}),
@@ -91,25 +144,32 @@ impl Database {
 
         let mut stored_blocks = Vec::with_capacity(prepared.blocks.len());
         for b in prepared.blocks {
-            let stored_content =
-                encrypt_field_if_conf(is_confidential, dek, &id, "block_content", &b.plain_content)?;
+            let stored_content = encrypt_field_if_conf(
+                is_confidential,
+                dek,
+                &id,
+                "block_content",
+                &b.plain_content,
+            )?;
             let stored_b_props =
                 encrypt_field_if_conf(is_confidential, dek, &id, "block_props", &b.plain_props)?;
             stored_blocks.push((
                 b.id,
                 b.position,
+                b.sort_key,
                 b.block_type,
                 stored_content,
                 stored_b_props,
+                b.plain_props,
             ));
         }
 
-        // Single atomic savepoint/transaction for object + tags + collections + blocks + links + FTS5
         let sp = self.conn.savepoint()?;
         sp.prepare_cached(
             "INSERT INTO objects
-             (id, space_id, type_id, title, subtitle, icon, cover_color, cover_media_id, wide_mode, daily_date, properties_json, excerpt, pinned, is_confidential, word_count, revision, created_day, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, 0, ?12, ?13, 1, ?14, ?15, ?16)",
+             (id, space_id, type_id, title, subtitle, icon, cover_color, cover_media_id, wide_mode, daily_date,
+              properties_json, prop_hlcs_json, excerpt, pinned, is_confidential, word_count, revision, hlc, created_day, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?12, 0, ?13, ?14, 1, ?15, ?16, ?17, ?18)",
         )?
         .execute(params![
             id,
@@ -122,9 +182,11 @@ impl Database {
             input.cover_media_id,
             input.daily_date,
             stored_props,
+            prop_hlcs_str,
             prepared.excerpt,
             if is_confidential { 1 } else { 0 },
             prepared.word_count,
+            &hlc,
             created_day,
             now,
             now
@@ -132,29 +194,76 @@ impl Database {
 
         if let Some(tag_ids) = input.tag_ids {
             let mut stmt = sp.prepare_cached(
-                "INSERT OR IGNORE INTO object_tags (object_id, tag_id) VALUES (?1, ?2)",
+                "INSERT OR IGNORE INTO object_tags (object_id, tag_id, hlc) VALUES (?1, ?2, ?3)",
             )?;
             for tid in tag_ids {
-                stmt.execute(params![id, tid])?;
+                if stmt.execute(params![&id, &tid, &hlc])? > 0 {
+                    record_sync_change_conn(
+                        &sp,
+                        "object_tag",
+                        &format!("{id}:{tid}"),
+                        Some(&input.space_id),
+                        ChangeOp::Upsert,
+                        &hlc,
+                    )?;
+                }
             }
         }
         if let Some(col_ids) = input.collection_ids {
             let mut stmt = sp.prepare_cached(
-                "INSERT OR IGNORE INTO collection_objects (collection_id, object_id, position) VALUES (?1, ?2, 0)",
+                "INSERT OR IGNORE INTO collection_objects (collection_id, object_id, position, hlc) VALUES (?1, ?2, 0, ?3)",
             )?;
             for cid in col_ids {
-                stmt.execute(params![cid, id])?;
+                if stmt.execute(params![&cid, &id, &hlc])? > 0 {
+                    record_sync_change_conn(
+                        &sp,
+                        "collection_object",
+                        &format!("{cid}:{id}"),
+                        Some(&input.space_id),
+                        ChangeOp::Upsert,
+                        &hlc,
+                    )?;
+                }
             }
         }
         {
             let mut stmt = sp.prepare_cached(
-                "INSERT INTO blocks (id, object_id, position, block_type, content, props_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO blocks (id, object_id, position, sort_key, block_type, content, props_json, hlc, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
-            for (bid, pos, btype, content, props_str) in &stored_blocks {
-                stmt.execute(params![bid, id, pos, btype, content, props_str, now, now])?;
+            for (bid, pos, skey, btype, content, props_str, _) in &stored_blocks {
+                stmt.execute(params![
+                    bid, id, pos, skey, btype, content, props_str, &hlc, now, now
+                ])?;
+                record_sync_change_conn(
+                    &sp,
+                    "block",
+                    bid,
+                    Some(&input.space_id),
+                    ChangeOp::Upsert,
+                    &hlc,
+                )?;
             }
         }
+
+        let block_refs: Vec<PreparedBlockRef<'_>> = stored_blocks
+            .iter()
+            .map(|(bid, _, _, btype, _, _, plain_p)| PreparedBlockRef {
+                id: bid.as_str(),
+                block_type: btype.as_str(),
+                plain_props: plain_p.as_str(),
+            })
+            .collect();
+        let desired_slots =
+            extract_object_asset_slots(input.cover_media_id.as_deref(), &props_val, &block_refs);
+        sync_object_asset_refs_conn(
+            &sp,
+            &input.space_id,
+            &id,
+            is_confidential,
+            &desired_slots,
+            &hlc,
+        )?;
 
         sync_object_links_conn(&sp, &input.space_id, &id, prepared.extracted_links, &now)?;
         write_object_fts_conn(
@@ -165,6 +274,14 @@ impl Database {
             &subtitle,
             &prepared.fts_body,
             is_confidential,
+        )?;
+        record_sync_change_conn(
+            &sp,
+            "object",
+            &id,
+            Some(&input.space_id),
+            ChangeOp::Upsert,
+            &hlc,
         )?;
         sp.commit()?;
 
@@ -187,7 +304,8 @@ impl Database {
         dek: Option<&[u8; 32]>,
     ) -> AppResult<ObjectDetail> {
         let now = now_iso();
-        let existing = self.get_object_summary(&input.id, dek)?;
+        let hlc = self.hlc.tick();
+        let existing = self.get_object_summary_unmasked(&input.id, dek)?;
 
         if let Some(expected_rev) = input.expected_revision
             && existing.revision != expected_rev
@@ -199,6 +317,14 @@ impl Database {
         if existing.is_confidential && dek.is_none() {
             return Err(AppError::VaultLocked);
         }
+
+        let raw_phlcs: String = self
+            .conn
+            .prepare_cached("SELECT prop_hlcs_json FROM objects WHERE id = ?1")?
+            .query_row(params![&input.id], |r| r.get(0))
+            .unwrap_or_else(|_| "{}".into());
+        let mut prop_hlcs: BTreeMap<String, String> =
+            serde_json::from_str(&raw_phlcs).unwrap_or_default();
 
         let type_id = match input.type_id {
             Some(ref tid) if tid != &existing.type_id => {
@@ -249,15 +375,37 @@ impl Database {
         };
         let wide_mode = input.wide_mode.unwrap_or(existing.wide_mode);
         let pinned = input.pinned.unwrap_or(existing.pinned);
-        let properties_plain = match input.properties {
-            Some(v) => serde_json::to_string(&v)?,
-            None => serde_json::to_string(&existing.properties)?,
+
+        let next_props_val = match input.properties {
+            Some(v) => {
+                // Update per-key HLC ONLY for keys whose value changed or were deleted!
+                let old_obj = existing.properties.as_object();
+                let new_obj = v.as_object();
+                if let Some(nm) = new_obj {
+                    for (k, nv) in nm {
+                        let changed = old_obj.and_then(|om| om.get(k)) != Some(nv);
+                        if changed {
+                            prop_hlcs.insert(k.clone(), hlc.clone());
+                        }
+                    }
+                }
+                if let Some(om) = old_obj {
+                    for k in om.keys() {
+                        if new_obj.and_then(|nm| nm.get(k)).is_none() {
+                            prop_hlcs.insert(k.clone(), hlc.clone());
+                        }
+                    }
+                }
+                v
+            }
+            None => existing.properties.clone(),
         };
+        let properties_plain = serde_json::to_string(&next_props_val)?;
+        let prop_hlcs_str = serde_json::to_string(&prop_hlcs)?;
 
         let fts_needs_rebuild =
             !existing.is_confidential && (title != existing.title || subtitle != existing.subtitle);
 
-        // Encrypt metadata fields when confidential so raw SQLite leaks zero plaintext!
         let stored_title = encrypt_field_if_conf(
             existing.is_confidential,
             dek,
@@ -280,13 +428,41 @@ impl Database {
             &properties_plain,
         )?;
 
+        // Load current blocks so `sync_object_asset_refs_conn` preserves block slots while updating cover/props slots
+        let current_blocks = self.load_blocks(&input.id, dek)?;
+        let block_props_strs: Vec<String> = current_blocks
+            .iter()
+            .map(|b| serde_json::to_string(&b.props).unwrap_or_default())
+            .collect();
+        let block_refs: Vec<PreparedBlockRef<'_>> = current_blocks
+            .iter()
+            .zip(block_props_strs.iter())
+            .map(|(b, ps)| PreparedBlockRef {
+                id: b.id.as_str(),
+                block_type: b.block_type.as_str(),
+                plain_props: ps.as_str(),
+            })
+            .collect();
+        let desired_slots =
+            extract_object_asset_slots(cover_media_id.as_deref(), &next_props_val, &block_refs);
+
         let tx = self.conn.transaction()?;
+        // Validate asset refs BEFORE mutating `objects.cover_media_id` FK
+        sync_object_asset_refs_conn(
+            &tx,
+            &existing.space_id,
+            &input.id,
+            existing.is_confidential,
+            &desired_slots,
+            &hlc,
+        )?;
+
         tx.prepare_cached(
             "UPDATE objects
              SET type_id = ?1, title = ?2, subtitle = ?3, icon = ?4, cover_color = ?5, cover_media_id = ?6,
-                 wide_mode = ?7, properties_json = ?8, pinned = ?9,
-                 revision = revision + 1, updated_at = ?10
-             WHERE id = ?11",
+                 wide_mode = ?7, properties_json = ?8, prop_hlcs_json = ?9, pinned = ?10,
+                 revision = revision + 1, hlc = ?11, updated_at = ?12
+             WHERE id = ?13",
         )?
         .execute(params![
             type_id,
@@ -297,46 +473,102 @@ impl Database {
             cover_media_id,
             if wide_mode { 1 } else { 0 },
             stored_props,
+            prop_hlcs_str,
             if pinned { 1 } else { 0 },
+            &hlc,
             now,
             input.id
         ])?;
 
+        // Pair-level differential update for `object_tags` (no full delete-and-reinsert churn!)
         if let Some(tag_ids) = input.tag_ids {
-            tx.prepare_cached("DELETE FROM object_tags WHERE object_id = ?1")?
-                .execute(params![input.id])?;
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR IGNORE INTO object_tags (object_id, tag_id) VALUES (?1, ?2)",
+            let old_set: HashSet<&str> = existing.tag_ids.iter().map(String::as_str).collect();
+            let new_set: HashSet<&str> = tag_ids.iter().map(String::as_str).collect();
+            let mut del_stmt = tx.prepare_cached(
+                "DELETE FROM object_tags WHERE object_id = ?1 AND tag_id = ?2",
             )?;
-            for tid in tag_ids {
-                stmt.execute(params![input.id, tid])?;
+            for old_t in &old_set {
+                if !new_set.contains(old_t) {
+                    del_stmt.execute(params![&input.id, old_t])?;
+                    record_sync_change_conn(
+                        &tx,
+                        "object_tag",
+                        &format!("{}:{old_t}", input.id),
+                        Some(&existing.space_id),
+                        ChangeOp::Delete,
+                        &hlc,
+                    )?;
+                }
+            }
+            let mut ins_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO object_tags (object_id, tag_id, hlc) VALUES (?1, ?2, ?3)",
+            )?;
+            for new_t in &new_set {
+                if !old_set.contains(new_t) && ins_stmt.execute(params![&input.id, new_t, &hlc])? > 0
+                {
+                    record_sync_change_conn(
+                        &tx,
+                        "object_tag",
+                        &format!("{}:{new_t}", input.id),
+                        Some(&existing.space_id),
+                        ChangeOp::Upsert,
+                        &hlc,
+                    )?;
+                }
             }
         }
+
+        // Pair-level differential update for `collection_objects`
         if let Some(col_ids) = input.collection_ids {
-            tx.prepare_cached("DELETE FROM collection_objects WHERE object_id = ?1")?
-                .execute(params![input.id])?;
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR IGNORE INTO collection_objects (collection_id, object_id, position) VALUES (?1, ?2, 0)",
+            let old_set: HashSet<&str> =
+                existing.collection_ids.iter().map(String::as_str).collect();
+            let new_set: HashSet<&str> = col_ids.iter().map(String::as_str).collect();
+            let mut del_stmt = tx.prepare_cached(
+                "DELETE FROM collection_objects WHERE collection_id = ?1 AND object_id = ?2",
             )?;
-            for cid in col_ids {
-                stmt.execute(params![cid, input.id])?;
+            for old_c in &old_set {
+                if !new_set.contains(old_c) {
+                    del_stmt.execute(params![old_c, &input.id])?;
+                    record_sync_change_conn(
+                        &tx,
+                        "collection_object",
+                        &format!("{old_c}:{}", input.id),
+                        Some(&existing.space_id),
+                        ChangeOp::Delete,
+                        &hlc,
+                    )?;
+                }
+            }
+            let mut ins_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO collection_objects (collection_id, object_id, position, hlc) VALUES (?1, ?2, 0, ?3)",
+            )?;
+            for new_c in &new_set {
+                if !old_set.contains(new_c) && ins_stmt.execute(params![new_c, &input.id, &hlc])? > 0
+                {
+                    record_sync_change_conn(
+                        &tx,
+                        "collection_object",
+                        &format!("{new_c}:{}", input.id),
+                        Some(&existing.space_id),
+                        ChangeOp::Upsert,
+                        &hlc,
+                    )?;
+                }
             }
         }
+
         if fts_needs_rebuild {
             rebuild_object_fts_conn(&tx, &input.id, dek)?;
         }
-        // Garbage-collect replaced/removed cover media if no longer referenced anywhere in the space
-        let orphaned_shas = if existing.cover_media_id != cover_media_id
-            && let Some(old_media_id) = existing.cover_media_id.as_deref()
-        {
-            gc_orphaned_media_assets_conn(&tx, &existing.space_id, &[old_media_id.to_string()], dek)?
-        } else {
-            Vec::new()
-        };
+        record_sync_change_conn(
+            &tx,
+            "object",
+            &input.id,
+            Some(&existing.space_id),
+            ChangeOp::Upsert,
+            &hlc,
+        )?;
         tx.commit()?;
-        for sha in orphaned_shas {
-            let _ = blob_store::delete_blob(&self.vault_dir, &sha);
-        }
 
         self.get_object_detail(&input.id, dek)
     }
@@ -348,12 +580,18 @@ impl Database {
     ) -> AppResult<ObjectDetail> {
         let orig = self.get_object_detail(object_id, dek)?;
         let o = orig.object;
-        let new_title = format!("{} (Copy)", o.title);
+        let real_title = if o.is_confidential && o.type_slug == "file" {
+            self.get_object_summary_unmasked(&o.id, dek)?.title
+        } else {
+            o.title
+        };
+        let new_title = format!("{real_title} (Copy)");
         let cloned_blocks: Vec<BlockInput> = orig
             .blocks
             .into_iter()
             .map(|b| BlockInput {
                 id: None,
+                sort_key: None,
                 block_type: b.block_type,
                 content: b.content,
                 props: b.props,
@@ -364,7 +602,11 @@ impl Database {
                 space_id: o.space_id,
                 type_id: o.type_id,
                 title: new_title,
-                subtitle: if o.subtitle.is_empty() { None } else { Some(o.subtitle) },
+                subtitle: if o.subtitle.is_empty() {
+                    None
+                } else {
+                    Some(o.subtitle)
+                },
                 icon: o.icon,
                 cover_color: o.cover_color,
                 cover_media_id: o.cover_media_id,
@@ -379,6 +621,8 @@ impl Database {
         )
     }
 
+    /// Migrate an object AND all of its referenced file blobs (cover, primary file, blocks, & retained revisions)
+    /// across the Normal (`protection = 0`) <-> Confidential (`protection = 1`) cryptographic boundary!
     pub fn set_object_confidential(
         &mut self,
         object_id: &str,
@@ -390,9 +634,90 @@ impl Database {
                 "機密暗号化を有効にするには、先にSecurity Centerでマスターパスフレーズを設定してください。".into(),
             )
         })?;
-        let current_summary = self.get_object_summary(object_id, Some(key))?;
-        let current_blocks = self.load_blocks(object_id, Some(key))?;
+        let mut current_summary = self.get_object_summary_unmasked(object_id, Some(key))?;
+        if current_summary.is_confidential == confidential {
+            return self.get_object_detail(object_id, Some(key));
+        }
+
+        let mut current_blocks = self.load_blocks(object_id, Some(key))?;
+        let existing_revs_raw: Vec<(String, String, String, String, String)> = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, title, subtitle, properties_json, blocks_json FROM object_revisions WHERE object_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![object_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (rid, rt, rs, rp, rb) = r?;
+                out.push((
+                    rid,
+                    decrypt_field_if_encrypted(Some(key), object_id, "rev_title", &rt)?,
+                    decrypt_field_if_encrypted(Some(key), object_id, "rev_subtitle", &rs)?,
+                    decrypt_field_if_encrypted(Some(key), object_id, "rev_properties", &rp)?,
+                    decrypt_field_if_encrypted(Some(key), object_id, "rev_blocks", &rb)?,
+                ));
+            }
+            out
+        };
+
+        // 1. Gather every distinct `asset_id` referenced across live cover, properties, blocks, and revisions
+        let mut all_source_assets: HashSet<String> = HashSet::new();
+        if let Some(ref cid) = current_summary.cover_media_id {
+            all_source_assets.insert(cid.clone());
+        }
+        collect_props_asset_ids(&current_summary.properties, &mut all_source_assets);
+        for b in &current_blocks {
+            if matches!(b.block_type.as_str(), "image" | "attachment") {
+                collect_props_asset_ids(&b.props, &mut all_source_assets);
+            }
+        }
+        for (_rid, _rt, _rs, rp, rb) in &existing_revs_raw {
+            if let Ok(pv) = serde_json::from_str::<Value>(rp) {
+                collect_props_asset_ids(&pv, &mut all_source_assets);
+            }
+            if let Ok(bvec) = serde_json::from_str::<Vec<BlockInput>>(rb) {
+                for b in &bvec {
+                    if matches!(b.block_type.as_str(), "image" | "attachment") {
+                        collect_props_asset_ids(&b.props, &mut all_source_assets);
+                    }
+                }
+            }
+        }
+
+        // 2. Prepare re-encrypted target-domain blobs & logical `file_assets` BEFORE mutating object metadata
+        let mut asset_remap: HashMap<String, String> = HashMap::new();
+        for old_aid in all_source_assets {
+            let new_aid = self.clone_asset_to_protection_domain(
+                &current_summary.space_id,
+                &old_aid,
+                confidential,
+            )?;
+            if new_aid != old_aid {
+                asset_remap.insert(old_aid, new_aid);
+            }
+        }
+
+        if let Some(ref cid) = current_summary.cover_media_id
+            && let Some(new_cid) = asset_remap.get(cid)
+        {
+            current_summary.cover_media_id = Some(new_cid.clone());
+        }
+        remap_props_assets(&mut current_summary.properties, &asset_remap);
+        for b in &mut current_blocks {
+            if matches!(b.block_type.as_str(), "image" | "attachment") {
+                remap_props_assets(&mut b.props, &asset_remap);
+            }
+        }
+
         let now = now_iso();
+        let hlc = self.hlc.tick();
 
         let stored_title = encrypt_field_if_conf(
             confidential,
@@ -417,16 +742,19 @@ impl Database {
             &props_plain,
         )?;
 
-        // Compute plaintext excerpt, word count, and FTS body in memory (single atomic transaction!)
         let mut plain_texts: Vec<String> = Vec::with_capacity(current_blocks.len());
         let mut fts_parts: Vec<String> = Vec::with_capacity(current_blocks.len());
         for b in &current_blocks {
-            let stripped = strip_inline_markdown(&b.content);
-            if !b.content.trim().is_empty() {
+            let is_media = matches!(b.block_type.as_str(), "image" | "attachment");
+            let eff = if is_media { "" } else { b.content.as_str() };
+            let stripped = strip_inline_markdown(eff);
+            if !eff.trim().is_empty() {
                 plain_texts.push(stripped.clone());
             }
             let mut fts_line = stripped;
-            if let Some(d) = b.props.get("details").and_then(|v| v.as_str()) {
+            if !is_media
+                && let Some(d) = b.props.get("details").and_then(|v| v.as_str())
+            {
                 let sd = strip_inline_markdown(d);
                 if !d.trim().is_empty() {
                     plain_texts.push(sd.clone());
@@ -435,10 +763,15 @@ impl Database {
                 fts_line.push_str(&sd);
             }
             if let Some(cap) = b.props.get("caption").and_then(|v| v.as_str()) {
-                fts_line.push(' ');
-                fts_line.push_str(cap);
+                let sc = strip_inline_markdown(cap);
+                if !sc.trim().is_empty() {
+                    fts_line.push(' ');
+                    fts_line.push_str(&sc);
+                }
             }
-            fts_parts.push(fts_line);
+            if !fts_line.trim().is_empty() {
+                fts_parts.push(fts_line);
+            }
         }
         let joined_plain = plain_texts.join(" ");
         let word_count = count_words_bilingual(&joined_plain);
@@ -466,10 +799,15 @@ impl Database {
                 "block_props",
                 &b_props_plain,
             )?;
-            updated_blocks.push((b.id.clone(), stored_content, stored_b_props));
+            updated_blocks.push((
+                b.id.clone(),
+                b.block_type.clone(),
+                stored_content,
+                stored_b_props,
+                b_props_plain,
+            ));
         }
 
-        // Load existing outgoing links & revision rows to encrypt/decrypt them cleanly as well
         let existing_links: Vec<(String, String)> = {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT id, context_snippet FROM object_links WHERE source_object_id = ?1",
@@ -487,57 +825,40 @@ impl Database {
             out
         };
 
-        let existing_revs: Vec<(String, String, String, String, String)> = {
-            let mut stmt = self.conn.prepare_cached(
-                "SELECT id, title, subtitle, properties_json, blocks_json FROM object_revisions WHERE object_id = ?1",
-            )?;
-            let rows = stmt.query_map(params![object_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })?;
-            let mut out = Vec::new();
-            for r in rows {
-                let (rid, rt, rs, rp, rb) = r?;
-                out.push((
-                    rid,
-                    decrypt_field_if_encrypted(Some(key), object_id, "rev_title", &rt)?,
-                    decrypt_field_if_encrypted(Some(key), object_id, "rev_subtitle", &rs)?,
-                    decrypt_field_if_encrypted(Some(key), object_id, "rev_properties", &rp)?,
-                    decrypt_field_if_encrypted(Some(key), object_id, "rev_blocks", &rb)?,
-                ));
-            }
-            out
-        };
-
         let tx = self.conn.transaction()?;
         tx.prepare_cached(
             "UPDATE objects
-             SET is_confidential = ?1, title = ?2, subtitle = ?3, properties_json = ?4,
-                 excerpt = ?5, word_count = ?6, revision = revision + 1, updated_at = ?7
-             WHERE id = ?8",
+             SET is_confidential = ?1, title = ?2, subtitle = ?3, cover_media_id = ?4, properties_json = ?5,
+                 excerpt = ?6, word_count = ?7, revision = revision + 1, hlc = ?8, updated_at = ?9
+             WHERE id = ?10",
         )?
         .execute(params![
             if confidential { 1 } else { 0 },
             stored_title,
             stored_subtitle,
+            &current_summary.cover_media_id,
             stored_props,
             excerpt,
             word_count,
+            &hlc,
             now,
             object_id
         ])?;
 
         {
             let mut stmt = tx.prepare_cached(
-                "UPDATE blocks SET content = ?1, props_json = ?2, updated_at = ?3 WHERE id = ?4",
+                "UPDATE blocks SET content = ?1, props_json = ?2, hlc = ?3, updated_at = ?4 WHERE id = ?5",
             )?;
-            for (bid, stored_content, stored_b_props) in &updated_blocks {
-                stmt.execute(params![stored_content, stored_b_props, now, bid])?;
+            for (bid, _, stored_content, stored_b_props, _) in &updated_blocks {
+                stmt.execute(params![stored_content, stored_b_props, &hlc, now, bid])?;
+                record_sync_change_conn(
+                    &tx,
+                    "block",
+                    bid,
+                    Some(&current_summary.space_id),
+                    ChangeOp::Upsert,
+                    &hlc,
+                )?;
             }
         }
         {
@@ -561,16 +882,41 @@ impl Database {
                  SET title = ?1, subtitle = ?2, properties_json = ?3, blocks_json = ?4, is_confidential = ?5, summary = ?6
                  WHERE id = ?7",
             )?;
-            for (rid, rt, rs, rp, rb) in existing_revs {
+            for (rid, rt, rs, rp, rb) in existing_revs_raw {
+                let mut rev_props: Value = serde_json::from_str(&rp).unwrap_or_else(|_| json!({}));
+                remap_props_assets(&mut rev_props, &asset_remap);
+                let rp_remapped = serde_json::to_string(&rev_props)?;
+
+                let mut rev_blocks: Vec<BlockInput> =
+                    serde_json::from_str(&rb).unwrap_or_default();
+                for b in &mut rev_blocks {
+                    if matches!(b.block_type.as_str(), "image" | "attachment") {
+                        remap_props_assets(&mut b.props, &asset_remap);
+                    }
+                }
+                let rb_remapped = serde_json::to_string(&rev_blocks)?;
+
                 let st = encrypt_field_if_conf(confidential, Some(key), object_id, "rev_title", &rt)?;
-                let ss = encrypt_field_if_conf(confidential, Some(key), object_id, "rev_subtitle", &rs)?;
-                let sp = encrypt_field_if_conf(confidential, Some(key), object_id, "rev_properties", &rp)?;
-                let sb = encrypt_field_if_conf(confidential, Some(key), object_id, "rev_blocks", &rb)?;
+                let ss =
+                    encrypt_field_if_conf(confidential, Some(key), object_id, "rev_subtitle", &rs)?;
+                let sp = encrypt_field_if_conf(
+                    confidential,
+                    Some(key),
+                    object_id,
+                    "rev_properties",
+                    &rp_remapped,
+                )?;
+                let sb = encrypt_field_if_conf(
+                    confidential,
+                    Some(key),
+                    object_id,
+                    "rev_blocks",
+                    &rb_remapped,
+                )?;
                 let rev_summary = if confidential {
                     "[Encrypted revision]".to_string()
                 } else {
-                    let parsed: Vec<BlockInput> = serde_json::from_str(&rb).unwrap_or_default();
-                    let preview: String = parsed
+                    let preview: String = rev_blocks
                         .iter()
                         .map(|b| strip_inline_markdown(&b.content))
                         .filter(|s| !s.trim().is_empty())
@@ -578,9 +924,54 @@ impl Database {
                         .join(" ");
                     truncate_snippet(&preview, 120)
                 };
-                stmt.execute(params![st, ss, sp, sb, if confidential { 1 } else { 0 }, rev_summary, rid])?;
+                stmt.execute(params![
+                    st,
+                    ss,
+                    sp,
+                    sb,
+                    if confidential { 1 } else { 0 },
+                    rev_summary,
+                    &rid
+                ])?;
+                tx.execute(
+                    "DELETE FROM revision_asset_refs WHERE revision_id = ?1",
+                    params![&rid],
+                )?;
+                sync_revision_asset_refs_conn(
+                    &tx,
+                    &current_summary.space_id,
+                    &rid,
+                    confidential,
+                    current_summary.cover_media_id.as_deref(),
+                    &rp_remapped,
+                    &rev_blocks,
+                )?;
             }
         }
+
+        // Atomically switch `object_asset_refs` to the target-domain assets (queues old assets into `gc_candidates`)
+        let block_refs: Vec<PreparedBlockRef<'_>> = updated_blocks
+            .iter()
+            .map(|(bid, btype, _, _, plain_p)| PreparedBlockRef {
+                id: bid.as_str(),
+                block_type: btype.as_str(),
+                plain_props: plain_p.as_str(),
+            })
+            .collect();
+        let desired_slots = extract_object_asset_slots(
+            current_summary.cover_media_id.as_deref(),
+            &current_summary.properties,
+            &block_refs,
+        );
+        sync_object_asset_refs_conn(
+            &tx,
+            &current_summary.space_id,
+            object_id,
+            confidential,
+            &desired_slots,
+            &hlc,
+        )?;
+
         write_object_fts_conn(
             &tx,
             object_id,
@@ -589,6 +980,14 @@ impl Database {
             &current_summary.subtitle,
             &fts_body,
             confidential,
+        )?;
+        record_sync_change_conn(
+            &tx,
+            "object",
+            object_id,
+            Some(&current_summary.space_id),
+            ChangeOp::Upsert,
+            &hlc,
         )?;
         tx.commit()?;
 
@@ -624,17 +1023,27 @@ impl Database {
         expected_revision: Option<i64>,
         dek: Option<&[u8; 32]>,
     ) -> AppResult<()> {
-        let (space_id, is_confidential, current_rev, raw_title, raw_subtitle, raw_props): (
+        let (
+            space_id,
+            is_confidential,
+            current_rev,
+            raw_title,
+            raw_subtitle,
+            raw_props,
+            cover_media_id,
+        ): (
             String,
             bool,
             i64,
             String,
             String,
             String,
+            Option<String>,
         ) = self
             .conn
             .prepare_cached(
-                "SELECT space_id, is_confidential, revision, title, subtitle, properties_json FROM objects WHERE id = ?1",
+                "SELECT space_id, is_confidential, revision, title, subtitle, properties_json, cover_media_id
+                 FROM objects WHERE id = ?1",
             )?
             .query_row(params![object_id], |r| {
                 Ok((
@@ -644,6 +1053,7 @@ impl Database {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             })?;
 
@@ -659,7 +1069,6 @@ impl Database {
             return Err(AppError::VaultLocked);
         }
 
-        // Load existing blocks once before mutation for diff-updates (preserves created_at) & revision history
         let existing_blocks = self.load_blocks(object_id, dek)?;
         let existing_props_strs: Vec<String> = existing_blocks
             .iter()
@@ -671,10 +1080,20 @@ impl Database {
             .map(|(b, ps)| (b.id.as_str(), (b, ps.as_str())))
             .collect();
 
-        let prepared = prepare_blocks_payload(object_id, is_confidential, dek, blocks)?;
+        // Feed existing `sort_key`s into incoming blocks whose `id` matches and didn't change relative order!
+        let mut enriched_inputs = blocks;
+        for inp in &mut enriched_inputs {
+            if inp.sort_key.is_none()
+                && let Some(ref bid) = inp.id
+                && let Some(&(old_b, _)) = existing_map.get(bid.as_str())
+            {
+                inp.sort_key = Some(old_b.sort_key.clone());
+            }
+        }
+
+        let prepared = prepare_blocks_payload(object_id, is_confidential, dek, enriched_inputs)?;
         let now = now_iso();
 
-        // Check whether block content actually changed compared to existing_blocks
         let blocks_changed = existing_blocks.len() != prepared.blocks.len()
             || existing_blocks
                 .iter()
@@ -682,18 +1101,22 @@ impl Database {
                 .zip(prepared.blocks.iter())
                 .any(|((old, old_ps), new)| {
                     old.id != new.id
-                        || old.position != new.position
+                        || old.sort_key != new.sort_key
                         || old.block_type != new.block_type
                         || old.content != new.plain_content
                         || old_ps != &new.plain_props
                 });
 
-        // Fast-path no-op: avoid revision bump, FTS5 rebuild, link churn, and FULL fsync when identical
         if !blocks_changed {
             return Ok(());
         }
 
-        // Record periodic revision snapshot if existing non-empty blocks are being modified
+        let hlc = self.hlc.tick();
+
+        let plain_props_str = decrypt_field_if_encrypted(dek, object_id, "properties", &raw_props)?;
+        let plain_props_val: Value =
+            serde_json::from_str(&plain_props_str).unwrap_or_else(|_| json!({}));
+
         let should_snapshot = !existing_blocks.is_empty()
             && existing_blocks
                 .iter()
@@ -702,12 +1125,13 @@ impl Database {
 
         let rev_payload = if should_snapshot {
             let plain_title = decrypt_field_if_encrypted(dek, object_id, "title", &raw_title)?;
-            let plain_sub = decrypt_field_if_encrypted(dek, object_id, "subtitle", &raw_subtitle)?;
-            let plain_props = decrypt_field_if_encrypted(dek, object_id, "properties", &raw_props)?;
+            let plain_sub =
+                decrypt_field_if_encrypted(dek, object_id, "subtitle", &raw_subtitle)?;
             let old_inputs: Vec<BlockInput> = existing_blocks
                 .iter()
                 .map(|b| BlockInput {
                     id: Some(b.id.clone()),
+                    sort_key: Some(b.sort_key.clone()),
                     block_type: b.block_type.clone(),
                     content: b.content.clone(),
                     props: b.props.clone(),
@@ -728,29 +1152,57 @@ impl Database {
             };
             Some((
                 encrypt_field_if_conf(is_confidential, dek, object_id, "rev_title", &plain_title)?,
-                encrypt_field_if_conf(is_confidential, dek, object_id, "rev_subtitle", &plain_sub)?,
-                encrypt_field_if_conf(is_confidential, dek, object_id, "rev_properties", &plain_props)?,
-                encrypt_field_if_conf(is_confidential, dek, object_id, "rev_blocks", &old_blocks_json)?,
+                encrypt_field_if_conf(
+                    is_confidential,
+                    dek,
+                    object_id,
+                    "rev_subtitle",
+                    &plain_sub,
+                )?,
+                encrypt_field_if_conf(
+                    is_confidential,
+                    dek,
+                    object_id,
+                    "rev_properties",
+                    &plain_props_str,
+                )?,
+                encrypt_field_if_conf(
+                    is_confidential,
+                    dek,
+                    object_id,
+                    "rev_blocks",
+                    &old_blocks_json,
+                )?,
                 old_block_count,
                 summary,
+                old_inputs,
             ))
         } else {
             None
         };
 
-        // Precompute encrypted payloads only for inserted or modified blocks!
-        let mut to_insert: Vec<(String, i64, String, String, String)> = Vec::new();
-        let mut to_update: Vec<(String, i64, String, String, String)> = Vec::new();
+        // Distinguish semantic block edits (`sort_key`, `block_type`, `content`, `props`) from local `position` index shift!
+        // Inserting 1 block between two blocks leaves `sort_key` of all other 99 blocks UNCHANGED -> ONLY 1 sync delta!
+        let mut to_insert: Vec<(String, i64, String, String, String, String)> = Vec::new();
+        let mut to_update_semantic: Vec<(String, i64, String, String, String, String)> = Vec::new();
+        let mut to_update_pos_only: Vec<(String, i64)> = Vec::new();
+        let mut all_block_meta: Vec<(String, String, String)> =
+            Vec::with_capacity(prepared.blocks.len());
         let mut kept_ids: HashSet<String> = HashSet::with_capacity(prepared.blocks.len());
 
         for b in prepared.blocks {
             kept_ids.insert(b.id.clone());
+            all_block_meta.push((b.id.clone(), b.block_type.clone(), b.plain_props.clone()));
+
             if let Some(&(old, old_ps)) = existing_map.get(b.id.as_str()) {
-                let unchanged = old.position == b.position
+                let semantic_unchanged = old.sort_key == b.sort_key
                     && old.block_type == b.block_type
                     && old.content == b.plain_content
                     && old_ps == b.plain_props;
-                if unchanged {
+                if semantic_unchanged {
+                    if old.position != b.position {
+                        to_update_pos_only.push((b.id, b.position));
+                    }
                     continue;
                 }
                 let stored_content = encrypt_field_if_conf(
@@ -767,9 +1219,10 @@ impl Database {
                     "block_props",
                     &b.plain_props,
                 )?;
-                to_update.push((
+                to_update_semantic.push((
                     b.id,
                     b.position,
+                    b.sort_key,
                     b.block_type,
                     stored_content,
                     stored_props,
@@ -792,6 +1245,7 @@ impl Database {
                 to_insert.push((
                     b.id,
                     b.position,
+                    b.sort_key,
                     b.block_type,
                     stored_content,
                     stored_props,
@@ -805,16 +1259,31 @@ impl Database {
             .map(|b| b.id.clone())
             .collect();
 
+        let block_refs: Vec<PreparedBlockRef<'_>> = all_block_meta
+            .iter()
+            .map(|(bid, btype, plain_p)| PreparedBlockRef {
+                id: bid.as_str(),
+                block_type: btype.as_str(),
+                plain_props: plain_p.as_str(),
+            })
+            .collect();
+        let desired_slots = extract_object_asset_slots(
+            cover_media_id.as_deref(),
+            &plain_props_val,
+            &block_refs,
+        );
+
         let sp = self.conn.savepoint()?;
 
-        if let Some((rt, rs, rp, rb, block_cnt, summary)) = rev_payload {
+        if let Some((rt, rs, rp, rb, block_cnt, summary, old_inputs)) = rev_payload {
+            let rev_id = new_id();
             sp.prepare_cached(
                 "INSERT INTO object_revisions
-                 (id, object_id, revision, title, subtitle, properties_json, blocks_json, block_count, is_confidential, summary, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 (id, object_id, revision, title, subtitle, properties_json, blocks_json, block_count, is_confidential, is_conflict_backup, summary, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11)",
             )?
             .execute(params![
-                new_id(),
+                &rev_id,
                 object_id,
                 current_rev,
                 rt,
@@ -826,41 +1295,97 @@ impl Database {
                 summary,
                 now
             ])?;
-            // Retain latest 30 revisions per object
+            sync_revision_asset_refs_conn(
+                &sp,
+                &space_id,
+                &rev_id,
+                is_confidential,
+                cover_media_id.as_deref(),
+                &plain_props_str,
+                &old_inputs,
+            )?;
+            // Retain latest 30 normal revisions per object while protecting unreviewed conflict backups
             sp.prepare_cached(
                 "DELETE FROM object_revisions
-                 WHERE object_id = ?1 AND id NOT IN (
-                     SELECT id FROM object_revisions WHERE object_id = ?1 ORDER BY created_at DESC LIMIT 30
+                 WHERE object_id = ?1 AND is_conflict_backup = 0 AND id NOT IN (
+                     SELECT id FROM object_revisions
+                     WHERE object_id = ?1 AND is_conflict_backup = 0
+                     ORDER BY created_at DESC LIMIT 30
                  )",
             )?
             .execute(params![object_id])?;
         }
 
+        // Validate & synchronize structured `object_asset_refs`
+        sync_object_asset_refs_conn(
+            &sp,
+            &space_id,
+            object_id,
+            is_confidential,
+            &desired_slots,
+            &hlc,
+        )?;
+
         if !removed_ids.is_empty() {
-            let mut stmt = sp.prepare_cached(
-                "DELETE FROM blocks WHERE id = ?1 AND object_id = ?2",
-            )?;
+            let mut stmt =
+                sp.prepare_cached("DELETE FROM blocks WHERE id = ?1 AND object_id = ?2")?;
             for rid in &removed_ids {
                 stmt.execute(params![rid, object_id])?;
+                record_sync_change_conn(
+                    &sp,
+                    "block",
+                    rid,
+                    Some(&space_id),
+                    ChangeOp::Delete,
+                    &hlc,
+                )?;
             }
         }
-        if !to_update.is_empty() {
+        if !to_update_pos_only.is_empty() {
+            let mut stmt = sp.prepare_cached(
+                "UPDATE blocks SET position = ?1 WHERE id = ?2 AND object_id = ?3",
+            )?;
+            for (bid, pos) in &to_update_pos_only {
+                stmt.execute(params![pos, bid, object_id])?;
+            }
+        }
+        if !to_update_semantic.is_empty() {
             let mut stmt = sp.prepare_cached(
                 "UPDATE blocks
-                 SET position = ?1, block_type = ?2, content = ?3, props_json = ?4, updated_at = ?5
-                 WHERE id = ?6 AND object_id = ?7",
+                 SET position = ?1, sort_key = ?2, block_type = ?3, content = ?4, props_json = ?5, hlc = ?6, updated_at = ?7
+                 WHERE id = ?8 AND object_id = ?9",
             )?;
-            for (bid, pos, btype, content, props_str) in &to_update {
-                stmt.execute(params![pos, btype, content, props_str, now, bid, object_id])?;
+            for (bid, pos, skey, btype, content, props_str) in &to_update_semantic {
+                stmt.execute(params![
+                    pos, skey, btype, content, props_str, &hlc, now, bid, object_id
+                ])?;
+                record_sync_change_conn(
+                    &sp,
+                    "block",
+                    bid,
+                    Some(&space_id),
+                    ChangeOp::Upsert,
+                    &hlc,
+                )?;
             }
         }
         if !to_insert.is_empty() {
             let mut stmt = sp.prepare_cached(
-                "INSERT INTO blocks (id, object_id, position, block_type, content, props_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO blocks (id, object_id, position, sort_key, block_type, content, props_json, hlc, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
-            for (bid, pos, btype, content, props_str) in &to_insert {
-                stmt.execute(params![bid, object_id, pos, btype, content, props_str, now, now])?;
+            for (bid, pos, skey, btype, content, props_str) in &to_insert {
+                stmt.execute(params![
+                    bid, object_id, pos, skey, btype, content, props_str, &hlc, now, now
+                ])?;
+                record_sync_change_conn(
+                    &sp,
+                    "block",
+                    bid,
+                    Some(&space_id),
+                    ChangeOp::Upsert,
+                    &hlc,
+                )?;
             }
         }
 
@@ -868,12 +1393,17 @@ impl Database {
 
         sp.prepare_cached(
             "UPDATE objects
-             SET word_count = ?1, excerpt = ?2, revision = revision + 1, updated_at = ?3
-             WHERE id = ?4",
+             SET word_count = ?1, excerpt = ?2, revision = revision + 1, hlc = ?3, updated_at = ?4
+             WHERE id = ?5",
         )?
-        .execute(params![prepared.word_count, prepared.excerpt, now, object_id])?;
+        .execute(params![
+            prepared.word_count,
+            prepared.excerpt,
+            &hlc,
+            now,
+            object_id
+        ])?;
 
-        // Write FTS5 directly from in-memory plaintext (zero redundant SELECT from objects/blocks!)
         write_object_fts_conn(
             &sp,
             object_id,
@@ -882,6 +1412,14 @@ impl Database {
             &raw_subtitle,
             &prepared.fts_body,
             is_confidential,
+        )?;
+        record_sync_change_conn(
+            &sp,
+            "object",
+            object_id,
+            Some(&space_id),
+            ChangeOp::Upsert,
+            &hlc,
         )?;
         sp.commit()?;
         Ok(())
@@ -907,72 +1445,99 @@ impl Database {
 
     pub fn soft_delete_object(&mut self, object_id: &str) -> AppResult<()> {
         let now = now_iso();
+        let hlc = self.hlc.tick();
+        let space_id: Option<String> = self
+            .conn
+            .prepare_cached("SELECT space_id FROM objects WHERE id = ?1")?
+            .query_row(params![object_id], |r| r.get(0))
+            .optional()?;
         let tx = self.conn.transaction()?;
         tx.prepare_cached(
-            "UPDATE objects SET deleted_at = ?1, pinned = 0, revision = revision + 1, updated_at = ?1 WHERE id = ?2",
+            "UPDATE objects SET deleted_at = ?1, pinned = 0, revision = revision + 1, hlc = ?2, updated_at = ?1 WHERE id = ?3",
         )?
-        .execute(params![now, object_id])?;
+        .execute(params![now, &hlc, object_id])?;
         delete_object_fts_conn(&tx, object_id)?;
+        record_sync_change_conn(
+            &tx,
+            "object",
+            object_id,
+            space_id.as_deref(),
+            ChangeOp::Upsert,
+            &hlc,
+        )?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn restore_object(&mut self, object_id: &str, dek: Option<&[u8; 32]>) -> AppResult<()> {
         let now = now_iso();
+        let hlc = self.hlc.tick();
+        let space_id: Option<String> = self
+            .conn
+            .prepare_cached("SELECT space_id FROM objects WHERE id = ?1")?
+            .query_row(params![object_id], |r| r.get(0))
+            .optional()?;
         let tx = self.conn.transaction()?;
         tx.prepare_cached(
-            "UPDATE objects SET deleted_at = NULL, revision = revision + 1, updated_at = ?1 WHERE id = ?2",
+            "UPDATE objects SET deleted_at = NULL, revision = revision + 1, hlc = ?1, updated_at = ?2 WHERE id = ?3",
         )?
-        .execute(params![now, object_id])?;
+        .execute(params![&hlc, now, object_id])?;
         rebuild_object_fts_conn(&tx, object_id, dek)?;
+        record_sync_change_conn(
+            &tx,
+            "object",
+            object_id,
+            space_id.as_deref(),
+            ChangeOp::Upsert,
+            &hlc,
+        )?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn purge_object(&mut self, object_id: &str, dek: Option<&[u8; 32]>) -> AppResult<()> {
-        let meta: Option<(String, Option<String>, bool)> = self
+    /// Permanently delete an object from SQLite.
+    /// `ON DELETE CASCADE` on `object_asset_refs` and `object_revisions` -> `revision_asset_refs`
+    /// automatically fires SQLite triggers to enqueue candidate assets into `gc_candidates` without
+    /// breaking shared blobs held by other pages, templates, or snapshots!
+    pub fn purge_object(&mut self, object_id: &str, _dek: Option<&[u8; 32]>) -> AppResult<()> {
+        let space_id: Option<String> = self
             .conn
-            .prepare_cached("SELECT space_id, cover_media_id, is_confidential FROM objects WHERE id = ?1")?
-            .query_row(params![object_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
-            })
+            .prepare_cached("SELECT space_id FROM objects WHERE id = ?1")?
+            .query_row(params![object_id], |r| r.get(0))
             .optional()?;
-        let mut candidate_media: Vec<String> = Vec::new();
-        let space_id_opt = if let Some((space_id, cover_id, is_conf)) = meta {
-            if let Some(cid) = cover_id {
-                candidate_media.push(cid);
-            }
-            if (!is_conf || dek.is_some())
-                && let Ok(blocks) = self.load_blocks(object_id, dek)
-            {
-                for b in blocks {
-                    if b.block_type == "image"
-                        && let Some(mid) = b.props.get("mediaId").and_then(|v| v.as_str())
-                    {
-                        candidate_media.push(mid.to_string());
-                    }
-                }
-            }
-            Some(space_id)
-        } else {
-            None
+        let block_ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT id FROM blocks WHERE object_id = ?1")?;
+            let rows = stmt.query_map(params![object_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
         };
 
+        let hlc = self.hlc.tick();
         let tx = self.conn.transaction()?;
         delete_object_fts_conn(&tx, object_id)?;
         tx.prepare_cached("DELETE FROM objects WHERE id = ?1")?
             .execute(params![object_id])?;
-        let orphaned_shas = if let Some(space_id) = space_id_opt
-            && !candidate_media.is_empty()
-        {
-            gc_orphaned_media_assets_conn(&tx, &space_id, &candidate_media, dek)?
-        } else {
-            Vec::new()
-        };
-        tx.commit()?;
-        for sha in orphaned_shas {
-            let _ = blob_store::delete_blob(&self.vault_dir, &sha);
+        for bid in block_ids {
+            record_sync_change_conn(
+                &tx,
+                "block",
+                &bid,
+                space_id.as_deref(),
+                ChangeOp::Delete,
+                &hlc,
+            )?;
         }
+        record_sync_change_conn(
+            &tx,
+            "object",
+            object_id,
+            space_id.as_deref(),
+            ChangeOp::Delete,
+            &hlc,
+        )?;
+        compact_unpaired_tombstones_conn(&tx, 5000)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -980,7 +1545,8 @@ impl Database {
         load_blocks_conn(&self.conn, object_id, dek)
     }
 
-    pub fn get_object_summary(
+    /// Internal unmasked summary reader (used when opening the confidential `File` object itself).
+    pub(super) fn get_object_summary_unmasked(
         &self,
         object_id: &str,
         dek: Option<&[u8; 32]>,
@@ -1007,20 +1573,43 @@ impl Database {
         Ok(obj)
     }
 
+    pub fn get_object_summary(
+        &self,
+        object_id: &str,
+        dek: Option<&[u8; 32]>,
+    ) -> AppResult<ObjectSummary> {
+        let mut obj = self.get_object_summary_unmasked(object_id, dek)?;
+        mask_confidential_file_in_list(&mut obj);
+        Ok(obj)
+    }
+
     pub fn get_object_detail(
         &self,
         object_id: &str,
         dek: Option<&[u8; 32]>,
     ) -> AppResult<ObjectDetail> {
-        let object = self.get_object_summary(object_id, dek)?;
+        let object = self.get_object_summary_unmasked(object_id, dek)?;
+        if object.is_confidential && dek.is_none() {
+            return Err(AppError::VaultLocked);
+        }
         let blocks = self.load_blocks(object_id, dek)?;
         let backlinks = self.get_backlinks(object_id, dek)?;
         let outgoing_links = self.get_outgoing_links(object_id, dek)?;
+        let asset_refs = self.load_object_asset_refs_map(object_id)?;
+        let has_conflict_backups: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM object_revisions WHERE object_id = ?1 AND is_conflict_backup = 1)",
+            )?
+            .query_row(params![object_id], |r| Ok(r.get::<_, i64>(0)? != 0))?;
+
         Ok(ObjectDetail {
             object,
             blocks,
             backlinks,
             outgoing_links,
+            asset_refs,
+            has_conflict_backups,
         })
     }
 
@@ -1031,7 +1620,7 @@ impl Database {
     ) -> AppResult<Vec<BacklinkItem>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT o.id, o.title, ot.name, ot.icon, ot.color, o.daily_date,
-                    l.source_block_id, l.link_kind, l.context_snippet, o.updated_at, o.is_confidential
+                    l.source_block_id, l.link_kind, l.context_snippet, o.updated_at, o.is_confidential, ot.slug
              FROM object_links l
              JOIN objects o ON o.id = l.source_object_id
              JOIN object_types ot ON ot.id = o.type_id
@@ -1051,12 +1640,28 @@ impl Database {
                 row.get::<_, String>(8)?,
                 row.get::<_, String>(9)?,
                 row.get::<_, i64>(10)? != 0,
+                row.get::<_, String>(11)?,
             ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (src_id, raw_title, tname, ticon, tcolor, ddate, sbid, kind, raw_snip, updated, is_conf) = r?;
-            let source_title = if is_conf && raw_title.starts_with(security::ENCRYPTED_PREFIX) {
+            let (
+                src_id,
+                raw_title,
+                tname,
+                ticon,
+                tcolor,
+                ddate,
+                sbid,
+                kind,
+                raw_snip,
+                updated,
+                is_conf,
+                tslug,
+            ) = r?;
+            let source_title = if is_conf && tslug == "file" {
+                "機密ファイル".to_string()
+            } else if is_conf && raw_title.starts_with(security::ENCRYPTED_PREFIX) {
                 decrypt_field_or_placeholder(dek, &src_id, "title", &raw_title, "[Encrypted Object]")
             } else {
                 raw_title
@@ -1109,14 +1714,14 @@ impl Database {
         let rows = stmt.query_map(params![source_object_id], map_raw_object_summary)?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(finalize_object_summary(r?, dek)?);
+            let mut s = finalize_object_summary(r?, dek)?;
+            mask_confidential_file_in_list(&mut s);
+            out.push(s);
         }
         self.hydrate_object_summaries(&mut out)?;
         Ok(out)
     }
 
-    /// Hydrate tag_ids, collection_ids, and backlink_count ONLY for the given slice of objects
-    /// using targeted `IN (...)` batch queries (zero duplicate String clones, zero full-space scans).
     pub(super) fn hydrate_object_summaries(&self, items: &mut [ObjectSummary]) -> AppResult<()> {
         if items.is_empty() {
             return Ok(());
@@ -1257,7 +1862,6 @@ impl Database {
                 .map(|h| format!("\"{h}\""))
                 .collect();
             if !include_deleted && !unigram_terms.is_empty() && trimmed.chars().count() <= 160 {
-                // Use the indexed NFKC unigram FTS5 table directly (covers title, subtitle, and full body with zero LIKE scans!)
                 let uni_q = unigram_terms.join(" AND ");
                 boxed_params.push(rusqlite::types::Value::Text(uni_q));
                 let p_uni = boxed_params.len();
@@ -1301,8 +1905,6 @@ impl Database {
 
         let limit = filter.limit.unwrap_or(500).clamp(1, 2000) as usize;
         let offset = filter.offset.unwrap_or(0).max(0) as usize;
-        // When searching with unlocked confidential objects, Rust-side filtering drops non-matching
-        // confidential rows; deferring LIMIT/OFFSET prevents SQL LIMIT from truncating valid results.
         let defer_pagination = search_trimmed.is_some() && dek.is_some();
         let needs_post_title_sort = filter.sort_by.as_deref() == Some("title");
         if !defer_pagination {
@@ -1316,10 +1918,14 @@ impl Database {
         let mut out = Vec::new();
         let mut skipped = 0usize;
         for r in rows {
-            let obj = finalize_object_summary(r?, dek)?;
+            let mut obj = finalize_object_summary(r?, dek)?;
             if let Some(ref ql) = search_norm
                 && obj.is_confidential
             {
+                // Spec §3: Confidential `File` objects are excluded from search hits
+                if obj.type_slug == "file" {
+                    continue;
+                }
                 let matches_meta = normalize_search_text(&obj.title).contains(ql)
                     || normalize_search_text(&obj.subtitle).contains(ql);
                 if !matches_meta {
@@ -1332,6 +1938,7 @@ impl Database {
                     }
                 }
             }
+            mask_confidential_file_in_list(&mut obj);
             if defer_pagination && !needs_post_title_sort {
                 if skipped < offset {
                     skipped += 1;
@@ -1346,7 +1953,6 @@ impl Database {
             }
         }
 
-        // Re-sort by decrypted title when sorting by title and confidential items exist
         if needs_post_title_sort && out.iter().any(|o| o.is_confidential) {
             out.sort_by(|a, b| {
                 let cmp = a.title.to_lowercase().cmp(&b.title.to_lowercase());

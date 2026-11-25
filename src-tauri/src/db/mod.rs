@@ -13,15 +13,24 @@ pub use helpers::{
     extract_mention_ids, format_daily_title, local_today_ymd, new_id, now_iso,
     rekey_confidential_db_conn, strip_inline_markdown, strip_mention_markup,
 };
+pub use media::{
+    classify_file_preview, decode_strict_utf8_text_preview, normalize_asset_search_name,
+    sniff_and_stage_reader, AuthorizedBlobAccess, PreviewClassification,
+};
 pub use search::{normalize_search_text, rebuild_object_fts_conn, to_unigram_hex};
 pub use taxonomy::replace_inline_tag_tokens;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rusqlite::Connection;
 
+use crate::blob_store::{self, DomainAttachmentKeys};
 use crate::error::{AppError, AppResult};
+use crate::sync_primitives::HlcClock;
 use crate::vault_crypto::{self, LockedKey};
+
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 pub struct Database {
     pub conn: Connection,
@@ -29,17 +38,24 @@ pub struct Database {
     pub vault_dir: PathBuf,
     pub gen_name: String,
     pub gen_key: LockedKey,
-    pub media_key: LockedKey,
+    pub normal_att_root: LockedKey,
+    pub conf_att_root: LockedKey,
+    pub logical_vault_id: [u8; 16],
+    pub hlc: Arc<HlcClock>,
 }
 
 impl Database {
-    /// Open an encrypted SQLite3 Multiple Ciphers (ChaCha20-Poly1305) vault generation.
+    /// Open an encrypted SQLite3 Multiple Ciphers (ChaCha20-Poly1305) v2 vault generation.
+    #[allow(clippy::too_many_arguments)]
     pub fn open_encrypted(
         vault_dir: &Path,
         db_path: &Path,
         gen_name: String,
         gen_key: LockedKey,
-        media_key: LockedKey,
+        normal_att_root: LockedKey,
+        conf_att_root: LockedKey,
+        logical_vault_id: [u8; 16],
+        hlc: Arc<HlcClock>,
         seed_if_new: bool,
     ) -> AppResult<Self> {
         let conn = vault_crypto::open_live_encrypted_connection(db_path, gen_key.as_bytes())?;
@@ -49,17 +65,60 @@ impl Database {
             vault_dir: vault_dir.to_path_buf(),
             gen_name,
             gen_key,
-            media_key,
+            normal_att_root,
+            conf_att_root,
+            logical_vault_id,
+            hlc,
         };
         db.init_schema()?;
         if seed_if_new {
+            let store_id = blob_store::ensure_store_initialized(vault_dir)?;
+            db.register_store_id(&store_id)?;
             db.seed_if_empty()?;
         }
         Ok(db)
     }
 
+    pub fn domain_keys(&self, space_id: &str, is_confidential: bool) -> DomainAttachmentKeys {
+        let prot = u8::from(is_confidential);
+        let root = if is_confidential {
+            &self.conf_att_root
+        } else {
+            &self.normal_att_root
+        };
+        DomainAttachmentKeys::derive(root, &self.logical_vault_id, space_id, prot)
+    }
+
+    pub fn register_store_id(&self, store_id: &str) -> AppResult<()> {
+        let now = now_iso();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO store_registry (store_id, kind, created_at) VALUES (?1, 'local_primary', ?2)",
+            rusqlite::params![store_id, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn primary_store_id(&self) -> AppResult<Option<String>> {
+        use rusqlite::OptionalExtension;
+        let id = self
+            .conn
+            .prepare_cached(
+                "SELECT store_id FROM store_registry WHERE kind = 'local_primary' LIMIT 1",
+            )?
+            .query_row([], |r| r.get::<_, String>(0))
+            .optional()?;
+        Ok(id)
+    }
+
+    pub fn verify_store_online(&self) -> bool {
+        match self.primary_store_id() {
+            Ok(Some(expected)) => blob_store::verify_store_marker(&self.vault_dir, &expected).is_ok(),
+            Ok(None) => self.vault_dir.join(blob_store::BLOBS_DIR_NAME).is_dir(),
+            Err(_) => false,
+        }
+    }
+
     pub fn init_schema(&mut self) -> AppResult<()> {
-        const CURRENT_SCHEMA_VERSION: i64 = 1;
         let user_ver: i64 = self
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -67,9 +126,9 @@ impl Database {
         if user_ver == CURRENT_SCHEMA_VERSION {
             return Ok(());
         }
-        if user_ver > CURRENT_SCHEMA_VERSION {
+        if user_ver != 0 {
             return Err(AppError::Integrity(format!(
-                "Unsupported newer database schema version: {user_ver}"
+                "Unsupported database schema version: {user_ver} (expected v{CURRENT_SCHEMA_VERSION})"
             )));
         }
 
@@ -83,29 +142,118 @@ impl Database {
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS store_registry (
+                store_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL DEFAULT 'local_primary',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS vault_storage_stats (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                ready_blob_count INTEGER NOT NULL DEFAULT 0,
+                ready_plain_bytes INTEGER NOT NULL DEFAULT 0,
+                ready_disk_bytes INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO vault_storage_stats (id, ready_blob_count, ready_plain_bytes, ready_disk_bytes)
+            VALUES (1, 0, 0, 0);
+
             CREATE TABLE IF NOT EXISTS spaces (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 icon TEXT NOT NULL DEFAULT 'sparkles',
                 color TEXT NOT NULL DEFAULT '#2563EB',
                 description TEXT NOT NULL DEFAULT '',
+                hlc TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS media_assets (
-                id TEXT PRIMARY KEY,
+            CREATE TABLE IF NOT EXISTS blobs (
+                blob_id TEXT PRIMARY KEY,
                 space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
-                filename TEXT NOT NULL,
-                mime_type TEXT NOT NULL,
-                size_bytes INTEGER NOT NULL,
-                sha256 TEXT NOT NULL,
+                protection INTEGER NOT NULL CHECK (protection IN (0, 1)),
+                content_hmac BLOB NOT NULL,
+                byte_len INTEGER NOT NULL CHECK (byte_len >= 0),
+                disk_len INTEGER NOT NULL CHECK (disk_len >= 0),
+                suite_id INTEGER NOT NULL DEFAULT 1,
+                wrapped_dek TEXT NOT NULL,
+                key_ver INTEGER NOT NULL DEFAULT 1,
+                state TEXT NOT NULL DEFAULT 'ready' CHECK (state IN ('staged', 'ready', 'deleting')),
+                hlc TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
-                UNIQUE(space_id, sha256)
+                UNIQUE(space_id, protection, content_hmac)
             );
 
-            CREATE INDEX IF NOT EXISTS idx_media_assets_sha
-                ON media_assets(sha256);
+            CREATE INDEX IF NOT EXISTS idx_blobs_state ON blobs(state);
+
+            -- O(1) Storage stats triggers on `blobs`
+            CREATE TRIGGER IF NOT EXISTS trg_blobs_insert_ready
+            AFTER INSERT ON blobs
+            WHEN NEW.state = 'ready'
+            BEGIN
+                UPDATE vault_storage_stats
+                SET ready_blob_count = ready_blob_count + 1,
+                    ready_plain_bytes = ready_plain_bytes + NEW.byte_len,
+                    ready_disk_bytes = ready_disk_bytes + NEW.disk_len
+                WHERE id = 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_blobs_update_ready_in
+            AFTER UPDATE OF state ON blobs
+            WHEN OLD.state != 'ready' AND NEW.state = 'ready'
+            BEGIN
+                UPDATE vault_storage_stats
+                SET ready_blob_count = ready_blob_count + 1,
+                    ready_plain_bytes = ready_plain_bytes + NEW.byte_len,
+                    ready_disk_bytes = ready_disk_bytes + NEW.disk_len
+                WHERE id = 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_blobs_update_ready_out
+            AFTER UPDATE OF state ON blobs
+            WHEN OLD.state = 'ready' AND NEW.state != 'ready'
+            BEGIN
+                UPDATE vault_storage_stats
+                SET ready_blob_count = MAX(0, ready_blob_count - 1),
+                    ready_plain_bytes = MAX(0, ready_plain_bytes - OLD.byte_len),
+                    ready_disk_bytes = MAX(0, ready_disk_bytes - OLD.disk_len)
+                WHERE id = 1;
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_blobs_delete_ready
+            AFTER DELETE ON blobs
+            WHEN OLD.state = 'ready'
+            BEGIN
+                UPDATE vault_storage_stats
+                SET ready_blob_count = MAX(0, ready_blob_count - 1),
+                    ready_plain_bytes = MAX(0, ready_plain_bytes - OLD.byte_len),
+                    ready_disk_bytes = MAX(0, ready_disk_bytes - OLD.disk_len)
+                WHERE id = 1;
+            END;
+
+            CREATE TABLE IF NOT EXISTS file_assets (
+                id TEXT PRIMARY KEY,
+                space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+                protection INTEGER NOT NULL CHECK (protection IN (0, 1)),
+                blob_id TEXT NOT NULL REFERENCES blobs(blob_id) ON DELETE RESTRICT,
+                display_name TEXT NOT NULL,
+                normalized_name TEXT,
+                original_ext TEXT NOT NULL DEFAULT '',
+                mime_hint TEXT NOT NULL DEFAULT 'application/octet-stream',
+                preview_kind TEXT NOT NULL DEFAULT 'card' CHECK (preview_kind IN ('image', 'text', 'card')),
+                origin_zone INTEGER NOT NULL DEFAULT 3,
+                hlc TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_file_assets_blob
+                ON file_assets(blob_id);
+
+            -- Prefix search index strictly scoped to normal (non-confidential) assets!
+            CREATE INDEX IF NOT EXISTS idx_file_assets_picker
+                ON file_assets(space_id, normalized_name ASC, id ASC)
+                WHERE protection = 0 AND normalized_name IS NOT NULL;
 
             CREATE TABLE IF NOT EXISTS object_types (
                 id TEXT PRIMARY KEY,
@@ -121,6 +269,7 @@ impl Database {
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 properties_schema TEXT NOT NULL DEFAULT '[]',
                 ui_config_json TEXT NOT NULL DEFAULT '{}',
+                hlc TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 UNIQUE(space_id, slug)
@@ -134,16 +283,18 @@ impl Database {
                 subtitle TEXT NOT NULL DEFAULT '',
                 icon TEXT,
                 cover_color TEXT,
-                cover_media_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+                cover_media_id TEXT REFERENCES file_assets(id) ON DELETE SET NULL,
                 wide_mode INTEGER NOT NULL DEFAULT 0,
                 daily_date TEXT,
                 properties_json TEXT NOT NULL DEFAULT '{}',
+                prop_hlcs_json TEXT NOT NULL DEFAULT '{}',
                 excerpt TEXT NOT NULL DEFAULT '',
                 pinned INTEGER NOT NULL DEFAULT 0,
                 is_confidential INTEGER NOT NULL DEFAULT 0,
                 deleted_at TEXT,
                 word_count INTEGER NOT NULL DEFAULT 0,
                 revision INTEGER NOT NULL DEFAULT 1,
+                hlc TEXT NOT NULL DEFAULT '',
                 created_day TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -189,9 +340,11 @@ impl Database {
                 id TEXT PRIMARY KEY,
                 object_id TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
                 position INTEGER NOT NULL,
+                sort_key TEXT NOT NULL DEFAULT 'V',
                 block_type TEXT NOT NULL DEFAULT 'paragraph',
                 content TEXT NOT NULL DEFAULT '',
                 props_json TEXT NOT NULL DEFAULT '{}',
+                hlc TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -199,13 +352,16 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_blocks_object_pos
                 ON blocks(object_id, position ASC);
 
+            CREATE INDEX IF NOT EXISTS idx_blocks_object_sort
+                ON blocks(object_id, sort_key ASC, position ASC);
+
             CREATE INDEX IF NOT EXISTS idx_blocks_todo
                 ON blocks(object_id)
                 WHERE block_type = 'todo';
 
-            CREATE INDEX IF NOT EXISTS idx_blocks_image
+            CREATE INDEX IF NOT EXISTS idx_blocks_attachment
                 ON blocks(object_id)
-                WHERE block_type = 'image';
+                WHERE block_type IN ('image', 'attachment');
 
             CREATE TABLE IF NOT EXISTS object_links (
                 id TEXT PRIMARY KEY,
@@ -229,6 +385,7 @@ impl Database {
                 color TEXT NOT NULL DEFAULT '#6366F1',
                 description TEXT NOT NULL DEFAULT '',
                 pinned INTEGER NOT NULL DEFAULT 0,
+                hlc TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 UNIQUE(space_id, name COLLATE NOCASE)
             );
@@ -236,6 +393,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS object_tags (
                 object_id TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
                 tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+                hlc TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (object_id, tag_id)
             );
 
@@ -249,6 +407,7 @@ impl Database {
                 description TEXT NOT NULL DEFAULT '',
                 icon TEXT NOT NULL DEFAULT 'layers',
                 color TEXT NOT NULL DEFAULT '#0EA5E9',
+                hlc TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -257,6 +416,7 @@ impl Database {
                 collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
                 object_id TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
                 position INTEGER NOT NULL DEFAULT 0,
+                hlc TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (collection_id, object_id)
             );
 
@@ -270,6 +430,7 @@ impl Database {
                 icon TEXT NOT NULL DEFAULT 'filter',
                 view_mode TEXT NOT NULL DEFAULT 'list',
                 filter_json TEXT NOT NULL DEFAULT '{}',
+                hlc TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -284,6 +445,7 @@ impl Database {
                 blocks_json TEXT NOT NULL DEFAULT '[]',
                 block_count INTEGER NOT NULL DEFAULT 0,
                 is_confidential INTEGER NOT NULL DEFAULT 0,
+                is_conflict_backup INTEGER NOT NULL DEFAULT 0,
                 summary TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
@@ -302,6 +464,7 @@ impl Database {
                 subtitle TEXT NOT NULL DEFAULT '',
                 properties_json TEXT NOT NULL DEFAULT '{}',
                 blocks_json TEXT NOT NULL DEFAULT '[]',
+                hlc TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -309,10 +472,80 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_object_templates_space_type
                 ON object_templates(space_id, type_id);
 
-            -- Triple FTS5 engines (rowid always mirrors `objects.rowid` for O(log N) deletes & PK joins):
-            -- 1. trigram: Japanese/CJK substring + snippet extraction (>= 3 chars)
-            -- 2. unicode61: English/Latin word prefix + snippet extraction
-            -- 3. unigram (NFKC hex codepoints): 1-2 char & multi-word Japanese/CJK + full/half-width normalized O(log N) search
+            -- Structured Typed Asset Reference Tables (FK CASCADE on owner delete, RESTRICT on asset delete)
+            CREATE TABLE IF NOT EXISTS gc_candidates (
+                asset_id TEXT PRIMARY KEY,
+                queued_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS object_asset_refs (
+                object_id TEXT NOT NULL REFERENCES objects(id) ON DELETE CASCADE,
+                slot_key TEXT NOT NULL,
+                asset_id TEXT NOT NULL REFERENCES file_assets(id) ON DELETE RESTRICT,
+                hlc TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (object_id, slot_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_obj_asset_refs_asset ON object_asset_refs(asset_id);
+
+            CREATE TABLE IF NOT EXISTS revision_asset_refs (
+                revision_id TEXT NOT NULL REFERENCES object_revisions(id) ON DELETE CASCADE,
+                slot_key TEXT NOT NULL,
+                asset_id TEXT NOT NULL REFERENCES file_assets(id) ON DELETE RESTRICT,
+                snapshot_name TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (revision_id, slot_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_rev_asset_refs_asset ON revision_asset_refs(asset_id);
+
+            CREATE TABLE IF NOT EXISTS template_asset_refs (
+                template_id TEXT NOT NULL REFERENCES object_templates(id) ON DELETE CASCADE,
+                slot_key TEXT NOT NULL,
+                asset_id TEXT NOT NULL REFERENCES file_assets(id) ON DELETE RESTRICT,
+                PRIMARY KEY (template_id, slot_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_tpl_asset_refs_asset ON template_asset_refs(asset_id);
+
+            -- Automatic GC candidate queueing triggers on reference detachment or owner cascade
+            CREATE TRIGGER IF NOT EXISTS trg_obj_asset_ref_del
+            AFTER DELETE ON object_asset_refs
+            BEGIN
+                INSERT OR IGNORE INTO gc_candidates (asset_id, queued_at)
+                VALUES (OLD.asset_id, datetime('now'));
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_obj_asset_ref_upd
+            AFTER UPDATE OF asset_id ON object_asset_refs
+            WHEN OLD.asset_id != NEW.asset_id
+            BEGIN
+                INSERT OR IGNORE INTO gc_candidates (asset_id, queued_at)
+                VALUES (OLD.asset_id, datetime('now'));
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_rev_asset_ref_del
+            AFTER DELETE ON revision_asset_refs
+            BEGIN
+                INSERT OR IGNORE INTO gc_candidates (asset_id, queued_at)
+                VALUES (OLD.asset_id, datetime('now'));
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_tpl_asset_ref_del
+            AFTER DELETE ON template_asset_refs
+            BEGIN
+                INSERT OR IGNORE INTO gc_candidates (asset_id, queued_at)
+                VALUES (OLD.asset_id, datetime('now'));
+            END;
+
+            -- E2EE Delta Sync Change Journal (Tombstones & Upserts ordered by monotonic `seq`)
+            CREATE TABLE IF NOT EXISTS sync_change_log (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                space_id TEXT,
+                op TEXT NOT NULL CHECK (op IN ('upsert', 'delete')),
+                hlc TEXT NOT NULL,
+                UNIQUE(entity_type, entity_id)
+            );
+
+            -- Triple FTS5 engines (rowid mirrors `objects.rowid`; zero file body text ever enters FTS5!)
             CREATE VIRTUAL TABLE IF NOT EXISTS objects_fts_trigram USING fts5(
                 object_id UNINDEXED,
                 space_id UNINDEXED,
@@ -340,7 +573,7 @@ impl Database {
                 tokenize = 'ascii'
             );
 
-            PRAGMA user_version = 1;
+            PRAGMA user_version = 2;
             COMMIT;
             ",
         )?;

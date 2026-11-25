@@ -1,26 +1,34 @@
+//! Gapacities Storage Engine v2 — Immutable Snapshots (`retained_blobs.gbin`),
+//! `.gcap` v6 Streaming Archive (`GCAP0006` + `VACUUM` Slack Purge + Zero-Re-Encrypt Verified Blobs),
+//! Vault Health Diagnostics, & Safe Markdown/JSON Export/Import.
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use rusqlite::{params, Connection};
+use rusqlite::{limits::Limit, params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempDir};
 use zeroize::Zeroizing;
 
-use crate::blob_store;
-use crate::db::{strip_mention_markup, Database};
+use crate::blob_store::{self, DomainAttachmentKeys};
+use crate::db::{sniff_and_stage_reader, strip_mention_markup, Database};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     BackupSnapshotInfo, BlockInput, CreateObjectInput, CreateTagInput, ImportBundleReport,
     ListObjectsFilter, ObjectType, VaultHealthReport,
 };
 use crate::security;
+use crate::sync_primitives::HlcClock;
 use crate::vault_crypto::{
-    self, LockedKey, GEN_DB_FILE, GEN_KEY_FILE, GEN_SHA_FILE, VAULTS_DIR_NAME,
+    self, parse_hex_id_128, GenerationSubkeys, LockedKey, GEN_DB_FILE, GEN_KEY_FILE,
+    GEN_RETAINED_BLOBS_FILE, GEN_SHA_FILE, GEN_SUBKEYS_FILE, VAULTS_DIR_NAME,
 };
+use crate::win_fs::{self, OriginZone};
 
 const MAX_RETAINED_AUTO_SNAPSHOTS: usize = 25;
 const MAX_RETAINED_MANUAL_SNAPSHOTS: usize = 25;
@@ -29,9 +37,12 @@ const MAX_RETAINED_INACTIVE_LIVE: usize = 5;
 const MAX_IMPORT_FILES: usize = 10_000;
 const MAX_IMPORT_DEPTH: usize = 32;
 const IMPORT_TX_BATCH_SIZE: usize = 100;
-const MAX_IMPORT_MD_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB per MD file
-const MAX_IMPORT_JSON_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB per JSON manifest
-const MAX_BACKUP_BLOBS: u64 = 100_000;
+const MAX_IMPORT_MD_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_IMPORT_JSON_BYTES: u64 = 128 * 1024 * 1024;
+
+const GCAP_MANIFEST_VERSION: u32 = 6;
+const MAX_GCAP_DB_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
+const MAX_GCAP_BLOBS: u64 = 1_000_000;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,19 +52,153 @@ struct BackupBundleManifest {
     db_sha256: String,
     db_size: u64,
     blob_count: u64,
+    total_blob_disk_bytes: u64,
 }
 
-/// Staged decrypted `.gcap` v5 archive (DB + re-encrypted CAS blobs) produced outside the global mutex.
+/// Staged `.gcap` v6 archive verified outside the global runtime mutex.
 pub struct StagedGcapImport {
     pub _staging: TempDir,
     pub staged_db: PathBuf,
     pub staged_blobs_root: PathBuf,
-    pub staged_blob_hashes: Vec<String>,
+    pub staged_blob_ids: Vec<String>,
     pub ephemeral_key: LockedKey,
-    pub backup_conf_dek: LockedKey,
+    pub subkeys: GenerationSubkeys,
 }
 
-/// Lightweight check (no full SHA-256 reads) to decide whether an automatic 12-hour snapshot is due.
+// ---------- Snapshot Retained-Blob Manifests (`retained_blobs.gbin`) ----------
+
+fn write_retained_blobs_manifest(
+    conn: &Connection,
+    vmk: &LockedKey,
+    gen_name: &str,
+    dest_path: &Path,
+) -> AppResult<()> {
+    let mut stmt = conn.prepare("SELECT blob_id FROM blobs WHERE state != 'deleting' ORDER BY blob_id ASC")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut raw = Vec::new();
+    for r in rows {
+        let hex = r?;
+        let id_bytes = parse_hex_id_128(&hex)?;
+        raw.extend_from_slice(&id_bytes);
+    }
+    let aad = format!("gapacities:retained_blobs:v2:{gen_name}");
+    let token = security::encrypt_bytes_to_token(vmk.as_bytes(), &raw, aad.as_bytes())?;
+    vault_crypto::atomic_write_file(dest_path, token.as_bytes())
+}
+
+fn read_retained_blobs_manifest(
+    vmk: &LockedKey,
+    gen_name: &str,
+    manifest_path: &Path,
+) -> AppResult<Vec<String>> {
+    let token = fs::read_to_string(manifest_path).map_err(|_| {
+        AppError::Integrity(format!(
+            "Snapshot retained-blob manifest is missing for generation {gen_name}"
+        ))
+    })?;
+    let aad = format!("gapacities:retained_blobs:v2:{gen_name}");
+    let raw = security::decrypt_token_to_bytes(vmk.as_bytes(), token.trim(), aad.as_bytes())?;
+    if !raw.len().is_multiple_of(16) {
+        return Err(AppError::Integrity(
+            "Corrupted retained_blobs.gbin byte length".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(raw.len() / 16);
+    for chunk in raw.chunks_exact(16) {
+        out.push(security::bytes_to_hex(chunk));
+    }
+    Ok(out)
+}
+
+/// Collect the union of all `blob_id`s pinned by non-active snapshot generations in `vault-v2/vaults/`.
+/// Conservative fail-safe: if ANY valid snapshot directory lacks or fails authentication on `retained_blobs.gbin`
+/// (and cannot be read directly), returns `Err` so GC holds rather than risking deleting snapshot-referenced blobs!
+pub fn collect_snapshot_retained_blobs(
+    vault_dir: &Path,
+    active_gen: Option<&str>,
+    vmk: &LockedKey,
+) -> AppResult<HashSet<String>> {
+    let vaults_dir = vault_dir.join(VAULTS_DIR_NAME);
+    if !vaults_dir.is_dir() {
+        return Ok(HashSet::new());
+    }
+    let mut retained = HashSet::new();
+    for entry in fs::read_dir(&vaults_dir)? {
+        let entry = entry?;
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        if name.starts_with(".tmp") || active_gen == Some(name.as_str()) {
+            continue;
+        }
+        if vault_crypto::parse_generation_name(&name).is_none() {
+            continue;
+        }
+        let gen_dir = entry.path();
+        if !gen_dir.join(GEN_DB_FILE).is_file() {
+            continue;
+        }
+        let manifest_path = gen_dir.join(GEN_RETAINED_BLOBS_FILE);
+        if manifest_path.is_file() {
+            for bid in read_retained_blobs_manifest(vmk, &name, &manifest_path)? {
+                retained.insert(bid);
+            }
+        } else {
+            // Prior `live-*` generation without `retained_blobs.gbin`: read directly via wrapped `key.gkey`
+            let key_path = gen_dir.join(GEN_KEY_FILE);
+            let wrapped = fs::read_to_string(&key_path).map_err(|_| {
+                AppError::Integrity(format!("Missing key.gkey in inactive generation {name}"))
+            })?;
+            let gkey = vault_crypto::unwrap_generation_key(vmk, &name, &wrapped)?;
+            let conn = vault_crypto::open_encrypted_connection(
+                &gen_dir.join(GEN_DB_FILE),
+                gkey.as_bytes(),
+                true,
+            )?;
+            let mut stmt = conn.prepare("SELECT blob_id FROM blobs")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                retained.insert(r?);
+            }
+        }
+    }
+    Ok(retained)
+}
+
+/// Remove all non-active snapshot directories in `vault-v2/vaults/` (explicit user space reclamation).
+pub fn purge_all_inactive_snapshots(
+    vault_dir: &Path,
+    active_gen: Option<&str>,
+) -> AppResult<usize> {
+    let vaults_dir = vault_dir.join(VAULTS_DIR_NAME);
+    if !vaults_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for entry in fs::read_dir(&vaults_dir)?.flatten() {
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        if active_gen == Some(name.as_str()) {
+            continue;
+        }
+        if vault_crypto::parse_generation_name(&name).is_some()
+            && fs::remove_dir_all(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+// ---------- Local Encrypted Generation Snapshots ----------
+
 pub fn needs_auto_snapshot(vault_dir: &Path, active_gen: Option<&str>) -> bool {
     let vaults_dir = vault_dir.join(VAULTS_DIR_NAME);
     let Ok(entries) = fs::read_dir(&vaults_dir) else {
@@ -83,8 +228,6 @@ pub fn needs_auto_snapshot(vault_dir: &Path, active_gen: Option<&str>) -> bool {
     }
 }
 
-/// Lightweight directory-name scan to find the most recent non-active snapshot timestamp
-/// without reading or hashing any snapshot files on disk.
 fn latest_snapshot_timestamp(vault_dir: &Path, active_gen: Option<&str>) -> Option<String> {
     let vaults_dir = vault_dir.join(VAULTS_DIR_NAME);
     let entries = fs::read_dir(&vaults_dir).ok()?;
@@ -116,6 +259,7 @@ fn create_snapshot_from_conn(
     active_gen: &str,
     src_conn: &Connection,
     vmk: &LockedKey,
+    subkeys: Option<&GenerationSubkeys>,
     tag: &str,
     exclusive: bool,
 ) -> AppResult<BackupSnapshotInfo> {
@@ -133,15 +277,39 @@ fn create_snapshot_from_conn(
     let staging = TempDir::new_in(&vaults_dir)?;
     let staging_db = staging.path().join(GEN_DB_FILE);
 
-    // Rotate to a brand-new 256-bit key for this immutable snapshot generation
     let snap_key = LockedKey::random();
-    vault_crypto::copy_to_encrypted_file_ex(src_conn, &staging_db, snap_key.as_bytes(), exclusive, true)?;
+    vault_crypto::copy_to_encrypted_file_ex(
+        src_conn,
+        &staging_db,
+        snap_key.as_bytes(),
+        exclusive,
+        true,
+    )?;
+
+    // Generate authenticated `retained_blobs.gbin` from the exact copied snapshot DB!
+    {
+        let snap_ro =
+            vault_crypto::open_encrypted_connection(&staging_db, snap_key.as_bytes(), true)?;
+        write_retained_blobs_manifest(
+            &snap_ro,
+            vmk,
+            &gen_name,
+            &staging.path().join(GEN_RETAINED_BLOBS_FILE),
+        )?;
+    }
 
     let size_bytes = fs::metadata(&staging_db)?.len();
     let sha = security::sha256_file(&staging_db)?;
 
     let wrapped_key = vault_crypto::wrap_generation_key(vmk, &gen_name, &snap_key)?;
     vault_crypto::atomic_write_file(&staging.path().join(GEN_KEY_FILE), wrapped_key.as_bytes())?;
+    if let Some(sub) = subkeys {
+        let wrapped_sub = vault_crypto::wrap_generation_subkeys(vmk, &gen_name, sub)?;
+        vault_crypto::atomic_write_file(
+            &staging.path().join(GEN_SUBKEYS_FILE),
+            wrapped_sub.as_bytes(),
+        )?;
+    }
     vault_crypto::atomic_write_file(&staging.path().join(GEN_SHA_FILE), sha.as_bytes())?;
 
     let final_dir = vaults_dir.join(&gen_name);
@@ -163,33 +331,28 @@ fn create_snapshot_from_conn(
     })
 }
 
-/// Create an encrypted immutable generation snapshot with a freshly rotated 256-bit ChaCha20-Poly1305 key.
-/// Zero plaintext bytes ever touch disk.
 pub fn create_atomic_snapshot(
     db: &Database,
     vmk: &LockedKey,
+    subkeys: Option<&GenerationSubkeys>,
     tag: &str,
 ) -> AppResult<BackupSnapshotInfo> {
-    create_snapshot_from_conn(&db.vault_dir, &db.gen_name, &db.conn, vmk, tag, true)
+    create_snapshot_from_conn(&db.vault_dir, &db.gen_name, &db.conn, vmk, subkeys, tag, true)
 }
 
-/// Create an encrypted snapshot using an independent read-only connection so background
-/// and manual snapshots never block interactive UI database access.
 pub fn create_atomic_snapshot_detached(
     vault_dir: &Path,
     active_gen: &str,
     src_db_path: &Path,
     src_key: &LockedKey,
     vmk: &LockedKey,
+    subkeys: Option<&GenerationSubkeys>,
     tag: &str,
 ) -> AppResult<BackupSnapshotInfo> {
     let src_conn = vault_crypto::open_encrypted_connection(src_db_path, src_key.as_bytes(), true)?;
-    create_snapshot_from_conn(vault_dir, active_gen, &src_conn, vmk, tag, false)
+    create_snapshot_from_conn(vault_dir, active_gen, &src_conn, vmk, subkeys, tag, false)
 }
 
-/// List all non-active encrypted generation snapshots in `vault/vaults/`.
-/// By default (`verify_hashes = false`), reads cached sidecar checksums in O(1) without hashing gigabytes
-/// on every Settings modal open. Single-entry I/O errors (e.g. concurrent prune) are skipped safely.
 pub fn list_snapshots_ex(
     vault_dir: &Path,
     active_gen: Option<&str>,
@@ -319,11 +482,34 @@ fn prune_old_snapshots(vaults_dir: &Path, active_gen: Option<&str>) -> AppResult
     Ok(())
 }
 
+// ---------- Vault Health & Storage Breakdown ----------
+
+fn sum_thumb_cache_bytes(vault_dir: &Path) -> u64 {
+    let root = vault_dir.join(blob_store::THUMBS_DIR_NAME);
+    let Ok(shards) = fs::read_dir(&root) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for s in shards.flatten() {
+        if let Ok(files) = fs::read_dir(s.path()) {
+            for f in files.flatten() {
+                if let Ok(m) = f.metadata()
+                    && m.is_file()
+                {
+                    total = total.saturating_add(m.len());
+                }
+            }
+        }
+    }
+    total
+}
+
 pub fn verify_vault_health_conn(
     conn: &Connection,
     vault_dir: &Path,
     gen_name: &str,
     db_path: &Path,
+    vmk: Option<&LockedKey>,
 ) -> AppResult<VaultHealthReport> {
     let mut integrity_rows = Vec::new();
     {
@@ -348,19 +534,70 @@ pub fn verify_vault_health_conn(
     let db_size_bytes = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
     let mut wal_os = db_path.as_os_str().to_os_string();
     wal_os.push("-wal");
-    let wal_size_bytes = fs::metadata(PathBuf::from(wal_os)).map(|m| m.len()).unwrap_or(0);
-    let media_size_bytes = blob_store::total_blobs_disk_bytes(vault_dir);
+    let wal_size_bytes = fs::metadata(PathBuf::from(wal_os))
+        .map(|m| m.len())
+        .unwrap_or(0);
 
-    let (total_spaces, total_objects, total_blocks, total_links): (i64, i64, i64, i64) = conn
+    let (total_spaces, total_objects, total_blocks, total_links, total_file_assets, active_blob_i64): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = conn
         .prepare_cached(
             "SELECT
                 (SELECT COUNT(*) FROM spaces),
                 (SELECT COUNT(*) FROM objects WHERE deleted_at IS NULL),
                 (SELECT COUNT(*) FROM blocks),
-                (SELECT COUNT(*) FROM object_links)",
+                (SELECT COUNT(*) FROM object_links),
+                (SELECT COUNT(*) FROM file_assets),
+                COALESCE((
+                    SELECT SUM(b.disk_len) FROM blobs b
+                    WHERE b.state = 'ready'
+                      AND EXISTS (SELECT 1 FROM file_assets a WHERE a.blob_id = b.blob_id)
+                ), 0)",
         )?
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        .query_row([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
 
+    let active_blob_bytes = active_blob_i64.max(0) as u64;
+    let mut snapshot_only_blob_bytes = 0u64;
+    if let Some(v) = vmk
+        && let Ok(retained) = collect_snapshot_retained_blobs(vault_dir, Some(gen_name), v)
+        && !retained.is_empty()
+    {
+        let live_blobs: HashSet<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT a.blob_id
+                 FROM file_assets a
+                 JOIN blobs b ON b.blob_id = a.blob_id
+                 WHERE b.state = 'ready'",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.flatten().collect()
+        };
+        for bid in retained {
+            if !live_blobs.contains(&bid)
+                && let Ok(p) = blob_store::gblob_path(vault_dir, &bid)
+                && let Ok(m) = fs::metadata(&p)
+            {
+                snapshot_only_blob_bytes = snapshot_only_blob_bytes.saturating_add(m.len());
+            }
+        }
+    }
+
+    let thumb_cache_bytes = sum_thumb_cache_bytes(vault_dir);
+    let media_size_bytes = active_blob_bytes.saturating_add(snapshot_only_blob_bytes);
     let last_backup_at = latest_snapshot_timestamp(vault_dir, Some(gen_name));
 
     Ok(VaultHealthReport {
@@ -370,6 +607,10 @@ pub fn verify_vault_health_conn(
         db_size_bytes,
         wal_size_bytes,
         media_size_bytes,
+        active_blob_bytes,
+        snapshot_only_blob_bytes,
+        thumb_cache_bytes,
+        total_file_assets,
         total_spaces,
         total_objects,
         total_blocks,
@@ -379,30 +620,30 @@ pub fn verify_vault_health_conn(
     })
 }
 
-pub fn verify_vault_health(db: &Database) -> AppResult<VaultHealthReport> {
-    verify_vault_health_conn(&db.conn, &db.vault_dir, &db.gen_name, &db.db_path)
+pub fn verify_vault_health(db: &Database, vmk: Option<&LockedKey>) -> AppResult<VaultHealthReport> {
+    verify_vault_health_conn(&db.conn, &db.vault_dir, &db.gen_name, &db.db_path, vmk)
 }
 
-/// Run full `PRAGMA integrity_check` & `PRAGMA foreign_key_check` on a detached read-only WAL connection
-/// so vault health diagnostics never block interactive UI reads or writes.
 pub fn verify_vault_health_detached(
     vault_dir: &Path,
     gen_name: &str,
     db_path: &Path,
     gen_key: &LockedKey,
+    vmk: Option<&LockedKey>,
 ) -> AppResult<VaultHealthReport> {
     let conn = vault_crypto::open_encrypted_connection(db_path, gen_key.as_bytes(), true)?;
-    verify_vault_health_conn(&conn, vault_dir, gen_name, db_path)
+    verify_vault_health_conn(&conn, vault_dir, gen_name, db_path, vmk)
 }
 
-/// Restore a verified encrypted snapshot generation into a brand-new `live-*` generation with a freshly
-/// rotated 256-bit key, atomically flipping the `CURRENT` pointer while keeping the previous generation intact.
+// ---------- Snapshot Restore & Live Generation Builder ----------
+
 pub fn restore_snapshot_generation(
     vault_dir: &Path,
     active_db: Option<&Database>,
     vmk: &LockedKey,
+    current_subkeys: &GenerationSubkeys,
     gen_name: &str,
-) -> AppResult<(String, LockedKey)> {
+) -> AppResult<(String, LockedKey, Option<GenerationSubkeys>)> {
     if vault_crypto::parse_generation_name(gen_name).is_none() {
         return Err(AppError::Validation("Invalid snapshot generation name".into()));
     }
@@ -420,7 +661,6 @@ pub fn restore_snapshot_generation(
         return Err(AppError::NotFound("snapshot generation".into()));
     }
 
-    // Verify SHA-256 sidecar if present
     let sha_path = snap_dir.join(GEN_SHA_FILE);
     if sha_path.is_file() {
         let expected = fs::read_to_string(&sha_path)?;
@@ -434,9 +674,17 @@ pub fn restore_snapshot_generation(
 
     let wrapped_snap_key = fs::read_to_string(&snap_key_path)?;
     let snap_key = vault_crypto::unwrap_generation_key(vmk, gen_name, &wrapped_snap_key)?;
+    let snap_subkeys = {
+        let sub_path = snap_dir.join(GEN_SUBKEYS_FILE);
+        if sub_path.is_file() {
+            let tok = fs::read_to_string(&sub_path)?;
+            Some(vault_crypto::unwrap_generation_subkeys(vmk, gen_name, &tok)?)
+        } else {
+            None
+        }
+    };
+    let effective_subkeys = snap_subkeys.as_ref().unwrap_or(current_subkeys);
 
-    // Prior `live-*` generations with an uncheckpointed `-wal` sidecar cannot recover on READ_ONLY handles;
-    // copy into a temporary staging dir and open RW so SQLite recovers WAL safely without mutating the snapshot.
     let mut wal_os = snap_db.as_os_str().to_os_string();
     wal_os.push("-wal");
     let has_wal = PathBuf::from(&wal_os).is_file();
@@ -457,21 +705,37 @@ pub fn restore_snapshot_generation(
     };
     vault_crypto::verify_sqlite_integrity(&src_conn)?;
 
-    // Safety net: snapshot current live DB before switching
-    if let Some(db) = active_db {
-        create_atomic_snapshot(db, vmk, "pre_restore")?;
+    // Verify all `'ready'` blobs referenced in the snapshot still exist on disk before switching!
+    {
+        let mut stmt = src_conn
+            .prepare("SELECT blob_id, byte_len, suite_id FROM blobs WHERE state = 'ready'")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? as u64,
+                r.get::<_, i64>(2)? as u8,
+            ))
+        })?;
+        for row in rows {
+            let (bid, blen, suite) = row?;
+            blob_store::quick_verify_existing_gblob(vault_dir, &bid, blen, suite)?;
+        }
     }
 
-    build_and_activate_live_from_conn(vault_dir, vmk, &src_conn, None)
+    if let Some(db) = active_db {
+        create_atomic_snapshot(db, vmk, Some(current_subkeys), "pre_restore")?;
+    }
+
+    let (new_gen, new_key) =
+        build_and_activate_live_from_conn(vault_dir, vmk, effective_subkeys, &src_conn)?;
+    Ok((new_gen, new_key, snap_subkeys))
 }
 
-/// Build a fresh `live-*` encrypted generation (with a rotated 256-bit key) from a verified
-/// encrypted source SQLite connection, optionally re-keying confidential fields, and atomically switch `CURRENT`.
 pub fn build_and_activate_live_from_conn(
     vault_dir: &Path,
     vmk: &LockedKey,
+    subkeys: &GenerationSubkeys,
     src_conn: &Connection,
-    rekey_conf: Option<(&[u8; 32], &[u8; 32])>,
 ) -> AppResult<(String, LockedKey)> {
     let vaults_dir = vault_dir.join(VAULTS_DIR_NAME);
     fs::create_dir_all(&vaults_dir)?;
@@ -481,27 +745,31 @@ pub fn build_and_activate_live_from_conn(
     let staging = TempDir::new_in(&vaults_dir)?;
     let staging_db = staging.path().join(GEN_DB_FILE);
 
-    // Copy once (skipping duplicate pre-reopen check because we immediately open & verify once below)
     vault_crypto::copy_to_encrypted_file_ex(src_conn, &staging_db, new_key.as_bytes(), true, false)?;
 
-    let media_key = blob_store::derive_media_key(vmk);
     {
-        let mut db = Database::open_encrypted(
+        let db = Database::open_encrypted(
             vault_dir,
             &staging_db,
             new_gen.clone(),
             new_key.clone(),
-            media_key,
+            subkeys.normal_att_root.clone(),
+            subkeys.conf_att_root.clone(),
+            subkeys.logical_vault_id,
+            Arc::new(HlcClock::new("0000000000000000")),
             false,
         )?;
-        if let Some((old_dek, new_dek)) = rekey_conf {
-            crate::db::rekey_confidential_db_conn(&mut db.conn, old_dek, new_dek)?;
-        }
+        // Ensure store identity marker matches or register local `.store_id`
+        let store_id = blob_store::ensure_store_initialized(vault_dir)?;
+        db.conn.execute("DELETE FROM store_registry WHERE kind = 'local_primary'", [])?;
+        db.register_store_id(&store_id)?;
         vault_crypto::verify_sqlite_integrity(&db.conn)?;
     }
 
     let wrapped = vault_crypto::wrap_generation_key(vmk, &new_gen, &new_key)?;
+    let wrapped_sub = vault_crypto::wrap_generation_subkeys(vmk, &new_gen, subkeys)?;
     vault_crypto::atomic_write_file(&staging.path().join(GEN_KEY_FILE), wrapped.as_bytes())?;
+    vault_crypto::atomic_write_file(&staging.path().join(GEN_SUBKEYS_FILE), wrapped_sub.as_bytes())?;
 
     let final_dir = vaults_dir.join(&new_gen);
     let staging_path = staging.keep();
@@ -515,11 +783,23 @@ pub fn build_and_activate_live_from_conn(
     Ok((new_gen, new_key))
 }
 
+// ---------- `.gcap` v6 Portable Encrypted Streaming Backup (`GCAP0006`) ----------
+
+struct ExportBlobRow {
+    blob_id: String,
+    space_id: String,
+    protection: u8,
+    byte_len: u64,
+    disk_len: u64,
+    wrapped_dek: String,
+    key_ver: u32,
+    content_hmac: [u8; 32],
+}
+
 fn export_encrypted_vault_from_conn(
     vault_dir: &Path,
     src_conn: &Connection,
-    media_key: &LockedKey,
-    conf_dek: &[u8; 32],
+    subkeys: &GenerationSubkeys,
     dest_path: &Path,
     passphrase: &str,
     exclusive: bool,
@@ -532,60 +812,141 @@ fn export_encrypted_vault_from_conn(
     let enc_tmp_db = staging.path().join("export_encrypted.db");
     let ephemeral_key = LockedKey::random();
 
-    // Online backup into a ChaCha20-Poly1305 encrypted temp DB (zero plaintext DB temp files!)
+    // 1. Online Backup into temporary ChaCha20-Poly1305 DB
     vault_crypto::copy_to_encrypted_file_ex(
         src_conn,
         &enc_tmp_db,
         ephemeral_key.as_bytes(),
         exclusive,
-        true,
+        false,
     )?;
 
-    // Collect distinct CAS blob hashes referenced by media_assets in this DB snapshot
-    let blob_hashes: Vec<String> = {
-        let mut stmt = src_conn
-            .prepare("SELECT DISTINCT sha256 FROM media_assets ORDER BY sha256 ASC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    // 2. Purge transient staging/GC state & run SQLite `VACUUM` so freelist / deleted page slack is 0!
+    let blobs_to_export: Vec<ExportBlobRow> = {
+        let clean_conn =
+            vault_crypto::open_encrypted_connection(&enc_tmp_db, ephemeral_key.as_bytes(), false)?;
+        clean_conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 1)?;
+        clean_conn.execute_batch(
+            "
+            DELETE FROM gc_candidates;
+            DELETE FROM blobs WHERE state != 'ready';
+            VACUUM;
+            ",
+        )?;
+        clean_conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+        vault_crypto::verify_sqlite_integrity(&clean_conn)?;
+
+        let mut stmt = clean_conn.prepare(
+            "SELECT blob_id, space_id, protection, byte_len, disk_len, wrapped_dek, key_ver, content_hmac
+             FROM blobs
+             WHERE state = 'ready'
+             ORDER BY blob_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? as u8,
+                r.get::<_, i64>(3)? as u64,
+                r.get::<_, i64>(4)? as u64,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)? as u32,
+                r.get::<_, Vec<u8>>(7)?,
+            ))
+        })?;
         let mut out = Vec::new();
-        for r in rows {
-            let h = r?;
-            if blob_store::blob_path(vault_dir, &h)
-                .map(|p| p.is_file())
-                .unwrap_or(false)
-            {
-                out.push(h);
+        for row in rows {
+            let (bid, sid, prot, blen, dlen, wdek, kver, hmac_vec) = row?;
+            if hmac_vec.len() != 32 {
+                return Err(AppError::Integrity(
+                    "Corrupted content_hmac in blobs table".into(),
+                ));
             }
+            let mut hmac = [0u8; 32];
+            hmac.copy_from_slice(&hmac_vec);
+            out.push(ExportBlobRow {
+                blob_id: bid,
+                space_id: sid,
+                protection: prot,
+                byte_len: blen,
+                disk_len: dlen,
+                wrapped_dek: wdek,
+                key_ver: kver,
+                content_hmac: hmac,
+            });
         }
         out
     };
 
+    // Fail closed BEFORE creating destination file if any referenced blob is missing or wrong size!
+    let mut total_blob_disk_bytes = 0u64;
+    for b in &blobs_to_export {
+        let exp_disk = blob_store::expected_disk_len(b.byte_len)?;
+        if b.disk_len != exp_disk {
+            return Err(AppError::Integrity(format!(
+                "Blob {} recorded disk_len mismatch",
+                b.blob_id
+            )));
+        }
+        let p = blob_store::gblob_path(vault_dir, &b.blob_id)?;
+        let actual_len = fs::metadata(&p)
+            .map_err(|_| {
+                AppError::Integrity(format!(
+                    "バックアップ対象の添付ファイル（{}）が見つかりません。",
+                    b.blob_id
+                ))
+            })?
+            .len();
+        if actual_len != b.disk_len {
+            return Err(AppError::Integrity(format!(
+                "添付ファイル（{}）のサイズが破損しています。",
+                b.blob_id
+            )));
+        }
+        total_blob_disk_bytes = total_blob_disk_bytes.saturating_add(b.disk_len);
+    }
+
     let db_len = fs::metadata(&enc_tmp_db)?.len();
     let db_sha256 = security::sha256_file(&enc_tmp_db)?;
 
-    let manifest = BackupBundleManifest {
-        version: 5,
-        created_at: crate::db::now_iso(),
-        db_sha256,
-        db_size: db_len,
-        blob_count: blob_hashes.len() as u64,
-    };
-    let manifest_bytes = serde_json::to_vec(&manifest)?;
-
-    // Stream directly into a temp file beside `dest_path` using constant ~1 MiB AEAD chunks (zero RAM spike!)
     let dest_parent = match dest_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    fs::create_dir_all(dest_parent)?;
+    win_fs::check_volume_free_space(
+        dest_parent,
+        db_len.saturating_add(total_blob_disk_bytes),
+        128 * 1024 * 1024,
+    )?;
+
+    let manifest = BackupBundleManifest {
+        version: GCAP_MANIFEST_VERSION,
+        created_at: crate::db::now_iso(),
+        db_sha256: db_sha256.clone(),
+        db_size: db_len,
+        blob_count: blobs_to_export.len() as u64,
+        total_blob_disk_bytes,
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest)?;
+
     let tmp_out = NamedTempFile::new_in(dest_parent)?;
     let buffered_out = BufWriter::with_capacity(256 * 1024, tmp_out);
     let mut writer = security::GcapStreamWriter::new(buffered_out, passphrase)?;
 
+    // Write subkey header block
+    writer.write_all_encrypted(&subkeys.logical_vault_id)?;
     writer.write_all_encrypted(ephemeral_key.as_bytes())?;
-    writer.write_all_encrypted(conf_dek)?;
+    writer.write_all_encrypted(subkeys.conf_dek.as_bytes())?;
+    writer.write_all_encrypted(subkeys.normal_att_root.as_bytes())?;
+    writer.write_all_encrypted(subkeys.conf_att_root.as_bytes())?;
+
     writer.write_all_encrypted(&(manifest_bytes.len() as u32).to_be_bytes())?;
     writer.write_all_encrypted(&manifest_bytes)?;
     writer.write_all_encrypted(&db_len.to_be_bytes())?;
+
+    let mut bundle_hasher = Sha256::new();
+    bundle_hasher.update(&manifest_bytes);
+    bundle_hasher.update(db_sha256.as_bytes());
 
     {
         let mut db_file = File::open(&enc_tmp_db)?;
@@ -600,13 +961,61 @@ fn export_encrypted_vault_from_conn(
     }
     drop(staging);
 
-    // Stream every referenced encrypted CAS blob into the authenticated `.gcap` v5 stream
-    for sha in &blob_hashes {
-        let plain = blob_store::read_decrypted_blob(vault_dir, media_key, sha)?;
-        writer.write_all_encrypted(sha.as_bytes())?;
-        writer.write_all_encrypted(&(plain.len() as u64).to_be_bytes())?;
-        writer.write_all_encrypted(&plain)?;
+    let blobs_root = vault_dir.join(blob_store::BLOBS_DIR_NAME);
+    let mut io_buf = [0u8; 64 * 1024];
+
+    // Authenticate every `.gblob` chunk & content_hmac AND stream verified `.gblob` ciphertext without re-encrypting!
+    for b in &blobs_to_export {
+        let root_key = if b.protection == 1 {
+            &subkeys.conf_att_root
+        } else {
+            &subkeys.normal_att_root
+        };
+        let domain = DomainAttachmentKeys::derive(
+            root_key,
+            &subkeys.logical_vault_id,
+            &b.space_id,
+            b.protection,
+        );
+        let dek = domain.unwrap_dek(&b.blob_id, b.key_ver, &b.wrapped_dek)?;
+        blob_store::stream_decrypt_verified_blob(
+            vault_dir,
+            &domain,
+            &b.blob_id,
+            &dek,
+            b.byte_len,
+            &b.content_hmac,
+            None,
+            std::io::sink(),
+        )?;
+
+        writer.write_all_encrypted(b.blob_id.as_bytes())?;
+        writer.write_all_encrypted(&b.disk_len.to_be_bytes())?;
+
+        let gpath = blob_store::gblob_path(vault_dir, &b.blob_id)?;
+        let mut gfile = win_fs::open_internal_file_verified(&blobs_root, &gpath)?;
+        let mut blob_sha = Sha256::new();
+        let mut copied = 0u64;
+        loop {
+            let n = gfile.read(&mut io_buf)?;
+            if n == 0 {
+                break;
+            }
+            blob_sha.update(&io_buf[..n]);
+            writer.write_all_encrypted(&io_buf[..n])?;
+            copied += n as u64;
+        }
+        if copied != b.disk_len {
+            return Err(AppError::Integrity(
+                "Blob file size changed during backup export".into(),
+            ));
+        }
+        bundle_hasher.update(b.blob_id.as_bytes());
+        bundle_hasher.update(blob_sha.finalize());
     }
+
+    let trailing_digest: [u8; 32] = bundle_hasher.finalize().into();
+    writer.write_all_encrypted(&trailing_digest)?;
 
     let (mut buffered_out, total_written) = writer.finish()?;
     buffered_out.flush()?;
@@ -620,66 +1029,65 @@ fn export_encrypted_vault_from_conn(
     Ok(total_written)
 }
 
-/// Export an encrypted portable `.gcap` v5 streaming bundle (`GCAP0005`: chunked Argon2id + AES-256-GCM
-/// wrapping ChaCha20 DB + ephemeral DB key + `conf_dek` + all external CAS media blobs).
 pub fn export_encrypted_vault(
     db: &Database,
     conf_dek: &[u8; 32],
     dest_path: &Path,
     passphrase: &str,
 ) -> AppResult<u64> {
+    let subkeys = GenerationSubkeys {
+        logical_vault_id: db.logical_vault_id,
+        conf_dek: LockedKey::from_slice(conf_dek)?,
+        normal_att_root: db.normal_att_root.clone(),
+        conf_att_root: db.conf_att_root.clone(),
+    };
     export_encrypted_vault_from_conn(
         &db.vault_dir,
         &db.conn,
-        &db.media_key,
-        conf_dek,
+        &subkeys,
         dest_path,
         passphrase,
         true,
     )
 }
 
-/// Detached `.gcap` v5 streaming export running completely outside the global runtime mutex.
 pub fn export_encrypted_vault_detached(
     vault_dir: &Path,
     src_db_path: &Path,
     src_key: &LockedKey,
-    media_key: &LockedKey,
-    conf_dek: &LockedKey,
+    subkeys: &GenerationSubkeys,
     dest_path: &Path,
     passphrase: &str,
 ) -> AppResult<u64> {
     let src_conn = vault_crypto::open_encrypted_connection(src_db_path, src_key.as_bytes(), true)?;
-    export_encrypted_vault_from_conn(
-        vault_dir,
-        &src_conn,
-        media_key,
-        conf_dek.as_bytes(),
-        dest_path,
-        passphrase,
-        false,
-    )
+    export_encrypted_vault_from_conn(vault_dir, &src_conn, subkeys, dest_path, passphrase, false)
 }
 
-/// Stage, stream-decrypt, re-encrypt blobs under `target_media_key`, and integrity-verify a `.gcap` v5 archive
-/// completely outside the global runtime mutex (constant ~2 MiB peak RAM).
 pub fn stage_decrypted_gcap(
     vault_dir: &Path,
-    target_media_key: &LockedKey,
     src_path: &Path,
     passphrase: &str,
 ) -> AppResult<StagedGcapImport> {
     vault_crypto::validate_local_disk_path(src_path)?;
     let file = File::open(src_path)?;
-    let mut reader = security::GcapStreamReader::new(BufReader::with_capacity(256 * 1024, file), passphrase)?;
+    let mut reader =
+        security::GcapStreamReader::new(BufReader::with_capacity(256 * 1024, file), passphrase)?;
+
+    let mut logical_vault_id = [0u8; 16];
+    reader.read_exact_decrypted(&mut logical_vault_id)?;
 
     let mut key_buf = Zeroizing::new([0u8; 32]);
     reader.read_exact_decrypted(&mut *key_buf)?;
     let ephemeral_key = LockedKey::from_slice(&*key_buf)?;
 
-    let mut conf_buf = Zeroizing::new([0u8; 32]);
-    reader.read_exact_decrypted(&mut *conf_buf)?;
-    let backup_conf_dek = LockedKey::from_slice(&*conf_buf)?;
+    reader.read_exact_decrypted(&mut *key_buf)?;
+    let backup_conf_dek = LockedKey::from_slice(&*key_buf)?;
+
+    reader.read_exact_decrypted(&mut *key_buf)?;
+    let backup_normal_att_root = LockedKey::from_slice(&*key_buf)?;
+
+    reader.read_exact_decrypted(&mut *key_buf)?;
+    let backup_conf_att_root = LockedKey::from_slice(&*key_buf)?;
 
     let mut mlen_buf = [0u8; 4];
     reader.read_exact_decrypted(&mut mlen_buf)?;
@@ -691,22 +1099,42 @@ pub fn stage_decrypted_gcap(
     reader.read_exact_decrypted(&mut manifest_bytes)?;
     let manifest: BackupBundleManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| AppError::Integrity(format!("Invalid backup manifest JSON: {e}")))?;
-    if manifest.version != 5 {
+    if manifest.version != GCAP_MANIFEST_VERSION {
         return Err(AppError::Integrity(format!(
-            "Unsupported backup manifest version: {}",
-            manifest.version
+            "Unsupported backup manifest version: {} (expected v{})",
+            manifest.version, GCAP_MANIFEST_VERSION
         )));
     }
-    if manifest.blob_count > MAX_BACKUP_BLOBS {
-        return Err(AppError::Integrity("Backup blob count exceeds safety limit".into()));
+    if manifest.db_size > MAX_GCAP_DB_BYTES {
+        return Err(AppError::Integrity(
+            "Backup DB exceeds 16 GiB safety cap".into(),
+        ));
     }
+    if manifest.blob_count > MAX_GCAP_BLOBS {
+        return Err(AppError::Integrity(
+            "Backup blob count exceeds 1,000,000 safety cap".into(),
+        ));
+    }
+
+    win_fs::check_volume_free_space(
+        vault_dir,
+        manifest
+            .db_size
+            .saturating_add(manifest.total_blob_disk_bytes),
+        512 * 1024 * 1024,
+    )?;
 
     let mut dlen_buf = [0u8; 8];
     reader.read_exact_decrypted(&mut dlen_buf)?;
     let db_len = u64::from_be_bytes(dlen_buf);
     if db_len != manifest.db_size {
-        return Err(AppError::Integrity("Backup DB size mismatch with manifest".into()));
+        return Err(AppError::Integrity(
+            "Backup DB size mismatch with manifest".into(),
+        ));
     }
+
+    let mut bundle_hasher = Sha256::new();
+    bundle_hasher.update(&manifest_bytes);
 
     let staging = TempDir::new_in(vault_dir)?;
     let staged_db = staging.path().join("import_vault.db");
@@ -727,77 +1155,192 @@ pub fn stage_decrypted_gcap(
         if !actual_sha.eq_ignore_ascii_case(&manifest.db_sha256) {
             return Err(AppError::Integrity("Backup DB SHA-256 mismatch".into()));
         }
+        bundle_hasher.update(actual_sha.as_bytes());
     }
 
-    // Stream & verify every bundled CAS blob, re-encrypting immediately under target vault's media_key
     let staged_blobs_root = staging.path().to_path_buf();
-    let mut staged_blob_hashes = Vec::with_capacity(manifest.blob_count.min(4096) as usize);
+    let _ = blob_store::ensure_store_initialized(&staged_blobs_root)?;
+    let max_single_gblob_disk = blob_store::expected_disk_len(blob_store::MAX_BLOB_BYTES)?;
+
+    let mut staged_blob_ids = Vec::with_capacity(manifest.blob_count.min(4096) as usize);
+    let mut seen_ids = HashSet::with_capacity(manifest.blob_count.min(4096) as usize);
+    let mut io_buf = [0u8; 64 * 1024];
+
     for _ in 0..manifest.blob_count {
-        let mut sha_bytes = [0u8; 64];
-        reader.read_exact_decrypted(&mut sha_bytes)?;
-        let sha_str = std::str::from_utf8(&sha_bytes)
-            .map_err(|_| AppError::Integrity("Invalid UTF-8 in backup blob digest".into()))?
+        let mut id_ascii = [0u8; 32];
+        reader.read_exact_decrypted(&mut id_ascii)?;
+        let blob_id_hex = std::str::from_utf8(&id_ascii)
+            .map_err(|_| AppError::Integrity("Invalid UTF-8 in backup blob_id".into()))?
             .to_string();
-        blob_store::validate_sha256_hex(&sha_str)?;
+        let _ = parse_hex_id_128(&blob_id_hex)?;
+        if !seen_ids.insert(blob_id_hex.clone()) {
+            return Err(AppError::Integrity(
+                "Duplicate blob_id in .gcap v6 archive".into(),
+            ));
+        }
 
         let mut blen_buf = [0u8; 8];
         reader.read_exact_decrypted(&mut blen_buf)?;
-        let blob_len = usize::try_from(u64::from_be_bytes(blen_buf))
-            .map_err(|_| AppError::Integrity("Backup blob size overflow".into()))?;
-        if blob_len > security::MAX_MEDIA_BYTES {
-            return Err(AppError::Integrity("Backup blob exceeds maximum media size".into()));
+        let disk_len = u64::from_be_bytes(blen_buf);
+        if disk_len < (blob_store::GCBLOB_HEADER_LEN + blob_store::AEAD_TAG_BYTES) as u64
+            || disk_len > max_single_gblob_disk
+        {
+            return Err(AppError::Integrity(
+                "Backup blob disk_len out of valid GCBLOB02 bounds".into(),
+            ));
         }
-        let mut plain = vec![0u8; blob_len];
-        if blob_len > 0 {
-            reader.read_exact_decrypted(&mut plain)?;
+
+        let dest_gblob = blob_store::gblob_path(&staged_blobs_root, &blob_id_hex)?;
+        let stg_dir = staged_blobs_root.join(blob_store::STAGING_DIR_NAME);
+        let (mut stg_file, stg_path) = win_fs::create_exclusive_staging_file(&stg_dir, ".imp")?;
+        let mut blob_sha = Sha256::new();
+        let mut rem = disk_len;
+        while rem > 0 {
+            let take = (rem as usize).min(io_buf.len());
+            if let Err(e) = reader.read_exact_decrypted(&mut io_buf[..take]) {
+                drop(stg_file);
+                let _ = fs::remove_file(&stg_path);
+                return Err(e);
+            }
+            blob_sha.update(&io_buf[..take]);
+            stg_file.write_all(&io_buf[..take])?;
+            rem -= take as u64;
         }
-        if security::sha256_hex(&plain) != sha_str {
-            return Err(AppError::Integrity("Backup media blob SHA-256 mismatch".into()));
+        let published = win_fs::atomic_publish_no_overwrite(&stg_file, &dest_gblob)?;
+        drop(stg_file);
+        if !published {
+            let _ = fs::remove_file(&stg_path);
+            return Err(AppError::Integrity("Staged blob collision".into()));
         }
-        blob_store::write_encrypted_blob(&staged_blobs_root, target_media_key, &sha_str, &plain)?;
-        staged_blob_hashes.push(sha_str);
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Some(p) = dest_gblob.parent() {
+                fs::create_dir_all(p)?;
+            }
+            fs::rename(&stg_path, &dest_gblob)?;
+        }
+
+        bundle_hasher.update(blob_id_hex.as_bytes());
+        bundle_hasher.update(blob_sha.finalize());
+        staged_blob_ids.push(blob_id_hex);
     }
 
-    // Confirm exact authenticated EOF (rejects trailing garbage or truncated stream)
+    let mut expected_digest = [0u8; 32];
+    reader.read_exact_decrypted(&mut expected_digest)?;
+    let actual_digest: [u8; 32] = bundle_hasher.finalize().into();
+    if actual_digest != expected_digest {
+        return Err(AppError::Integrity(
+            "Backup bundle trailing digest mismatch".into(),
+        ));
+    }
     reader.finish_eof()?;
 
-    // Verify integrity of the decrypted DB before touching the active vault runtime
+    // Verify DB schema, structural integrity, FKs, and exact 1:1 set equality + DEK unwrap + GCBLOB02 auth!
     {
         let src_conn =
             vault_crypto::open_encrypted_connection(&staged_db, ephemeral_key.as_bytes(), true)?;
+        let uver: i64 = src_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if uver != crate::db::CURRENT_SCHEMA_VERSION {
+            return Err(AppError::Integrity(format!(
+                "Unsupported backup DB schema version: {uver}"
+            )));
+        }
         vault_crypto::verify_sqlite_integrity(&src_conn)?;
+
+        let mut db_blob_set = HashSet::with_capacity(staged_blob_ids.len());
+        let mut stmt = src_conn.prepare(
+            "SELECT blob_id, space_id, protection, byte_len, disk_len, suite_id, wrapped_dek, key_ver, content_hmac
+             FROM blobs
+             WHERE state = 'ready'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? as u8,
+                r.get::<_, i64>(3)? as u64,
+                r.get::<_, i64>(4)? as u64,
+                r.get::<_, i64>(5)? as u8,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)? as u32,
+                r.get::<_, Vec<u8>>(8)?,
+            ))
+        })?;
+        for row in rows {
+            let (bid, sid, prot, blen, dlen, suite, wdek, kver, hmac_vec) = row?;
+            if !seen_ids.contains(&bid) || hmac_vec.len() != 32 {
+                return Err(AppError::Integrity(format!(
+                    "Archive is missing blob {bid} referenced by database"
+                )));
+            }
+            if dlen != blob_store::expected_disk_len(blen)? {
+                return Err(AppError::Integrity("DB blob disk_len mismatch".into()));
+            }
+            let root = if prot == 1 {
+                &backup_conf_att_root
+            } else {
+                &backup_normal_att_root
+            };
+            let dom = DomainAttachmentKeys::derive(root, &logical_vault_id, &sid, prot);
+            let dek = dom.unwrap_dek(&bid, kver, &wdek)?;
+            let mut hmac = [0u8; 32];
+            hmac.copy_from_slice(&hmac_vec);
+            blob_store::quick_verify_existing_gblob(&staged_blobs_root, &bid, blen, suite)?;
+            blob_store::stream_decrypt_verified_blob(
+                &staged_blobs_root,
+                &dom,
+                &bid,
+                &dek,
+                blen,
+                &hmac,
+                None,
+                std::io::sink(),
+            )?;
+            db_blob_set.insert(bid);
+        }
+        if db_blob_set.len() != seen_ids.len() {
+            return Err(AppError::Integrity(
+                "Archive contains unreferenced orphan blobs not present in DB".into(),
+            ));
+        }
     }
 
     Ok(StagedGcapImport {
         _staging: staging,
         staged_db,
         staged_blobs_root,
-        staged_blob_hashes,
+        staged_blob_ids,
         ephemeral_key,
-        backup_conf_dek,
+        subkeys: GenerationSubkeys {
+            logical_vault_id,
+            conf_dek: backup_conf_dek,
+            normal_att_root: backup_normal_att_root,
+            conf_att_root: backup_conf_att_root,
+        },
     })
 }
 
-/// Activate a pre-staged `.gcap` v5 backup: installs re-encrypted CAS blobs idempotently,
-/// builds a fresh `live-*` generation, re-keys confidential rows, and flips `CURRENT` atomically.
 pub fn activate_staged_gcap(
     vault_dir: &Path,
     active_db: Option<&Database>,
     vmk: &LockedKey,
-    target_conf_dek: Option<&[u8; 32]>,
+    current_subkeys: Option<&GenerationSubkeys>,
     staged: StagedGcapImport,
-) -> AppResult<(String, LockedKey, LockedKey)> {
-    let src_conn =
-        vault_crypto::open_encrypted_connection(&staged.staged_db, staged.ephemeral_key.as_bytes(), true)?;
+) -> AppResult<(String, LockedKey, GenerationSubkeys)> {
+    let src_conn = vault_crypto::open_encrypted_connection(
+        &staged.staged_db,
+        staged.ephemeral_key.as_bytes(),
+        true,
+    )?;
 
     if let Some(db) = active_db {
-        create_atomic_snapshot(db, vmk, "pre_import")?;
+        create_atomic_snapshot(db, vmk, current_subkeys, "pre_import")?;
     }
 
-    // Install staged encrypted CAS blobs into `vault/blobs/` before activating the new DB generation
-    for sha in &staged.staged_blob_hashes {
-        let src_blob = blob_store::blob_path(&staged.staged_blobs_root, sha)?;
-        let dst_blob = blob_store::blob_path(vault_dir, sha)?;
+    let _ = blob_store::ensure_store_initialized(vault_dir)?;
+    for bid in &staged.staged_blob_ids {
+        let src_blob = blob_store::gblob_path(&staged.staged_blobs_root, bid)?;
+        let dst_blob = blob_store::gblob_path(vault_dir, bid)?;
         if dst_blob.is_file() {
             continue;
         }
@@ -810,48 +1353,42 @@ pub fn activate_staged_gcap(
         }
     }
 
-    let rekey_pair = target_conf_dek
-        .filter(|target| *target != staged.backup_conf_dek.as_bytes())
-        .map(|target| (staged.backup_conf_dek.as_bytes(), target));
-
     let (new_gen, new_key) =
-        build_and_activate_live_from_conn(vault_dir, vmk, &src_conn, rekey_pair)?;
-
-    let effective_conf = match target_conf_dek {
-        Some(target) => LockedKey::from_slice(target)?,
-        None => staged.backup_conf_dek,
-    };
-    Ok((new_gen, new_key, effective_conf))
+        build_and_activate_live_from_conn(vault_dir, vmk, &staged.subkeys, &src_conn)?;
+    Ok((new_gen, new_key, staged.subkeys))
 }
 
-/// Convenience helper for synchronous `.gcap` v5 import (used by tests and CLI paths).
 pub fn import_encrypted_vault_to_generation(
     vault_dir: &Path,
     active_db: Option<&Database>,
     vmk: &LockedKey,
-    target_conf_dek: Option<&[u8; 32]>,
+    current_subkeys: Option<&GenerationSubkeys>,
     src_path: &Path,
     passphrase: &str,
-) -> AppResult<(String, LockedKey, LockedKey)> {
-    let target_media_key = blob_store::derive_media_key(vmk);
-    let staged = stage_decrypted_gcap(vault_dir, &target_media_key, src_path, passphrase)?;
-    activate_staged_gcap(vault_dir, active_db, vmk, target_conf_dek, staged)
+) -> AppResult<(String, LockedKey, GenerationSubkeys)> {
+    let staged = stage_decrypted_gcap(vault_dir, src_path, passphrase)?;
+    activate_staged_gcap(vault_dir, active_db, vmk, current_subkeys, staged)
 }
 
-/// Export ALL active objects in a space to Markdown + local media assets + complete `space_export.json`.
-/// Paginates through the entire space (no 2,000-object truncation!).
+// ---------- Markdown + JSON Space Export & Import (v2) ----------
+
 pub fn export_markdown_bundle(
     db: &Database,
     space_id: &str,
     dest_dir: &Path,
     dek: Option<&[u8; 32]>,
+    include_attachments: bool,
 ) -> AppResult<usize> {
     vault_crypto::validate_local_disk_path(dest_dir)?;
     vault_crypto::reject_path_inside_vault(dest_dir, &db.vault_dir)?;
     fs::create_dir_all(dest_dir)?;
-    let export_media_dir = dest_dir.join("media");
+    let export_att_dir = dest_dir.join("attachments");
+    let supports_ads = if include_attachments {
+        win_fs::volume_supports_named_streams(dest_dir).unwrap_or(false)
+    } else {
+        false
+    };
 
-    // Fetch ALL objects across pages (500 per page) so large vaults are never truncated
     let mut all_objects = Vec::new();
     let page_size = 500i64;
     let mut offset = 0i64;
@@ -884,52 +1421,68 @@ pub fn export_markdown_bundle(
     let object_types = db.list_object_types(space_id)?;
     let tags = db.list_tags(space_id)?;
     let collections = db.list_collections(space_id)?;
-    let tag_map: HashMap<String, String> = tags.iter().map(|t| (t.id.clone(), t.name.clone())).collect();
+    let tag_map: HashMap<String, String> =
+        tags.iter().map(|t| (t.id.clone(), t.name.clone())).collect();
     let col_map: HashMap<String, String> = collections
         .iter()
         .map(|c| (c.id.clone(), c.name.clone()))
         .collect();
 
-    // Load media lookup table (media_id -> (filename, export_rel_name))
-    let mut media_lookup: HashMap<String, (String, String)> = HashMap::new();
-    {
-        let mut stmt = db
-            .conn
-            .prepare("SELECT id, filename, sha256, mime_type FROM media_assets WHERE space_id = ?1")?;
-        let rows = stmt.query_map(params![space_id], |r| {
-            let id: String = r.get(0)?;
-            let filename: String = r.get(1)?;
-            let sha256: String = r.get(2)?;
-            let mime: String = r.get(3)?;
-            let ext = match mime.as_str() {
-                "image/png" => "png",
-                "image/jpeg" => "jpg",
-                "image/gif" => "gif",
-                "image/webp" => "webp",
-                _ => "bin",
-            };
-            Ok((id, filename, format!("{sha256}.{ext}")))
-        })?;
-        for r in rows.flatten() {
-            media_lookup.insert(r.0, (r.1, r.2));
-        }
-    }
-
-    let mut copied_media: HashSet<String> = HashSet::new();
-    let mut ensure_media_copied = |media_id: &str| -> AppResult<Option<(String, String)>> {
-        let Some((orig_name, rel_path)) = media_lookup.get(media_id) else {
+    let mut copied_assets: HashMap<String, (String, String)> = HashMap::new();
+    let mut export_single_asset = |asset_id: &str| -> AppResult<Option<(String, Option<String>)>> {
+        let Ok(access) =
+            db.load_authorized_blob_by_asset_id(asset_id, space_id, dek.is_some(), true)
+        else {
             return Ok(None);
         };
-        let Ok(safe_rel) = security::validate_safe_filename(rel_path) else {
-            return Ok(None);
-        };
-        if !copied_media.contains(&safe_rel) {
-            let (_, _, _, _, bytes) = db.load_image_bytes(media_id)?;
-            fs::create_dir_all(&export_media_dir)?;
-            fs::write(export_media_dir.join(&safe_rel), bytes)?;
-            copied_media.insert(safe_rel.clone());
+        if !include_attachments {
+            return Ok(Some((access.summary.display_name, None)));
         }
-        Ok(Some((orig_name.clone(), safe_rel)))
+        if let Some((orig_name, rel)) = copied_assets.get(asset_id) {
+            return Ok(Some((orig_name.clone(), Some(rel.clone()))));
+        }
+        fs::create_dir_all(&export_att_dir)?;
+        let short_aid: String = asset_id.chars().take(8).collect();
+        let safe_disp = sanitize_filename_keep_ext(&access.summary.display_name);
+        let rel_name = format!("{short_aid}_{safe_disp}");
+        let out_path = export_att_dir.join(&rel_name);
+        if !out_path.exists() {
+            let (mut stg_file, stg_path) =
+                win_fs::create_exclusive_staging_file(&export_att_dir, ".part")?;
+            if let Err(e) = blob_store::stream_decrypt_verified_blob(
+                &db.vault_dir,
+                &access.domain,
+                &access.blob_id_hex,
+                &access.dek,
+                access.byte_len,
+                &access.content_hmac,
+                None,
+                &mut stg_file,
+            ) {
+                drop(stg_file);
+                let _ = fs::remove_file(&stg_path);
+                return Err(e);
+            }
+            let zone = OriginZone::from_i64(access.summary.origin_zone);
+            if zone.requires_motw() && supports_ads {
+                let _ = win_fs::write_and_verify_motw(&stg_path, zone);
+            }
+            let ok = win_fs::atomic_publish_no_overwrite(&stg_file, &out_path)?;
+            drop(stg_file);
+            if !ok {
+                let _ = fs::remove_file(&stg_path);
+            } else {
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = fs::rename(&stg_path, &out_path);
+                }
+            }
+        }
+        copied_assets.insert(
+            asset_id.to_string(),
+            (access.summary.display_name.clone(), rel_name.clone()),
+        );
+        Ok(Some((access.summary.display_name, Some(rel_name))))
     };
 
     let mut exported = 0usize;
@@ -941,14 +1494,38 @@ pub fn export_markdown_bundle(
         .collect();
 
     for obj in &all_objects {
+        // Skip locked confidential placeholders if DEK is unavailable
+        if obj.is_confidential && dek.is_none() {
+            continue;
+        }
         let type_dir = dest_dir.join(sanitize_path_segment(&obj.type_name));
         if created_type_dirs.insert(type_dir.clone()) {
             fs::create_dir_all(&type_dir)?;
         }
 
         let blocks = db.load_blocks(&obj.id, dek)?;
-        let cover_rel = if let Some(ref cover_id) = obj.cover_media_id {
-            ensure_media_copied(cover_id)?.map(|(_name, rel)| rel)
+        let mut media_refs: HashMap<String, String> = HashMap::new();
+
+        let cover_info = if let Some(ref cover_id) = obj.cover_media_id {
+            let res = export_single_asset(cover_id)?;
+            if let Some((_, Some(ref rel))) = res {
+                media_refs.insert(cover_id.clone(), rel.clone());
+            }
+            res
+        } else {
+            None
+        };
+
+        let primary_file_info = if let Some(pid) = obj
+            .properties
+            .get("primaryAssetId")
+            .and_then(|v| v.as_str())
+        {
+            let res = export_single_asset(pid)?;
+            if let Some((_, Some(ref rel))) = res {
+                media_refs.insert(pid.to_string(), rel.clone());
+            }
+            res
         } else {
             None
         };
@@ -992,8 +1569,8 @@ pub fn export_markdown_bundle(
                 .collect();
             md.push_str(&format!("collections: [{}]\n", quoted.join(", ")));
         }
-        if let Some(ref rel) = cover_rel {
-            md.push_str(&format!("cover_media: \"media/{rel}\"\n"));
+        if let Some((_, Some(ref rel))) = cover_info {
+            md.push_str(&format!("cover_media: \"attachments/{rel}\"\n"));
         }
         if let Some(prop_map) = obj.properties.as_object() {
             let non_empty: Vec<(&String, &Value)> = prop_map
@@ -1003,7 +1580,10 @@ pub fn export_markdown_bundle(
             if !non_empty.is_empty() {
                 md.push_str("properties:\n");
                 for (k, v) in non_empty {
-                    md.push_str(&format!("  {k}: {}\n", serde_json::to_string(v).unwrap_or_default()));
+                    md.push_str(&format!(
+                        "  {k}: {}\n",
+                        serde_json::to_string(v).unwrap_or_default()
+                    ));
                 }
             }
         }
@@ -1014,8 +1594,19 @@ pub fn export_markdown_bundle(
         if !obj.subtitle.is_empty() {
             md.push_str(&format!("> {}\n\n", obj.subtitle));
         }
-        if let Some(ref rel) = cover_rel {
-            md.push_str(&format!("![cover](../media/{rel})\n\n"));
+        if let Some((ref orig_name, ref rel_opt)) = cover_info {
+            if let Some(rel) = rel_opt {
+                md.push_str(&format!("![cover](../attachments/{rel})\n\n"));
+            } else {
+                md.push_str(&format!("> 🖼 Cover reference: `{orig_name}`\n\n"));
+            }
+        }
+        if let Some((ref orig_name, ref rel_opt)) = primary_file_info {
+            if let Some(rel) = rel_opt {
+                md.push_str(&format!("📎 Primary File: [{orig_name}](../attachments/{rel})\n\n"));
+            } else {
+                md.push_str(&format!("> 📎 Primary File reference: `{orig_name}`\n\n"));
+            }
         }
 
         for b in &blocks {
@@ -1052,9 +1643,14 @@ pub fn export_markdown_bundle(
                     }
                     md.push_str("\n</details>\n\n");
                 }
-                "image" => {
-                    if let Some(mid) = b.props.get("mediaId").and_then(|v| v.as_str())
-                        && let Some((orig_name, rel)) = ensure_media_copied(mid)?
+                "image" | "attachment" => {
+                    let aid_opt = b
+                        .props
+                        .get("assetId")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| b.props.get("mediaId").and_then(|v| v.as_str()));
+                    if let Some(aid) = aid_opt
+                        && let Some((orig_name, rel_opt)) = export_single_asset(aid)?
                     {
                         let cap = b
                             .props
@@ -1062,7 +1658,16 @@ pub fn export_markdown_bundle(
                             .and_then(|v| v.as_str())
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or(&orig_name);
-                        md.push_str(&format!("![{cap}](../media/{rel})\n\n"));
+                        if let Some(rel) = rel_opt {
+                            media_refs.insert(aid.to_string(), rel.clone());
+                            if b.block_type == "image" {
+                                md.push_str(&format!("![{cap}](../attachments/{rel})\n\n"));
+                            } else {
+                                md.push_str(&format!("📎 [{cap}](../attachments/{rel})\n\n"));
+                            }
+                        } else {
+                            md.push_str(&format!("> 📎 Attachment reference: `{orig_name}`\n\n"));
+                        }
                     }
                 }
                 "object_ref" => {
@@ -1089,22 +1694,7 @@ pub fn export_markdown_bundle(
             .rev()
             .collect();
         let fname = format!("{}_{}.md", sanitize_path_segment(&obj.title), short_id);
-        let out_path = type_dir.join(fname);
-        fs::write(out_path, md)?;
-
-        let mut media_refs: HashMap<String, String> = HashMap::new();
-        if let Some(ref cid) = obj.cover_media_id
-            && let Some((_, rel)) = media_lookup.get(cid)
-        {
-            media_refs.insert(cid.clone(), rel.clone());
-        }
-        for b in &blocks {
-            if let Some(mid) = b.props.get("mediaId").and_then(|v| v.as_str())
-                && let Some((_, rel)) = media_lookup.get(mid)
-            {
-                media_refs.insert(mid.to_string(), rel.clone());
-            }
-        }
+        fs::write(type_dir.join(fname), md)?;
 
         json_objects.push(json!({
             "object": obj,
@@ -1116,15 +1706,14 @@ pub fn export_markdown_bundle(
         exported += 1;
     }
 
-    // Stream structured JSON v2 manifest directly to disk via BufWriter (no huge in-memory String)
     let manifest_path = dest_dir.join("space_export.json");
-    let manifest_file = File::create(manifest_path)?;
-    let writer = BufWriter::new(manifest_file);
+    let writer = BufWriter::new(File::create(manifest_path)?);
     serde_json::to_writer_pretty(
         writer,
         &json!({
             "format": "gapacities_export",
-            "version": 2,
+            "version": 3,
+            "includeAttachments": include_attachments,
             "exportedAt": crate::db::now_iso(),
             "objectTypes": object_types,
             "tags": tags,
@@ -1136,17 +1725,18 @@ pub fn export_markdown_bundle(
     Ok(exported)
 }
 
-/// Detached Markdown + JSON export running on a read-only WAL connection outside the global runtime mutex.
 #[allow(clippy::too_many_arguments)]
 pub fn export_markdown_bundle_detached(
     vault_dir: &Path,
     gen_name: &str,
     db_path: &Path,
     gen_key: &LockedKey,
-    media_key: &LockedKey,
+    subkeys: &GenerationSubkeys,
+    hlc: Arc<HlcClock>,
     space_id: &str,
     dest_dir: &Path,
     dek: Option<&[u8; 32]>,
+    include_attachments: bool,
 ) -> AppResult<usize> {
     let conn = vault_crypto::open_encrypted_connection(db_path, gen_key.as_bytes(), true)?;
     let ro_db = Database {
@@ -1155,9 +1745,12 @@ pub fn export_markdown_bundle_detached(
         vault_dir: vault_dir.to_path_buf(),
         gen_name: gen_name.to_string(),
         gen_key: gen_key.clone(),
-        media_key: media_key.clone(),
+        normal_att_root: subkeys.normal_att_root.clone(),
+        conf_att_root: subkeys.conf_att_root.clone(),
+        logical_vault_id: subkeys.logical_vault_id,
+        hlc,
     };
-    export_markdown_bundle(&ro_db, space_id, dest_dir, dek)
+    export_markdown_bundle(&ro_db, space_id, dest_dir, dek, include_attachments)
 }
 
 struct MarkdownImportContext {
@@ -1196,8 +1789,6 @@ impl MarkdownImportContext {
     }
 }
 
-/// Import Markdown files (`.md`), a folder of Markdown files, or a Gapacities `space_export.json`
-/// bundle into the specified space.
 pub fn import_markdown_or_json(
     db: &mut Database,
     space_id: &str,
@@ -1226,14 +1817,7 @@ pub fn import_markdown_or_json(
                 warnings: Vec::new(),
             };
             let mut ctx = MarkdownImportContext::load(db, space_id, src_path.parent())?;
-            import_single_markdown_file(
-                db,
-                space_id,
-                src_path,
-                dek,
-                &mut ctx,
-                &mut report,
-            )?;
+            import_single_markdown_file(db, space_id, src_path, dek, &mut ctx, &mut report)?;
             return Ok(report);
         }
         return Err(AppError::Validation(
@@ -1241,7 +1825,6 @@ pub fn import_markdown_or_json(
         ));
     }
 
-    // Directory: prefer space_export.json if present for lossless import, else walk all .md files!
     let manifest_path = src_path.join("space_export.json");
     if manifest_path.is_file() {
         return import_json_export(db, space_id, &manifest_path, dek);
@@ -1258,18 +1841,12 @@ pub fn import_markdown_or_json(
     };
     let mut ctx = MarkdownImportContext::load(db, space_id, Some(src_path))?;
 
-    // Commit in batches of IMPORT_TX_BATCH_SIZE to eliminate per-file `synchronous = FULL` fsync stalls
     for chunk in md_files.chunks(IMPORT_TX_BATCH_SIZE) {
         db.conn.execute_batch("BEGIN IMMEDIATE;")?;
         for md_path in chunk {
-            if let Err(e) = import_single_markdown_file(
-                db,
-                space_id,
-                md_path,
-                dek,
-                &mut ctx,
-                &mut report,
-            ) {
+            if let Err(e) =
+                import_single_markdown_file(db, space_id, md_path, dek, &mut ctx, &mut report)
+            {
                 report.skipped += 1;
                 if report.warnings.len() < 20 {
                     report.warnings.push(format!(
@@ -1300,7 +1877,7 @@ fn collect_markdown_files(
         return Ok(());
     };
     if !visited_dirs.insert(canon) {
-        return Ok(()); // Prevent symlink / NTFS junction cycles
+        return Ok(());
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(());
@@ -1316,7 +1893,7 @@ fn collect_markdown_files(
         if sym_meta.is_dir() {
             if p.file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with('.') || n == "media")
+                .map(|n| n.starts_with('.') || n == "media" || n == "attachments")
                 .unwrap_or(false)
             {
                 continue;
@@ -1339,6 +1916,33 @@ fn collect_markdown_files(
     Ok(())
 }
 
+fn ingest_bundle_file_asset(
+    db: &mut Database,
+    space_id: &str,
+    file_path: &Path,
+) -> AppResult<String> {
+    let vault_dir = db.vault_dir.clone();
+    let domain = db.domain_keys(space_id, false);
+    let (file, src_meta) = win_fs::open_source_file_verified(file_path, &vault_dir)?;
+    let (cls, staged) = sniff_and_stage_reader(
+        &vault_dir,
+        &domain,
+        &src_meta.original_filename,
+        file,
+        src_meta.byte_len,
+        None,
+    )?;
+    let summary = db.commit_staged_file_asset(
+        space_id,
+        false,
+        &src_meta.original_filename,
+        OriginZone::Internet,
+        &cls,
+        staged,
+    )?;
+    Ok(summary.id)
+}
+
 fn import_json_export(
     db: &mut Database,
     space_id: &str,
@@ -1353,7 +1957,6 @@ fn import_json_export(
     let parsed: Value = {
         let raw = fs::read_to_string(json_path)?;
         serde_json::from_str(&raw)?
-        // `raw` (up to 128 MiB) dropped immediately before the import loop!
     };
     let base_dir = json_path.parent();
     let mut report = ImportBundleReport {
@@ -1386,9 +1989,7 @@ fn import_json_export(
     let items = parsed
         .get("objects")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| {
-            AppError::Validation("認識できない JSON エクスポート形式です。".into())
-        })?;
+        .ok_or_else(|| AppError::Validation("認識できない JSON エクスポート形式です。".into()))?;
 
     let mut media_rel_to_new_id: HashMap<String, String> = HashMap::new();
 
@@ -1423,9 +2024,8 @@ fn import_json_export(
                 .cloned()
                 .unwrap_or_else(|| page_type_id.clone());
 
-            let properties = obj_val.get("properties").cloned();
+            let mut properties = obj_val.get("properties").cloned().unwrap_or_else(|| json!({}));
 
-            // Ensure tags
             let mut tag_ids = Vec::new();
             if let Some(tnames) = entry.get("tagNames").and_then(|v| v.as_array()) {
                 for tv in tnames {
@@ -1447,7 +2047,6 @@ fn import_json_export(
                 }
             }
 
-            // Import referenced media files (enforce MAX_MEDIA_BYTES before fs::read + consistent trimmed lookup)
             let media_map_json = entry.get("mediaRelPaths").and_then(|v| v.as_object());
             let mut old_media_id_to_new: HashMap<String, String> = HashMap::new();
             if let (Some(base), Some(mm)) = (base_dir, media_map_json) {
@@ -1458,19 +2057,32 @@ fn import_json_export(
                         if let Some(existing_new) = media_rel_to_new_id.get(&safe_rel) {
                             old_media_id_to_new.insert(old_mid.clone(), existing_new.clone());
                         } else {
-                            let mpath = base.join("media").join(&safe_rel);
-                            if let Ok(mmeta) = fs::metadata(&mpath)
-                                && mmeta.is_file()
-                                && mmeta.len() <= security::MAX_MEDIA_BYTES as u64
-                                && let Ok(bytes) = fs::read(&mpath)
-                                && let Ok(asset) = db.store_image_asset(space_id, &safe_rel, &bytes)
+                            let cand_att = base.join("attachments").join(&safe_rel);
+                            let cand_med = base.join("media").join(&safe_rel);
+                            let target_p = if cand_att.is_file() { cand_att } else { cand_med };
+                            if target_p.is_file()
+                                && let Ok(new_id) = ingest_bundle_file_asset(db, space_id, &target_p)
                             {
                                 report.imported_media += 1;
-                                media_rel_to_new_id.insert(safe_rel, asset.id.clone());
-                                old_media_id_to_new.insert(old_mid.clone(), asset.id);
+                                media_rel_to_new_id.insert(safe_rel, new_id.clone());
+                                old_media_id_to_new.insert(old_mid.clone(), new_id);
                             }
                         }
                     }
+                }
+            }
+
+            // Remap primaryAssetId if present (or strip broken cross-vault asset reference)
+            if let Some(p_obj) = properties.as_object_mut()
+                && let Some(old_pid) = p_obj
+                    .get("primaryAssetId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            {
+                if let Some(new_pid) = old_media_id_to_new.get(&old_pid) {
+                    p_obj.insert("primaryAssetId".into(), Value::String(new_pid.clone()));
+                } else {
+                    p_obj.remove("primaryAssetId");
                 }
             }
 
@@ -1495,18 +2107,31 @@ fn import_json_export(
                         .unwrap_or("")
                         .to_string();
                     let mut props = bv.get("props").cloned().unwrap_or_else(|| json!({}));
-                    if btype == "image"
-                        && let Some(old_mid) = props
-                            .get("mediaId")
+                    if matches!(btype, "image" | "attachment") {
+                        let old_aid = props
+                            .get("assetId")
                             .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
-                        && let Some(new_mid) = old_media_id_to_new.get(&old_mid)
-                        && let Some(obj_m) = props.as_object_mut()
-                    {
-                        obj_m.insert("mediaId".into(), Value::String(new_mid.clone()));
+                            .or_else(|| props.get("mediaId").and_then(|v| v.as_str()))
+                            .map(|s| s.to_string());
+                        if let Some(old_id) = old_aid {
+                            if let Some(new_id) = old_media_id_to_new.get(&old_id) {
+                                if let Some(obj_m) = props.as_object_mut() {
+                                    if btype == "image" {
+                                        obj_m.insert("mediaId".into(), Value::String(new_id.clone()));
+                                    }
+                                    obj_m.insert("assetId".into(), Value::String(new_id.clone()));
+                                }
+                            } else {
+                                // Skip unexported attachment blocks so FK asset checks succeed cleanly
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
                     }
                     initial_blocks.push(BlockInput {
                         id: None,
+                        sort_key: None,
                         block_type: btype.to_string(),
                         content,
                         props,
@@ -1514,7 +2139,6 @@ fn import_json_export(
                 }
             }
 
-            // Handle daily_date uniqueness safely: don't collide with existing daily note
             let daily_date = obj_val
                 .get("dailyDate")
                 .and_then(|v| v.as_str())
@@ -1548,7 +2172,7 @@ fn import_json_export(
                         .map(|s| s.to_string()),
                     cover_media_id,
                     daily_date: safe_daily_date,
-                    properties,
+                    properties: Some(properties),
                     tag_ids: if tag_ids.is_empty() { None } else { Some(tag_ids) },
                     collection_ids: None,
                     initial_blocks: if initial_blocks.is_empty() {
@@ -1614,6 +2238,7 @@ fn import_single_markdown_file(
             if in_code {
                 blocks.push(BlockInput {
                     id: None,
+                    sort_key: None,
                     block_type: "code".into(),
                     content: code_lines.join("\n"),
                     props: json!({ "language": if code_lang.is_empty() { "plaintext" } else { &code_lang } }),
@@ -1638,6 +2263,7 @@ fn import_single_markdown_file(
         if trimmed == "---" || trimmed == "***" {
             blocks.push(BlockInput {
                 id: None,
+                sort_key: None,
                 block_type: "divider".into(),
                 content: String::new(),
                 props: json!({}),
@@ -1645,7 +2271,6 @@ fn import_single_markdown_file(
             continue;
         }
 
-        // First H1 becomes title if frontmatter didn't specify one
         if let Some(h1) = trimmed.strip_prefix("# ") {
             if title.is_empty() {
                 title = h1.trim().to_string();
@@ -1653,6 +2278,7 @@ fn import_single_markdown_file(
             }
             blocks.push(BlockInput {
                 id: None,
+                sort_key: None,
                 block_type: "heading1".into(),
                 content: h1.trim().to_string(),
                 props: json!({}),
@@ -1662,6 +2288,7 @@ fn import_single_markdown_file(
         if let Some(h2) = trimmed.strip_prefix("## ") {
             blocks.push(BlockInput {
                 id: None,
+                sort_key: None,
                 block_type: "heading2".into(),
                 content: h2.trim().to_string(),
                 props: json!({}),
@@ -1671,6 +2298,7 @@ fn import_single_markdown_file(
         if let Some(h3) = trimmed.strip_prefix("### ") {
             blocks.push(BlockInput {
                 id: None,
+                sort_key: None,
                 block_type: "heading3".into(),
                 content: h3.trim().to_string(),
                 props: json!({}),
@@ -1678,32 +2306,25 @@ fn import_single_markdown_file(
             continue;
         }
 
-        // Markdown local image: ![caption](path)
         if trimmed.starts_with("![")
             && trimmed.ends_with(')')
             && let Some(sep) = trimmed.find("](")
         {
             let caption = &trimmed[2..sep];
             let rel_target = &trimmed[sep + 2..trimmed.len() - 1];
-            if let Some(img_path) = resolve_local_import_image(md_path, ctx.canon_root.as_deref(), rel_target)
-                && let Ok(imeta) = fs::metadata(&img_path)
-                && imeta.len() <= security::MAX_MEDIA_BYTES as u64
-                && let Ok(bytes) = fs::read(&img_path)
+            if let Some(img_path) =
+                resolve_local_import_image(md_path, ctx.canon_root.as_deref(), rel_target)
+                && let Ok(new_aid) = ingest_bundle_file_asset(db, space_id, &img_path)
             {
-                let fname = img_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("imported.png");
-                if let Ok(asset) = db.store_image_asset(space_id, fname, &bytes) {
-                    report.imported_media += 1;
-                    blocks.push(BlockInput {
-                        id: None,
-                        block_type: "image".into(),
-                        content: String::new(),
-                        props: json!({ "mediaId": asset.id, "caption": caption }),
-                    });
-                    continue;
-                }
+                report.imported_media += 1;
+                blocks.push(BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "image".into(),
+                    content: String::new(),
+                    props: json!({ "mediaId": new_aid, "assetId": new_aid, "caption": caption }),
+                });
+                continue;
             }
         }
 
@@ -1711,9 +2332,13 @@ fn import_single_markdown_file(
         let indent = (leading_spaces / 2).min(3);
         let ltrim = trimmed.trim_start();
 
-        if let Some(rest) = ltrim.strip_prefix("- [x] ").or_else(|| ltrim.strip_prefix("- [X] ")) {
+        if let Some(rest) = ltrim
+            .strip_prefix("- [x] ")
+            .or_else(|| ltrim.strip_prefix("- [X] "))
+        {
             blocks.push(BlockInput {
                 id: None,
+                sort_key: None,
                 block_type: "todo".into(),
                 content: rest.to_string(),
                 props: json!({ "checked": true, "priority": "medium", "indent": indent }),
@@ -1721,6 +2346,7 @@ fn import_single_markdown_file(
         } else if let Some(rest) = ltrim.strip_prefix("- [ ] ") {
             blocks.push(BlockInput {
                 id: None,
+                sort_key: None,
                 block_type: "todo".into(),
                 content: rest.to_string(),
                 props: json!({ "checked": false, "priority": "medium", "indent": indent }),
@@ -1728,16 +2354,26 @@ fn import_single_markdown_file(
         } else if let Some(rest) = ltrim.strip_prefix("- ").or_else(|| ltrim.strip_prefix("* ")) {
             blocks.push(BlockInput {
                 id: None,
+                sort_key: None,
                 block_type: "bullet".into(),
                 content: rest.to_string(),
-                props: if indent > 0 { json!({ "indent": indent }) } else { json!({}) },
+                props: if indent > 0 {
+                    json!({ "indent": indent })
+                } else {
+                    json!({})
+                },
             });
         } else if let Some(rest) = strip_numbered_prefix(ltrim) {
             blocks.push(BlockInput {
                 id: None,
+                sort_key: None,
                 block_type: "numbered".into(),
                 content: rest.to_string(),
-                props: if indent > 0 { json!({ "indent": indent }) } else { json!({}) },
+                props: if indent > 0 {
+                    json!({ "indent": indent })
+                } else {
+                    json!({})
+                },
             });
         } else if let Some(rest) = ltrim.strip_prefix("> ") {
             if rest.starts_with("[!") {
@@ -1749,6 +2385,7 @@ fn import_single_markdown_file(
                 if !msg.is_empty() {
                     blocks.push(BlockInput {
                         id: None,
+                        sort_key: None,
                         block_type: "callout".into(),
                         content: msg,
                         props: json!({ "tone": "info" }),
@@ -1757,6 +2394,7 @@ fn import_single_markdown_file(
             } else {
                 blocks.push(BlockInput {
                     id: None,
+                    sort_key: None,
                     block_type: "quote".into(),
                     content: rest.to_string(),
                     props: json!({}),
@@ -1765,6 +2403,7 @@ fn import_single_markdown_file(
         } else {
             blocks.push(BlockInput {
                 id: None,
+                sort_key: None,
                 block_type: "paragraph".into(),
                 content: trimmed.to_string(),
                 props: json!({}),
@@ -1775,6 +2414,7 @@ fn import_single_markdown_file(
     if in_code && !code_lines.is_empty() {
         blocks.push(BlockInput {
             id: None,
+            sort_key: None,
             block_type: "code".into(),
             content: code_lines.join("\n"),
             props: json!({ "language": if code_lang.is_empty() { "plaintext" } else { &code_lang } }),
@@ -1849,7 +2489,6 @@ fn split_yaml_frontmatter(raw: &str) -> (HashMap<String, String>, &str) {
     } else {
         &trimmed[4..]
     };
-    // Match closing `---` only when it occupies its own line (avoid matching `---` inside values)
     let mut offset = 0usize;
     let mut closing: Option<(usize, usize)> = None;
     for line in after_open.split_inclusive('\n') {
@@ -1924,6 +2563,13 @@ fn escape_yaml_str(s: &str) -> String {
         .replace('"', "\\\"")
         .replace('\n', " ")
         .replace('\r', "")
+}
+
+fn sanitize_filename_keep_ext(input: &str) -> String {
+    let norm = win_fs::normalize_imported_display_name(input);
+    norm.chars()
+        .map(|c| if c.is_whitespace() { '_' } else { c })
+        .collect()
 }
 
 fn sanitize_path_segment(input: &str) -> String {

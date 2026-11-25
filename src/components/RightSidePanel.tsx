@@ -6,6 +6,7 @@ import {
   Link2,
   ListTree,
   Network,
+  Paperclip,
   Tag as TagIcon,
   X,
 } from "lucide-react";
@@ -161,6 +162,12 @@ const SidePanelObjectPane: React.FC<{
           <div style={{ marginBottom: 10, borderRadius: 8, overflow: "hidden", maxHeight: 126 }}>
             <MediaImage
               mediaId={obj.coverMediaId}
+              scope={{
+                spaceId: obj.spaceId,
+                ownerKind: "object",
+                ownerId: obj.id,
+                assetId: obj.coverMediaId,
+              }}
               alt={obj.title}
               style={{ width: "100%", height: 118, objectFit: "cover", display: "block" }}
             />
@@ -201,9 +208,38 @@ const SidePanelObjectPane: React.FC<{
                 <MediaImage
                   key={b.id}
                   mediaId={b.props.mediaId}
+                  scope={{
+                    spaceId: obj.spaceId,
+                    ownerKind: "object",
+                    ownerId: obj.id,
+                    assetId: b.props.mediaId,
+                  }}
                   alt=""
                   style={{ width: "100%", borderRadius: 8, maxHeight: 190, objectFit: "cover" }}
                 />
+              );
+            }
+            if (b.blockType === "attachment" && typeof b.props.assetId === "string") {
+              const summary = detail.assetRefs?.[b.props.assetId];
+              return (
+                <div
+                  key={b.id}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 7,
+                    padding: "6px 9px",
+                    borderRadius: 7,
+                    border: "1px solid var(--border-base)",
+                    background: "var(--bg-canvas-subtle)",
+                    fontSize: 12,
+                  }}
+                >
+                  <Paperclip size={12.5} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {summary?.displayName || b.props.assetId.slice(0, 12)}
+                  </span>
+                </div>
               );
             }
             if (b.blockType === "heading1" || b.blockType === "heading2" || b.blockType === "heading3") {

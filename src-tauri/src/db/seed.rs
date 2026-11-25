@@ -134,13 +134,13 @@ impl Database {
                 collection_ids: Some(vec![]),
                 initial_blocks: Some(vec![
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "heading2".into(),
                         content: "プロフィール・メモ".into(),
                         props: json!({}),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "paragraph".into(),
                         content: format!(
                             "SQLite WAL モードや Argon2id によるローカル暗号化設計のアドバイザー。@[[{}|オブジェクトベース知識管理 (Object-Based PKM)]] のデータモデル設計でも議論した。",
@@ -173,25 +173,25 @@ impl Database {
                 collection_ids: Some(vec![col_library.clone()]),
                 initial_blocks: Some(vec![
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "quote".into(),
                         content: "書くことは思考の結果ではなく、思考そのものの媒体である。".into(),
                         props: json!({}),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "heading2".into(),
                         content: "重要なポイント".into(),
                         props: json!({}),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "bullet".into(),
                         content: "日々の気づきは迷わず Daily Note に記録し、振り返りで永続ノートに昇華する。".into(),
                         props: json!({}),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "bullet".into(),
                         content: format!(
                             "@[[{}|オブジェクトベース知識管理 (Object-Based PKM)]] と組み合わせることで、インデックスカード単位で再利用可能になる。",
@@ -224,31 +224,31 @@ impl Database {
                 collection_ids: Some(vec![col_core.clone()]),
                 initial_blocks: Some(vec![
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "callout".into(),
                         content: "完全ローカル動作・外部通信ゼロ・WAL+FULL同期による耐障害性を最優先で設計されています。".into(),
                         props: json!({ "tone": "info" }),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "heading2".into(),
                         content: "主要マイルストーン".into(),
                         props: json!({}),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "todo".into(),
                         content: "SQLite FTS5 (Trigram + Unicode61) で日本語部分一致を5ms未満に最適化".into(),
                         props: json!({ "checked": true, "priority": "high" }),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "todo".into(),
                         content: "設定画面の Security Center からマスターパスフレーズと自動バックアップを確認する".into(),
                         props: json!({ "checked": false, "priority": "high", "dueDate": today.clone() }),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "todo".into(),
                         content: format!(
                             "@[[{}|佐藤 健二 (Kenji Sato)]] と暗号化アーカイブ仕様をレビューする",
@@ -257,13 +257,13 @@ impl Database {
                         props: json!({ "checked": false, "priority": "medium" }),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "heading2".into(),
                         content: "関連リファレンス".into(),
                         props: json!({}),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "object_ref".into(),
                         content: "".into(),
                         props: json!({
@@ -295,7 +295,7 @@ impl Database {
                 collection_ids: Some(vec![]),
                 initial_blocks: Some(vec![
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "paragraph".into(),
                         content: format!(
                             "参加者: @[[{}|佐藤 健二 (Kenji Sato)]] / 対象: @[[{}|Gapacities Local Studio 設計プロジェクト]]",
@@ -304,7 +304,7 @@ impl Database {
                         props: json!({}),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "code".into(),
                         content: "PRAGMA journal_mode = WAL;\nPRAGMA synchronous = FULL;\nPRAGMA secure_delete = ON;\nPRAGMA foreign_keys = ON;".into(),
                         props: json!({ "language": "sql" }),
@@ -332,7 +332,7 @@ impl Database {
                 tag_ids: Some(vec![tag_pkm.clone(), tag_reading.clone()]),
                 collection_ids: Some(vec![col_core.clone()]),
                 initial_blocks: Some(vec![BlockInput {
-                    id: None,
+                    id: None, sort_key: None,
                     block_type: "paragraph".into(),
                     content: format!(
                         "オフラインファースト・即時応答・長期保存性という原則は @[[{}|Gapacities Local Studio 設計プロジェクト]] の中核理念と一致している。",
@@ -362,7 +362,7 @@ impl Database {
                 tag_ids: Some(vec![tag_active.clone()]),
                 collection_ids: Some(vec![]),
                 initial_blocks: Some(vec![BlockInput {
-                    id: None,
+                    id: None, sort_key: None,
                     block_type: "paragraph".into(),
                     content: "Argon2id + AES-256-GCM で保護されたバックアップファイルをローカルの安全なドライブへ保存しておく。".into(),
                     props: json!({}),
@@ -376,19 +376,19 @@ impl Database {
             &obj_concept.object.id,
             vec![
                 BlockInput {
-                    id: None,
+                    id: None, sort_key: None,
                     block_type: "callout".into(),
                     content: "Encyclopedia レイアウトでは、高密度なメタデータ・見出しアウトライン・バックリンクが統合表示されます。右上のレイアウト切替ボタンから Standard / Index Card / Profile / Encyclopedia をいつでも切り替えられます。".into(),
                     props: json!({ "tone": "tip" }),
                 },
                 BlockInput {
-                    id: None,
+                    id: None, sort_key: None,
                     block_type: "heading2".into(),
                     content: "なぜオブジェクト型なのか？".into(),
                     props: json!({}),
                 },
                 BlockInput {
-                    id: None,
+                    id: None, sort_key: None,
                     block_type: "paragraph".into(),
                     content: format!(
                         "人間の記憶は階層フォルダではなく「誰と」「どの本で」「どのプロジェクトで」という連想ネットワークで構造化されています。たとえば @[[{}|How to Take Smart Notes (Zettelkasten入門)]] で語られるアトミックノートも、型を与えることで一覧性・検索性が劇的に向上します。",
@@ -397,31 +397,31 @@ impl Database {
                     props: json!({}),
                 },
                 BlockInput {
-                    id: None,
+                    id: None, sort_key: None,
                     block_type: "heading2".into(),
                     content: "4つのビューで多角的に俯瞰する".into(),
                     props: json!({}),
                 },
                 BlockInput {
-                    id: None,
+                    id: None, sort_key: None,
                     block_type: "bullet".into(),
                     content: "List — 高速にスキャンできる標準リスト表示".into(),
                     props: json!({}),
                 },
                 BlockInput {
-                    id: None,
+                    id: None, sort_key: None,
                     block_type: "bullet".into(),
                     content: "Gallery — 均一なビジュアルカードグリッド".into(),
                     props: json!({}),
                 },
                 BlockInput {
-                    id: None,
+                    id: None, sort_key: None,
                     block_type: "bullet".into(),
                     content: "Wall — Capacities 特有のメーソンリー（壁面）カード一覧".into(),
                     props: json!({}),
                 },
                 BlockInput {
-                    id: None,
+                    id: None, sort_key: None,
                     block_type: "bullet".into(),
                     content: "Table — カスタムプロパティを列で比較・ソートするスプレッドシート表示".into(),
                     props: json!({}),
@@ -447,55 +447,55 @@ impl Database {
                 collection_ids: Some(vec![col_core.clone()]),
                 initial_blocks: Some(vec![
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "callout".into(),
                         content: "すべてのデータはローカルの SQLite (WAL + FULL同期 + FTS5) に保存され、外部サーバーへの通信は一切発生しません。".into(),
                         props: json!({ "tone": "info" }),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "heading2".into(),
                         content: "最初に試したい操作ガイド".into(),
                         props: json!({}),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "todo".into(),
                         content: "Ctrl + K でコマンドパレットを開き、高速な日本語・英語全文検索を体験する".into(),
                         props: json!({ "checked": false, "priority": "high" }),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "todo".into(),
                         content: "エディタ内で / (スラッシュ) や @ (オブジェクト参照) や + (新規作成リンク) を入力してみる".into(),
                         props: json!({ "checked": false, "priority": "medium" }),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "todo".into(),
                         content: "左サイドバーの Graph View を開き、ノート同士のつながりを可視化する".into(),
                         props: json!({ "checked": false, "priority": "low" }),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "heading2".into(),
                         content: "サンプルオブジェクトへのショートカット".into(),
                         props: json!({}),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "object_ref".into(),
                         content: "".into(),
                         props: json!({ "refObjectId": obj_project.object.id, "display": "small_card" }),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "object_ref".into(),
                         content: "".into(),
                         props: json!({ "refObjectId": obj_book.object.id, "display": "small_card" }),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "toggle".into(),
                         content: "セキュリティとデータ安全性の仕組みを見る".into(),
                         props: json!({
@@ -532,13 +532,13 @@ impl Database {
                 collection_ids: Some(vec![]),
                 initial_blocks: Some(vec![
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "heading2".into(),
                         content: "今日のフォーカス".into(),
                         props: json!({}),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "todo".into(),
                         content: format!(
                             "@[[{}|Gapacities Local Studio 設計プロジェクト]] の最新ドキュメントを確認する",
@@ -547,19 +547,19 @@ impl Database {
                         props: json!({ "checked": false, "priority": "high", "dueDate": today.clone() }),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "todo".into(),
                         content: "右サイドパネルにノートを並べてマルチタスク編集を試す（Shift+クリックでサイドパネル表示）".into(),
                         props: json!({ "checked": false, "priority": "medium", "dueDate": today.clone() }),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "heading2".into(),
                         content: "メモ & 参照".into(),
                         props: json!({}),
                     },
                     BlockInput {
-                        id: None,
+                        id: None, sort_key: None,
                         block_type: "paragraph".into(),
                         content: format!(
                             "昨日の @[[{}|アーキテクチャ設計レビュー定例]] を踏まえ、@[[{}|オブジェクトベース知識管理 (Object-Based PKM)]] の運用ルールを整理した。",
@@ -733,6 +733,22 @@ impl Database {
                 ]),
             ),
             (
+                "file",
+                "File",
+                "Files",
+                "暗号化保存された原本ファイルと要約ノート・タグ・参照リンクを統合するオブジェクト",
+                "paperclip",
+                "#64748B",
+                "standard",
+                true,
+                8,
+                json!([
+                    {"key":"fileExt","label":"Format","propType":"text","options":[],"showInCard":true},
+                    {"key":"fileSize","label":"Size","propType":"text","options":[],"showInCard":true},
+                    {"key":"status","label":"Status","propType":"select","options":["Reference","Review","Archived"],"showInCard":false}
+                ]),
+            ),
+            (
                 "task",
                 "Task",
                 "Tasks",
@@ -741,7 +757,7 @@ impl Database {
                 "#10B981",
                 "index_card",
                 true,
-                8,
+                9,
                 json!([
                     {"key":"completed","label":"Completed","propType":"checkbox","options":[],"showInCard":true},
                     {"key":"priority","label":"Priority","propType":"select","options":["High","Medium","Low"],"showInCard":true},

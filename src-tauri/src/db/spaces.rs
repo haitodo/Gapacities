@@ -396,9 +396,14 @@ impl Database {
             )
             .map_err(|_| AppError::NotFound("object type".into()))?;
 
-        if is_builtin != 0 || matches!(slug.as_str(), "daily_note" | "page" | "weblink" | "task") {
+        if is_builtin != 0
+            || matches!(
+                slug.as_str(),
+                "daily_note" | "page" | "weblink" | "file" | "task"
+            )
+        {
             return Err(AppError::Validation(
-                "基本 Object Type（Daily Note / Page / Weblink / Task）は削除できません。".into(),
+                "基本 Object Type（Daily Note / Page / Weblink / File / Task）は削除できません。".into(),
             ));
         }
 

@@ -8,10 +8,12 @@ use uuid::Uuid;
 use crate::error::{AppError, AppResult};
 use crate::models::*;
 use crate::security;
+use crate::sync_primitives;
 
 pub(super) struct PreparedBlock {
     pub(super) id: String,
     pub(super) position: i64,
+    pub(super) sort_key: String,
     pub(super) block_type: String,
     pub(super) plain_content: String,
     pub(super) plain_props: String,
@@ -44,18 +46,67 @@ pub(super) fn prepare_blocks_payload(
     let mut extracted_links: Vec<ExtractedLink> = Vec::new();
     let mut prepared: Vec<PreparedBlock> = Vec::with_capacity(blocks.len());
 
-    for (idx, b) in blocks.into_iter().enumerate() {
+    // Resolve fractional `sort_key`s preserving valid monotonic caller keys and generating gap keys only where needed!
+    let raw_keys: Vec<Option<String>> = blocks
+        .iter()
+        .map(|b| {
+            b.sort_key
+                .as_deref()
+                .filter(|k| sync_primitives::is_valid_sort_key(k))
+                .map(String::from)
+        })
+        .collect();
+    let mut resolved_sort_keys: Vec<String> = Vec::with_capacity(blocks.len());
+    let mut i = 0usize;
+    while i < blocks.len() {
+        let prev_key = resolved_sort_keys.last().map(String::as_str);
+        if let Some(ref k) = raw_keys[i]
+            && prev_key.map(|pk| pk < k.as_str()).unwrap_or(true)
+        {
+            resolved_sort_keys.push(k.clone());
+            i += 1;
+            continue;
+        }
+        // Find next valid anchor strictly greater than `prev_key`
+        let mut j = i + 1;
+        let mut next_anchor: Option<&str> = None;
+        while j < blocks.len() {
+            if let Some(ref cand) = raw_keys[j]
+                && prev_key.map(|pk| pk < cand.as_str()).unwrap_or(true)
+            {
+                next_anchor = Some(cand.as_str());
+                break;
+            }
+            j += 1;
+        }
+        let run_len = j - i;
+        let generated = sync_primitives::generate_n_keys_between(prev_key, next_anchor, run_len)?;
+        resolved_sort_keys.extend(generated);
+        i = j;
+    }
+
+    for (idx, (b, sort_key)) in blocks
+        .into_iter()
+        .zip(resolved_sort_keys.into_iter())
+        .enumerate()
+    {
         let btype = security::validate_block_type(&b.block_type)?;
         security::validate_text_len(&b.content, 50_000, "block content")?;
         let bid = b.id.filter(|s| !s.trim().is_empty()).unwrap_or_else(new_id);
         let props_plain = serde_json::to_string(&b.props)?;
 
-        let stripped = strip_inline_markdown(&b.content);
-        if !b.content.trim().is_empty() {
+        // Never leak file/image payload or generated preview text into FTS5, word count, or excerpts!
+        let is_media_block = matches!(btype, "image" | "attachment");
+        let effective_content = if is_media_block { "" } else { b.content.as_str() };
+
+        let stripped = strip_inline_markdown(effective_content);
+        if !effective_content.trim().is_empty() {
             plain_texts.push(stripped.clone());
         }
         let mut fts_line = stripped.clone();
-        if let Some(details) = b.props.get("details").and_then(|v| v.as_str()) {
+        if !is_media_block
+            && let Some(details) = b.props.get("details").and_then(|v| v.as_str())
+        {
             let sd = strip_inline_markdown(details);
             if !details.trim().is_empty() {
                 plain_texts.push(sd.clone());
@@ -64,13 +115,18 @@ pub(super) fn prepare_blocks_payload(
             fts_line.push_str(&sd);
         }
         if let Some(cap) = b.props.get("caption").and_then(|v| v.as_str()) {
-            fts_line.push(' ');
-            fts_line.push_str(cap);
+            let clean_cap = strip_inline_markdown(cap);
+            if !clean_cap.trim().is_empty() {
+                fts_line.push(' ');
+                fts_line.push_str(&clean_cap);
+            }
         }
-        fts_parts.push(fts_line);
+        if !fts_line.trim().is_empty() {
+            fts_parts.push(fts_line);
+        }
 
         // Extract @[[uuid|title]] inline mentions
-        for target_id in extract_mention_ids(&b.content) {
+        for target_id in extract_mention_ids(effective_content) {
             if target_id != object_id {
                 let raw_snip = truncate_snippet(&stripped, 160);
                 let stored_snip = encrypt_field_if_conf(
@@ -113,8 +169,13 @@ pub(super) fn prepare_blocks_payload(
         prepared.push(PreparedBlock {
             id: bid,
             position: idx as i64,
+            sort_key,
             block_type: btype.to_string(),
-            plain_content: b.content,
+            plain_content: if is_media_block {
+                String::new()
+            } else {
+                b.content
+            },
             plain_props: props_plain,
         });
     }
@@ -246,8 +307,8 @@ pub(super) fn load_blocks_conn(
         .query_row(params![object_id], |r| Ok(r.get::<_, i64>(0)? != 0))?;
 
     let mut stmt = conn.prepare_cached(
-        "SELECT id, object_id, position, block_type, content, props_json, created_at, updated_at
-         FROM blocks WHERE object_id = ?1 ORDER BY position ASC",
+        "SELECT id, object_id, position, sort_key, block_type, content, props_json, created_at, updated_at
+         FROM blocks WHERE object_id = ?1 ORDER BY sort_key ASC, position ASC",
     )?;
     let rows = stmt.query_map(params![object_id], |row| {
         Ok((
@@ -259,6 +320,7 @@ pub(super) fn load_blocks_conn(
             row.get::<_, String>(5)?,
             row.get::<_, String>(6)?,
             row.get::<_, String>(7)?,
+            row.get::<_, String>(8)?,
         ))
     })?;
 
@@ -268,6 +330,7 @@ pub(super) fn load_blocks_conn(
             id,
             oid,
             position,
+            sort_key,
             block_type,
             raw_content,
             raw_props,
@@ -289,6 +352,7 @@ pub(super) fn load_blocks_conn(
             id,
             object_id: oid,
             position,
+            sort_key,
             block_type,
             content,
             props,
@@ -362,8 +426,13 @@ pub(super) fn finalize_object_summary(
     raw: RawObjectSummary,
     dek: Option<&[u8; 32]>,
 ) -> AppResult<ObjectSummary> {
+    let placeholder = if raw.type_slug == "file" {
+        "機密ファイル"
+    } else {
+        "[Encrypted Object]"
+    };
     let title = if raw.is_confidential && raw.title.starts_with(security::ENCRYPTED_PREFIX) {
-        decrypt_field_or_placeholder(dek, &raw.id, "title", &raw.title, "[Encrypted Object]")
+        decrypt_field_or_placeholder(dek, &raw.id, "title", &raw.title, placeholder)
     } else {
         raw.title
     };
