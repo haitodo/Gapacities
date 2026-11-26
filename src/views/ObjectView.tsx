@@ -97,7 +97,7 @@ interface ObjectViewProps {
   onOpenInSidePanel: (objectId: string) => void;
   onOpenAddWeblink?: (initialUrl?: string) => void;
   onDuplicated?: (newObjectId: string) => void;
-  onDeleted: () => void;
+  onDeleted: (objectId: string) => void;
   onToast: (msg: string, kind?: "info" | "success" | "error") => void;
 }
 
@@ -293,7 +293,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   detailRef.current = detail;
   objectIdRef.current = objectId;
 
-  const flushPendingMeta = useCallback(async () => {
+  const clearPendingMetaTimers = useCallback(() => {
     if (titleSaveTimer.current) {
       window.clearTimeout(titleSaveTimer.current);
       titleSaveTimer.current = null;
@@ -306,6 +306,10 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
       window.clearTimeout(timerId);
     }
     propSaveTimersRef.current = {};
+  }, []);
+
+  const flushPendingMeta = useCallback(async () => {
+    clearPendingMetaTimers();
 
     const pending = pendingMetaRef.current;
     const pendingProps = pendingPropsRef.current;
@@ -1124,9 +1128,12 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     setActivePopover(null);
     try {
       await api.softDeleteObject(obj.id);
+      clearPendingMetaTimers();
+      pendingMetaRef.current = null;
+      pendingPropsRef.current = null;
       onToast(t("object.toast.movedToTrash", { title: obj.title }), "info");
       onBootstrapRefresh();
-      onDeleted();
+      onDeleted(obj.id);
     } catch (e) {
       onToast(extractErrorMessage(e, lang), "error");
     }

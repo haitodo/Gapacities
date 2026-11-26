@@ -7,6 +7,7 @@ import { localizeTypeName, localizeTypePlural, translate, useI18n, type Language
 import { flushAllPendingSaves } from "./utils/flushRegistry";
 import { getActiveEditorFileDropHandler } from "./utils/fileDropBus";
 import { clearImageAssetCache } from "./utils/mediaCache";
+import { removeDeletedObjectFromTabs } from "./utils/tabHistory";
 import { clearMentionTypeMetaCache } from "./components/BlockEditor";
 import type {
   AppRoute,
@@ -1338,6 +1339,35 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     [lang, refreshBootstrap],
   );
 
+  const handleObjectDeleted = useCallback(
+    (deletedObjectId: string) => {
+      setBootObjectDetail((prev) => (prev?.object.id === deletedObjectId ? null : prev));
+      setActiveObjectDetail((prev) => (prev?.object.id === deletedObjectId ? null : prev));
+      const hadDeletedSidePanelItem = sidePanelItems.some(
+        (item) =>
+          (item.kind === "object" || item.kind === "local_graph") &&
+          item.objectId === deletedObjectId,
+      );
+      if (hadDeletedSidePanelItem) {
+        const nextItems = sidePanelItems.filter(
+          (item) =>
+            !(
+              (item.kind === "object" || item.kind === "local_graph") &&
+              item.objectId === deletedObjectId
+            ),
+        );
+        setSidePanelItems(nextItems);
+        if (nextItems.length === 0) setSidePanelOpen(false);
+      }
+      setTabs((prev) =>
+        removeDeletedObjectFromTabs(prev, deletedObjectId, (route) =>
+          describeRoute(route, bootstrap, lang),
+        ),
+      );
+    },
+    [bootstrap, lang, sidePanelItems],
+  );
+
   // Vault Locked Gate
   if (securityStatus?.isLocked) {
     return (
@@ -1504,7 +1534,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               }
               onOpenAddWeblink={(initialUrl) => setAddWeblinkState({ open: true, initialUrl })}
               onDuplicated={(newId) => openObject(newId)}
-              onDeleted={() => navigate({ kind: "home" })}
+              onDeleted={handleObjectDeleted}
               onToast={pushToast}
             />
           )}
