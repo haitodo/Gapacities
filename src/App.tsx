@@ -7,7 +7,13 @@ import { localizeTypeName, localizeTypePlural, translate, useI18n, type Language
 import { flushAllPendingSaves } from "./utils/flushRegistry";
 import { getActiveEditorFileDropHandler } from "./utils/fileDropBus";
 import { clearImageAssetCache } from "./utils/mediaCache";
-import { removeDeletedObjectFromTabs } from "./utils/tabHistory";
+import {
+  canStepTabHistory,
+  registerSideButtonHistoryNavigation,
+  removeDeletedObjectFromTabs,
+  stepTabHistory,
+  type HistoryDirection,
+} from "./utils/tabHistory";
 import { clearMentionTypeMetaCache } from "./components/BlockEditor";
 import type {
   AppRoute,
@@ -979,29 +985,44 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     [bootstrap, lang, refreshBootstrap, openObject, pushToast],
   );
 
+  const canNavigateHistory = Boolean(
+    bootstrap &&
+      securityStatus &&
+      !securityStatus.isLocked &&
+      !securityStatus.recoveryMode &&
+      !resizingPanel &&
+      !cmdOpen &&
+      !addWeblinkState.open &&
+      quickCreateTypeId === undefined &&
+      simpleModal === null &&
+      !settingsState.open &&
+      tagEditState === null &&
+      tagMergeSource === null &&
+      tagDeleteTarget === null &&
+      !shortcutsOpen,
+  );
+
+  const stepHistory = useCallback(
+    (direction: HistoryDirection) => {
+      if (!canStepTabHistory(tabs, activeTabId, direction)) return;
+      void flushAllPendingSaves(1500);
+      setBootObjectDetail(null);
+      setTabs((prev) =>
+        stepTabHistory(prev, activeTabId, direction, (route) =>
+          describeRoute(route, bootstrap, lang),
+        ),
+      );
+    },
+    [tabs, activeTabId, bootstrap, lang],
+  );
+
   const goBack = useCallback(() => {
-    void flushAllPendingSaves(1500);
-    setTabs((prev) =>
-      prev.map((t) => {
-        if (t.id !== activeTabId || t.historyIndex <= 0) return t;
-        const ni = t.historyIndex - 1;
-        const meta = describeRoute(t.history[ni], bootstrap, lang);
-        return { ...t, historyIndex: ni, title: meta.title, icon: meta.icon, color: meta.color };
-      }),
-    );
-  }, [activeTabId, bootstrap, lang]);
+    stepHistory("back");
+  }, [stepHistory]);
 
   const goForward = useCallback(() => {
-    void flushAllPendingSaves(1500);
-    setTabs((prev) =>
-      prev.map((t) => {
-        if (t.id !== activeTabId || t.historyIndex >= t.history.length - 1) return t;
-        const ni = t.historyIndex + 1;
-        const meta = describeRoute(t.history[ni], bootstrap, lang);
-        return { ...t, historyIndex: ni, title: meta.title, icon: meta.icon, color: meta.color };
-      }),
-    );
-  }, [activeTabId, bootstrap, lang]);
+    stepHistory("forward");
+  }, [stepHistory]);
 
   const closeTab = useCallback(
     (id: string) => {
@@ -1102,17 +1123,41 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
       } else if (ctrl && k === "w" && tabs.length > 1) {
         e.preventDefault();
         closeTab(activeTabId);
-      } else if (e.altKey && e.key === "ArrowLeft") {
+      } else if ((e.altKey && e.key === "ArrowLeft") || e.key === "BrowserBack") {
         e.preventDefault();
-        goBack();
-      } else if (e.altKey && e.key === "ArrowRight") {
+        if (canNavigateHistory) goBack();
+      } else if ((e.altKey && e.key === "ArrowRight") || e.key === "BrowserForward") {
         e.preventDefault();
-        goForward();
+        if (canNavigateHistory) goForward();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeTabId, tabs.length, securityStatus?.passphraseEnabled, navigate, goBack, goForward, newTab, closeTab, handleLockVault]);
+  }, [
+    activeTabId,
+    tabs.length,
+    securityStatus?.passphraseEnabled,
+    canNavigateHistory,
+    navigate,
+    goBack,
+    goForward,
+    newTab,
+    closeTab,
+    handleLockVault,
+  ]);
+
+  // Global mouse side-button navigation (Back = button 3, Forward = button 4)
+  const canNavigateHistoryRef = useRef(canNavigateHistory);
+  canNavigateHistoryRef.current = canNavigateHistory;
+  const stepHistoryRef = useRef(stepHistory);
+  stepHistoryRef.current = stepHistory;
+
+  useEffect(() => {
+    return registerSideButtonHistoryNavigation(window, {
+      canNavigate: () => canNavigateHistoryRef.current,
+      onNavigate: (direction) => stepHistoryRef.current(direction),
+    });
+  }, []);
 
   // Native Tauri OS File Drag & Drop Coordinator:
   // - Inside active BlockEditor -> delegates one-time DropTicket to embed at caret/drop Y
@@ -1437,8 +1482,8 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         sidebarOpen={sidebarOpen}
         sidePanelOpen={sidePanelOpen}
         focusMode={focusMode}
-        canGoBack={activeTab.historyIndex > 0}
-        canGoForward={activeTab.historyIndex < activeTab.history.length - 1}
+        canGoBack={canStepTabHistory(tabs, activeTabId, "back")}
+        canGoForward={canStepTabHistory(tabs, activeTabId, "forward")}
         onToggleSidebar={handleToggleSidebar}
         onToggleSidePanel={handleToggleSidePanel}
         onGoBack={goBack}
