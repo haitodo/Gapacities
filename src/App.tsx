@@ -370,9 +370,11 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         const route = tab.history[tab.historyIndex];
         if (!route || route.kind === "object") return tab;
         const meta = describeRoute(route, bootstrap, lang);
-        if (meta.title === tab.title && meta.color === tab.color) return tab;
+        if (meta.title === tab.title && meta.color === tab.color && meta.icon === tab.icon) {
+          return tab;
+        }
         changed = true;
-        return { ...tab, title: meta.title, color: meta.color };
+        return { ...tab, title: meta.title, color: meta.color, icon: meta.icon };
       });
       return changed ? next : prev;
     });
@@ -887,7 +889,9 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
       if (!bootstrap) return;
       try {
         const tpl = (bootstrap.templates || []).find((x) => x.id === templateId);
-        const detail = await api.createObjectFromTemplate(templateId, null, null);
+        const fallbackTitle =
+          tpl && !tpl.defaultTitle.trim() ? translate(lang, "common.untitled") : null;
+        const detail = await api.createObjectFromTemplate(templateId, fallbackTitle, null);
         void refreshBootstrap(bootstrap.activeSpace.id);
         if (tpl) {
           pushToast(

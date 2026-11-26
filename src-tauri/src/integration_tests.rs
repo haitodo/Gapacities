@@ -2961,6 +2961,13 @@ fn templates_variable_engine_and_code_block_isolation() {
         "Prev 2026-11-24 / Next 2026-11-26 / 2026-W48"
     );
     assert_eq!(
+        resolve_template_variables(
+            "{{tomorrow:MM/DD (ddd)}} / {{yesterday:yyyy/MM/DD}}",
+            &ctx_ja
+        ),
+        "11/26 (木) / 2026/11/24"
+    );
+    assert_eq!(
         resolve_relative_date_token("$today", ctx_ja.target_date).as_deref(),
         Some("2026-11-25")
     );
@@ -3040,6 +3047,73 @@ fn templates_variable_engine_and_code_block_isolation() {
         created.blocks[1].content,
         "const tpl = \"{{date}} {date:YYYY}\";",
         "Code blocks must never expand template date variables"
+    );
+
+    // Split persistence: `save_template_blocks` updates blocks without clobbering metadata,
+    // and `update_template_meta` updates metadata/properties without clobbering blocks!
+    let after_blocks = rt
+        .db_mut()
+        .unwrap()
+        .save_template_blocks(
+            &tpl.id,
+            vec![BlockInput {
+                id: None,
+                sort_key: None,
+                block_type: "heading2".into(),
+                content: "**定例 {{date}}**".into(),
+                props: json!({
+                    "rich": [{ "type": "text", "text": "定例 {{date}}", "marks": [{ "type": "bold" }] }]
+                }),
+            }],
+        )
+        .unwrap();
+    assert_eq!(after_blocks.name, "RFC Blueprint");
+    assert_eq!(after_blocks.properties["status"], "Draft");
+    assert_eq!(after_blocks.blocks.len(), 1);
+    assert_eq!(after_blocks.blocks[0].content, "**定例 {{date}}**");
+
+    let after_meta = rt
+        .db_mut()
+        .unwrap()
+        .update_template_meta(UpdateTemplateMetaInput {
+            id: tpl.id.clone(),
+            type_id: None,
+            name: Some("Updated RFC Blueprint".into()),
+            description: Some("Split persistence verified".into()),
+            icon: None,
+            default_title: Some("RFC {{date}}".into()),
+            subtitle: None,
+            cover_color: None,
+            cover_media_id: None,
+            wide_mode: None,
+            properties: Some(json!({ "status": "Active" })),
+            tag_ids: None,
+            collection_ids: None,
+            sort_order: None,
+        })
+        .unwrap();
+    assert_eq!(after_meta.name, "Updated RFC Blueprint");
+    assert_eq!(after_meta.default_title, "RFC {{date}}");
+    assert_eq!(after_meta.properties["status"], "Active");
+    assert_eq!(
+        after_meta.blocks.len(),
+        1,
+        "update_template_meta must never overwrite blocks_json"
+    );
+    assert_eq!(after_meta.blocks[0].content, "**定例 {{date}}**");
+
+    // Instantiating from updated template expands default_title & content AND clears stale `props.rich`!
+    let created_split = rt
+        .db_mut()
+        .unwrap()
+        .create_object_from_template(&tpl.id, None, None, None)
+        .unwrap();
+    assert!(created_split.object.title.starts_with("RFC 20"));
+    assert_eq!(created_split.object.properties["status"], "Active");
+    assert!(created_split.blocks[0].content.starts_with("**定例 20"));
+    assert!(
+        created_split.blocks[0].props.get("rich").is_none(),
+        "Expanded block must drop stale pre-expansion rich AST"
     );
 
     drop(rt);

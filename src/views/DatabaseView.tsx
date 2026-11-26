@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Columns3,
+  Copy,
   ExternalLink,
   FileOutput,
   FolderPlus,
@@ -55,6 +56,7 @@ import {
   type ObjectTypeUiConfig,
 } from "../utils/preferences";
 import { extractHostname, looksLikeUrl, normalizeDisplayUrl } from "../utils/url";
+import { resolveTemplateVariables } from "../utils/templateVars";
 
 type FilterRule = SavedQueryFilterRule;
 const PAGE_SIZE = 100;
@@ -143,9 +145,10 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
       ? initialViewMode
       : resolveObjectTypeUiConfig(objectType).defaultView,
   );
-  const [activeSubView, setActiveSubView] = useState<"all" | "pinned" | `col:${string}`>(
-    initialPinnedOnly ? "pinned" : "all",
-  );
+  const [activeSubView, setActiveSubView] = useState<
+    "all" | "pinned" | "templates" | `col:${string}`
+  >(initialPinnedOnly ? "pinned" : "all");
+  const [confirmDeleteTplId, setConfirmDeleteTplId] = useState<string | null>(null);
   const [items, setItems] = useState<ObjectSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -297,7 +300,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   const handleCreateFromTemplate = async (tpl: ObjectTemplateSummary) => {
     setOpenMenu(null);
     try {
-      const created = await api.createObjectFromTemplate(tpl.id, null);
+      const fallbackTitle = tpl.defaultTitle.trim() ? null : t("common.untitled");
+      const created = await api.createObjectFromTemplate(tpl.id, fallbackTitle);
       onBootstrapRefresh?.();
       onToast(t("db.toast.createdFromTemplate", { name: tpl.name }), "success");
       onOpenObject(created.object.id);
@@ -1471,6 +1475,22 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
               </button>
             );
           })}
+          {objectType && !isWeblinkType && (templates.length > 0 || onCreateNewTemplate) && (
+            <button
+              type="button"
+              className={`db-view-pill ${activeSubView === "templates" ? "active" : ""}`}
+              onClick={() => {
+                setConfirmDeleteTplId(null);
+                setActiveSubView("templates");
+              }}
+            >
+              <Sparkles size={12.5} />
+              <span>{t("db.tab.templates")}</span>
+              {templates.length > 0 && (
+                <span style={{ fontSize: 11, opacity: 0.72 }}>{templates.length}</span>
+              )}
+            </button>
+          )}
         </div>
 
         {/* Exact Capacities Top-Right Grouped Control Pill Bar */}
@@ -1961,7 +1981,304 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
       {/* ==================== MAIN SCROLLABLE DATA BODY ==================== */}
       <div className="view-scroll">
         <div className="database-content" style={{ paddingTop: 6 }}>
-          {loading ? (
+          {activeSubView === "templates" && objectType ? (
+            templates.length === 0 ? (
+              <div className="empty-state">
+                <Sparkles size={22} style={{ color: "var(--accent)", marginBottom: 4 }} />
+                <div style={{ fontWeight: 650, fontSize: 14 }}>{t("db.templates.emptyTitle")}</div>
+                <p style={{ margin: "4px 0 14px", maxWidth: 420, fontSize: 12.5, color: "var(--text-muted)" }}>
+                  {t("db.templates.emptyDesc")}
+                </p>
+                {onCreateNewTemplate && (
+                  <button className="btn btn-primary" onClick={onCreateNewTemplate}>
+                    <Plus size={14} /> {t("settings.templates.newBtn")}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="template-cards-grid">
+                {templates.map((tpl) => {
+                  const isDef = objectType.defaultTemplateId === tpl.id;
+                  const badgeCol = tpl.coverColor || color;
+                  const resolvedDefTitle = tpl.defaultTitle.trim()
+                    ? resolveTemplateVariables(tpl.defaultTitle, lang)
+                    : "";
+                  const isConfirmingDel = confirmDeleteTplId === tpl.id;
+
+                  return (
+                    <div key={tpl.id} className="template-manage-card">
+                      <div style={{ display: "flex", alignItems: "flex-start", gap: 9 }}>
+                        <button
+                          type="button"
+                          className="type-icon-pill"
+                          style={{
+                            ...getTypeBadgeStyle(badgeCol),
+                            width: 30,
+                            height: 30,
+                            borderRadius: 8,
+                            cursor: onOpenTemplateEditor ? "pointer" : "default",
+                            flexShrink: 0,
+                          }}
+                          onClick={() => onOpenTemplateEditor?.(tpl.id)}
+                        >
+                          <StudioIcon name={tpl.icon || icon} size={15} color={badgeCol} />
+                        </button>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <button
+                              type="button"
+                              onClick={() => onOpenTemplateEditor?.(tpl.id)}
+                              style={{
+                                border: "none",
+                                background: "none",
+                                padding: 0,
+                                margin: 0,
+                                font: "inherit",
+                                fontWeight: 650,
+                                fontSize: 13.5,
+                                color: "var(--text-primary)",
+                                cursor: onOpenTemplateEditor ? "pointer" : "default",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                textAlign: "left",
+                              }}
+                            >
+                              {tpl.name}
+                            </button>
+                            {isDef && (
+                              <span
+                                className="badge-pill"
+                                style={{
+                                  background: "var(--warning-soft)",
+                                  color: "var(--warning)",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                ★ {t("template.studio.defaultBadge")}
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 12,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {tpl.description ||
+                              t("object.history.blocksCount", { count: tpl.blockCount })}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          className={`icon-btn ${isDef ? "active" : ""}`}
+                          style={{ width: 24, height: 24, flexShrink: 0 }}
+                          title={t("settings.templates.defaultStarTip")}
+                          onClick={async () => {
+                            try {
+                              const nextDef = isDef ? null : tpl.id;
+                              await api.setDefaultTemplate(
+                                bootstrap.activeSpace.id,
+                                objectType.id,
+                                nextDef,
+                              );
+                              onBootstrapRefresh?.();
+                              onToast(
+                                nextDef
+                                  ? t("template.studio.toast.defaultSet", {
+                                      name: tpl.name,
+                                      type: typeName(objectType),
+                                    })
+                                  : t("template.studio.toast.defaultCleared", {
+                                      type: typeName(objectType),
+                                    }),
+                                "success",
+                              );
+                            } catch (err) {
+                              onToast(extractErrorMessage(err, lang), "error");
+                            }
+                          }}
+                        >
+                          <Star
+                            size={13.5}
+                            fill={isDef ? "var(--warning)" : "none"}
+                            style={{ color: isDef ? "var(--warning)" : undefined }}
+                          />
+                        </button>
+                      </div>
+
+                      {resolvedDefTitle && (
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            padding: "4px 8px",
+                            borderRadius: 6,
+                            background: "var(--bg-canvas-subtle)",
+                            color: "var(--text-secondary)",
+                            fontFamily: "var(--font-mono)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          title={tpl.defaultTitle}
+                        >
+                          {resolvedDefTitle}
+                        </div>
+                      )}
+
+                      {tpl.tagIds.length > 0 && (
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                          {tpl.tagIds.slice(0, 4).map((tid) => {
+                            const tg = tagMap.get(tid);
+                            if (!tg) return null;
+                            return (
+                              <span
+                                key={tid}
+                                style={{
+                                  fontSize: 10.5,
+                                  padding: "1px 6px",
+                                  borderRadius: 4.5,
+                                  fontWeight: 500,
+                                  ...getTagBadgeStyle(tg.color),
+                                }}
+                              >
+                                #{tg.name}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                          marginTop: "auto",
+                          paddingTop: 6,
+                          borderTop: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          {objectType.slug !== "daily_note" && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              style={{ height: 25, padding: "0 9px", fontSize: 12 }}
+                              onClick={() => void handleCreateFromTemplate(tpl)}
+                            >
+                              <Plus size={12.5} />
+                              <span>{t("db.templates.useBtn")}</span>
+                            </button>
+                          )}
+                          {onOpenTemplateEditor && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              style={{ height: 25, padding: "0 9px", fontSize: 12 }}
+                              onClick={() => onOpenTemplateEditor(tpl.id)}
+                            >
+                              <Pencil size={11.5} />
+                              <span>{t("db.templates.editBtn")}</span>
+                            </button>
+                          )}
+                        </div>
+
+                        <div style={{ display: "flex", alignItems: "center", gap: 3 }}>
+                          {!isConfirmingDel ? (
+                            <>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                style={{ width: 24, height: 24 }}
+                                title={t("template.studio.duplicateBtn")}
+                                onClick={async () => {
+                                  try {
+                                    const copy = await api.duplicateTemplate(tpl.id);
+                                    onBootstrapRefresh?.();
+                                    onToast(
+                                      t("template.studio.toast.duplicated", { name: copy.name }),
+                                      "success",
+                                    );
+                                  } catch (err) {
+                                    onToast(extractErrorMessage(err, lang), "error");
+                                  }
+                                }}
+                              >
+                                <Copy size={12.5} />
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                style={{ width: 24, height: 24, color: "var(--danger)" }}
+                                title={t("template.studio.deleteBtn")}
+                                onClick={() => setConfirmDeleteTplId(tpl.id)}
+                              >
+                                <Trash2 size={12.5} />
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-danger"
+                                style={{ height: 23, padding: "0 7px", fontSize: 11 }}
+                                onClick={async () => {
+                                  try {
+                                    await api.deleteTemplate(tpl.id);
+                                    setConfirmDeleteTplId(null);
+                                    onBootstrapRefresh?.();
+                                    onToast(
+                                      t("db.toast.deletedTemplate", { name: tpl.name }),
+                                      "info",
+                                    );
+                                  } catch (err) {
+                                    onToast(extractErrorMessage(err, lang), "error");
+                                  }
+                                }}
+                              >
+                                {t("template.studio.confirmDeleteInline")}
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                style={{ width: 23, height: 23 }}
+                                onClick={() => setConfirmDeleteTplId(null)}
+                              >
+                                <X size={12} />
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {onCreateNewTemplate && (
+                  <button
+                    type="button"
+                    className="template-manage-card create-new"
+                    onClick={onCreateNewTemplate}
+                  >
+                    <Plus size={18} style={{ color: "var(--accent)" }} />
+                    <div style={{ fontWeight: 650, fontSize: 13, color: "var(--text-primary)" }}>
+                      {t("db.templates.createCardTitle")}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                      {t("db.templates.createCardDesc", { type: typeName(objectType) })}
+                    </div>
+                  </button>
+                )}
+              </div>
+            )
+          ) : loading ? (
             <div className="empty-state">{t("common.loading")}</div>
           ) : visibleItems.length === 0 ? (
             <div className="empty-state">
@@ -2044,29 +2361,31 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
           )}
 
           {/* Pagination + Capacities Subtle "+ New Object" Inline Footer */}
-          <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 14 }}>
-            {!loading && visibleItems.length > 0 && onCreateNew && (
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                style={{ color: "var(--text-muted)", fontSize: 13 }}
-                onClick={onCreateNew}
-              >
-                <Plus size={14} />
-                <span>{isWeblinkType ? t("db.newWeblinkFooter") : t("db.newObjectFooter")}</span>
-              </button>
-            )}
-            {!loading && hasMore && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={loadingMore}
-                onClick={handleLoadMore}
-              >
-                {loadingMore ? t("common.loading") : t("db.loadMore", { count: PAGE_SIZE })}
-              </button>
-            )}
-          </div>
+          {activeSubView !== "templates" && (
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 14 }}>
+              {!loading && visibleItems.length > 0 && onCreateNew && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  style={{ color: "var(--text-muted)", fontSize: 13 }}
+                  onClick={onCreateNew}
+                >
+                  <Plus size={14} />
+                  <span>{isWeblinkType ? t("db.newWeblinkFooter") : t("db.newObjectFooter")}</span>
+                </button>
+              )}
+              {!loading && hasMore && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={loadingMore}
+                  onClick={handleLoadMore}
+                >
+                  {loadingMore ? t("common.loading") : t("db.loadMore", { count: PAGE_SIZE })}
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

@@ -60,11 +60,16 @@ import type {
   FileDropTicketPayload,
   ObjectDetail,
   ObjectSummary,
+  ObjectTemplate,
   ObjectTemplateSummary,
   ObjectType,
   SearchHit,
   Tag,
 } from "../types/models";
+import {
+  TEMPLATE_VARIABLE_PRESETS,
+  resolveTemplateVariables,
+} from "../utils/templateVars";
 import { BlockContextMenu, type BlockWidthMode } from "./BlockContextMenu";
 import { CapacitiesPlusIcon, CapacitiesSixDotsIcon } from "./BlockHandleIcons";
 import { BlockSelectionBar } from "./BlockSelectionBar";
@@ -106,6 +111,7 @@ import {
   indentBlocks,
   insertAdjacentParagraph,
   insertNodeAfterOrReplaceEmptyBlock,
+  insertPlainTextAtSelection,
   isMarkActive,
   listTopLevelBlocks,
   moveBlocksByDelta,
@@ -113,6 +119,7 @@ import {
   reorderBlocksInView,
   replaceBlockWithNode,
   replaceRangeWithMention,
+  replaceRangeWithPlainText,
   replaceRangeWithTag,
   setBlocksWidth,
   setOrUpdateLink,
@@ -150,6 +157,7 @@ import {
 
 export interface BlockEditorHandle {
   focusFirstBlock: () => void;
+  insertTextAtCursor: (text: string) => void;
   flush: () => Promise<void>;
   undo: () => void;
   redo: () => void;
@@ -159,6 +167,7 @@ interface BlockEditorProps {
   objectId: string;
   spaceId: string;
   ownerKind?: "object" | "template";
+  readOnly?: boolean;
   currentTypeId?: string;
   initialBlocks: Block[];
   assetRefs?: Record<string, FileAssetSummary>;
@@ -173,8 +182,11 @@ interface BlockEditorProps {
   onAttachTags?: (tagIds: string[]) => void;
   onBootstrapRefresh?: () => void;
   onFocusTitle?: () => void;
+  onEditorFocus?: () => void;
+  onSavingChange?: (saving: boolean) => void;
   onOpenAddWeblink?: (initialUrl?: string) => void;
   onSaved?: (detail: ObjectDetail) => void;
+  onTemplateSaved?: (template: ObjectTemplate) => void;
   onCustomSaveBlocks?: (blocks: BlockInput[]) => Promise<Record<string, FileAssetSummary> | void>;
   onConflict?: () => void;
   onOpenObject: (objectId: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => void;
@@ -214,7 +226,7 @@ interface BlockDragState {
 }
 
 interface ActivePopoverState {
-  kind: "slash" | "mention" | "tag" | "quick_create" | "file_reuse";
+  kind: "slash" | "mention" | "tag" | "quick_create" | "file_reuse" | "template_var";
   blockId: string;
   from: number;
   to: number;
@@ -594,6 +606,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       objectId,
       spaceId,
       ownerKind = "object",
+      readOnly = false,
       currentTypeId,
       initialBlocks,
       assetRefs = {},
@@ -608,8 +621,11 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       onAttachTags,
       onBootstrapRefresh,
       onFocusTitle,
+      onEditorFocus,
+      onSavingChange,
       onOpenAddWeblink,
       onSaved,
+      onTemplateSaved,
       onCustomSaveBlocks,
       onConflict,
       onOpenObject,
@@ -710,14 +726,18 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
 
     // Live prop refs for stable ProseMirror callbacks
     const ownerKindRef = useRef(ownerKind);
+    const readOnlyRef = useRef(readOnly);
     const tagsRef = useRef<Tag[]>(tags);
     const objectTypesRef = useRef<ObjectType[]>(objectTypes);
     const editorPrefsRef = useRef<EditorPreferences | undefined>(editorPrefs);
     const onSavedRef = useRef(onSaved);
+    const onTemplateSavedRef = useRef(onTemplateSaved);
     const onCustomSaveBlocksRef = useRef(onCustomSaveBlocks);
     const onConflictRef = useRef(onConflict);
     const onToastRef = useRef(onToast);
     const onFocusTitleRef = useRef(onFocusTitle);
+    const onEditorFocusRef = useRef(onEditorFocus);
+    const onSavingChangeRef = useRef(onSavingChange);
     const onAttachTagRef = useRef(onAttachTag);
     const onAttachTagsRef = useRef(onAttachTags);
     const onBootstrapRefreshRef = useRef(onBootstrapRefresh);
@@ -725,14 +745,18 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     const langRef = useRef(lang);
 
     ownerKindRef.current = ownerKind;
+    readOnlyRef.current = readOnly;
     tagsRef.current = tags;
     objectTypesRef.current = objectTypes;
     editorPrefsRef.current = editorPrefs;
     onSavedRef.current = onSaved;
+    onTemplateSavedRef.current = onTemplateSaved;
     onCustomSaveBlocksRef.current = onCustomSaveBlocks;
     onConflictRef.current = onConflict;
     onToastRef.current = onToast;
     onFocusTitleRef.current = onFocusTitle;
+    onEditorFocusRef.current = onEditorFocus;
+    onSavingChangeRef.current = onSavingChange;
     onAttachTagRef.current = onAttachTag;
     onAttachTagsRef.current = onAttachTags;
     onBootstrapRefreshRef.current = onBootstrapRefresh;
@@ -777,11 +801,45 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     // ---------- Persistence & Optimistic Concurrency Queue ----------
     const executeSave = useCallback(
       (targetId: string, snapBlocks: LocalBlock[], fallbackRev?: number): Promise<void> => {
+        if (readOnlyRef.current) return Promise.resolve();
         const sortMap = objectIdRef.current === targetId ? knownSortKeysRef.current : undefined;
         const payload = localBlocksToBlockInputs(snapBlocks, sortMap);
         const customSave = onCustomSaveBlocksRef.current;
+
+        if (ownerKindRef.current === "template" && !customSave) {
+          const queued = enqueueObjectSave(`tpl:${targetId}`, async () => {
+            onSavingChangeRef.current?.(true);
+            try {
+              const savedTpl = await api.saveTemplateBlocks(targetId, payload);
+              if (objectIdRef.current === targetId) {
+                if (savedTpl.assetRefs) {
+                  setLocalAssetMap((prev) => ({ ...prev, ...savedTpl.assetRefs }));
+                }
+                onTemplateSavedRef.current?.(savedTpl);
+              }
+            } catch (e) {
+              if (objectIdRef.current === targetId && !dirtyTargetRef.current) {
+                dirtyTargetRef.current = {
+                  objectId: targetId,
+                  blocks: snapBlocks,
+                  revision: fallbackRev,
+                };
+              }
+              onToastRef.current(
+                translate(langRef.current, "editor.saveFailed", { error: extractErrorMessage(e) }),
+                "error",
+              );
+            } finally {
+              onSavingChangeRef.current?.(false);
+            }
+          });
+          inFlightSaveRef.current = queued;
+          return queued;
+        }
+
         if (customSave) {
           const queued = enqueueObjectSave(`tpl:${targetId}`, async () => {
+            onSavingChangeRef.current?.(true);
             try {
               const nextAssets = await customSave(payload);
               if (objectIdRef.current === targetId && nextAssets) {
@@ -799,6 +857,8 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
                 translate(langRef.current, "editor.saveFailed", { error: extractErrorMessage(e) }),
                 "error",
               );
+            } finally {
+              onSavingChangeRef.current?.(false);
             }
           });
           inFlightSaveRef.current = queued;
@@ -905,15 +965,17 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         setFocusedBlockId(nextFocusedId);
       }
 
-      if (view.composing) {
+      if (view.composing || readOnlyRef.current) {
         setPopover(null);
         setToolbarSnap(null);
         setCollapsedLinkPill(null);
         return;
       }
 
-      // 1. Popover trigger detection (/, +, @, [[, #)
-      const trigger = detectPopoverTrigger(state);
+      // 1. Popover trigger detection (/, +, @, [[, #, and {{ in Template Studio)
+      const trigger = detectPopoverTrigger(state, {
+        enableTemplateVars: ownerKindRef.current === "template",
+      });
       if (trigger && view.hasFocus()) {
         let coords = { left: 100, top: 100, bottom: 120 };
         try {
@@ -1397,6 +1459,46 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         .slice(0, 8);
     }, [popover, ownerKind, templates, currentTypeId, objectTypes, typeName]);
 
+    const filteredSlashTemplateVars = useMemo(() => {
+      if (!popover || popover.kind !== "slash" || ownerKind !== "template") return [];
+      const q = popover.query.trim().toLowerCase();
+      return TEMPLATE_VARIABLE_PRESETS.filter((v) => {
+        if (!q) return true;
+        return (
+          v.token.toLowerCase().includes(q) ||
+          v.labelJa.toLowerCase().includes(q) ||
+          v.labelEn.toLowerCase().includes(q) ||
+          v.keywords.toLowerCase().includes(q) ||
+          "variable".includes(q) ||
+          "変数".includes(q)
+        );
+      });
+    }, [popover, ownerKind]);
+
+    const filteredTemplateVars = useMemo(() => {
+      if (!popover || popover.kind !== "template_var") return [];
+      const q = popover.query.trim().toLowerCase();
+      return TEMPLATE_VARIABLE_PRESETS.filter((v) => {
+        if (!q) return true;
+        return (
+          v.token.toLowerCase().includes(q) ||
+          v.labelJa.toLowerCase().includes(q) ||
+          v.labelEn.toLowerCase().includes(q) ||
+          v.keywords.toLowerCase().includes(q)
+        );
+      });
+    }, [popover]);
+
+    const applyTemplateVariablePick = useCallback(
+      (pop: ActivePopoverState, token: string) => {
+        setPopover(null);
+        runImmediateStructuralAction((v) => {
+          replaceRangeWithPlainText(v, pop.from, pop.to, token);
+        });
+      },
+      [runImmediateStructuralAction],
+    );
+
     const filteredQuickTypes = useMemo(() => {
       if (!popover || popover.kind !== "quick_create") return [];
       const q = popover.query;
@@ -1846,14 +1948,19 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       if (!pop) return false;
       const count =
         pop.kind === "slash"
-          ? filteredSlash.length + filteredSlashTemplates.length + filteredSlashTypes.length
-          : pop.kind === "mention"
-            ? mentionHits.length + inlineCreateTypes.length
-            : pop.kind === "tag"
-              ? filteredInlineTags.length + (pop.query.trim() && !exactInlineTagMatch ? 1 : 0)
-              : pop.kind === "file_reuse"
-                ? reusableFiles.length
-                : filteredQuickTypes.length;
+          ? filteredSlash.length +
+            filteredSlashTemplateVars.length +
+            filteredSlashTemplates.length +
+            filteredSlashTypes.length
+          : pop.kind === "template_var"
+            ? filteredTemplateVars.length
+            : pop.kind === "mention"
+              ? mentionHits.length + inlineCreateTypes.length
+              : pop.kind === "tag"
+                ? filteredInlineTags.length + (pop.query.trim() && !exactInlineTagMatch ? 1 : 0)
+                : pop.kind === "file_reuse"
+                  ? reusableFiles.length
+                  : filteredQuickTypes.length;
 
       if (e.key === "ArrowDown" && count > 0) {
         e.preventDefault();
@@ -1873,18 +1980,23 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       if (e.key === "Enter" && count > 0) {
         e.preventDefault();
         if (pop.kind === "slash") {
+          const varEnd = filteredSlash.length + filteredSlashTemplateVars.length;
+          const tplEnd = varEnd + filteredSlashTemplates.length;
           if (pop.index < filteredSlash.length) {
             void applySlashAction(pop, filteredSlash[pop.index].type);
-          } else if (pop.index < filteredSlash.length + filteredSlashTemplates.length) {
-            const tpl = filteredSlashTemplates[pop.index - filteredSlash.length];
+          } else if (pop.index < varEnd) {
+            const vPreset = filteredSlashTemplateVars[pop.index - filteredSlash.length];
+            if (vPreset) applyTemplateVariablePick(pop, vPreset.token);
+          } else if (pop.index < tplEnd) {
+            const tpl = filteredSlashTemplates[pop.index - varEnd];
             if (tpl) void applySlashInsertTemplate(pop, tpl);
           } else {
-            const ot =
-              filteredSlashTypes[
-                pop.index - filteredSlash.length - filteredSlashTemplates.length
-              ];
+            const ot = filteredSlashTypes[pop.index - tplEnd];
             if (ot) void applyQuickCreate(pop, ot);
           }
+        } else if (pop.kind === "template_var") {
+          const vPreset = filteredTemplateVars[pop.index];
+          if (vPreset) applyTemplateVariablePick(pop, vPreset.token);
         } else if (pop.kind === "mention") {
           if (pop.index < mentionHits.length) {
             applyMentionPick(pop, mentionHits[pop.index]);
@@ -2173,6 +2285,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       const view = new EditorView(mountEl, {
         state,
         nodeViews,
+        editable: () => !readOnlyRef.current,
         attributes: () => ({
           class: "pm-editor-content",
           spellcheck: editorPrefsRef.current?.disableSpellcheck ? "false" : "true",
@@ -2349,6 +2462,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             return false;
           },
           focus(v) {
+            onEditorFocusRef.current?.();
             if (blockMenuRef.current) setBlockMenu(null);
             if (selectedIdsRef.current.size > 0) setSelectedIds(new Set());
             syncUiFromView(v);
@@ -2496,7 +2610,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       view.focus();
     }, []);
 
-    useImperativeHandle(
+      useImperativeHandle(
       ref,
       () => ({
         focusFirstBlock: () => {
@@ -2507,11 +2621,17 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             focusBlockById(view, entries[0].id, "end");
           }
         },
+        insertTextAtCursor: (text: string) => {
+          if (!text || readOnlyRef.current) return;
+          runImmediateStructuralAction((v) => {
+            insertPlainTextAtSelection(v, text);
+          });
+        },
         flush: flushPending,
         undo: handleUndo,
         redo: handleRedo,
       }),
-      [flushPending, handleUndo, handleRedo],
+      [flushPending, handleUndo, handleRedo, runImmediateStructuralAction],
     );
 
     useEffect(() => {
@@ -3728,12 +3848,55 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
                     </>
                   )}
 
-                  {filteredSlashTemplates.length > 0 && (
+                  {filteredSlashTemplateVars.length > 0 && (
                     <>
                       {filteredSlash.length > 0 && <div className="popover-sep" />}
+                      <div className="popover-heading">{t("editor.popover.insertVariable")}</div>
+                      {filteredSlashTemplateVars.map((vPreset, vi) => {
+                        const flatIdx = filteredSlash.length + vi;
+                        const preview = resolveTemplateVariables(vPreset.token, lang);
+                        return (
+                          <button
+                            key={vPreset.token}
+                            className={`popover-item ${popover.index === flatIdx ? "active" : ""}`}
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              applyTemplateVariablePick(popover, vPreset.token);
+                            }}
+                          >
+                            <Sparkles size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                <code
+                                  style={{
+                                    fontFamily: "var(--font-mono)",
+                                    fontSize: 11.5,
+                                    color: "var(--accent)",
+                                    fontWeight: 600,
+                                  }}
+                                >
+                                  {vPreset.token}
+                                </code>
+                              </div>
+                              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                {lang === "ja" ? vPreset.labelJa : vPreset.labelEn} · {preview}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
+
+                  {filteredSlashTemplates.length > 0 && (
+                    <>
+                      {(filteredSlash.length > 0 || filteredSlashTemplateVars.length > 0) && (
+                        <div className="popover-sep" />
+                      )}
                       <div className="popover-heading">{t("editor.popover.insertTemplate")}</div>
                       {filteredSlashTemplates.map((tpl, ti) => {
-                        const flatIdx = filteredSlash.length + ti;
+                        const flatIdx =
+                          filteredSlash.length + filteredSlashTemplateVars.length + ti;
                         const ot = objectTypes.find((x) => x.id === tpl.typeId);
                         const badgeColor = tpl.coverColor || ot?.color || "#6366F1";
                         return (
@@ -3773,13 +3936,16 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
 
                   {filteredSlashTypes.length > 0 && (
                     <>
-                      {(filteredSlash.length > 0 || filteredSlashTemplates.length > 0) && (
-                        <div className="popover-sep" />
-                      )}
+                      {(filteredSlash.length > 0 ||
+                        filteredSlashTemplateVars.length > 0 ||
+                        filteredSlashTemplates.length > 0) && <div className="popover-sep" />}
                       <div className="popover-heading">{t("editor.popover.createObject")}</div>
                       {filteredSlashTypes.map((ot, oi) => {
                         const flatIdx =
-                          filteredSlash.length + filteredSlashTemplates.length + oi;
+                          filteredSlash.length +
+                          filteredSlashTemplateVars.length +
+                          filteredSlashTemplates.length +
+                          oi;
                         return (
                           <button
                             key={ot.id}
@@ -3807,12 +3973,67 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
                   )}
 
                   {filteredSlash.length === 0 &&
+                    filteredSlashTemplateVars.length === 0 &&
                     filteredSlashTemplates.length === 0 &&
                     filteredSlashTypes.length === 0 && (
                       <div style={{ padding: 10, fontSize: 12.5, color: "var(--text-muted)" }}>
                         {t("editor.popover.noMatchingCmd")}
                       </div>
                     )}
+                </>
+              )}
+
+              {popover.kind === "template_var" && (
+                <>
+                  <div className="popover-heading">{t("editor.popover.insertVariable")}</div>
+                  {filteredTemplateVars.length === 0 ? (
+                    <div style={{ padding: 10, fontSize: 12.5, color: "var(--text-muted)" }}>
+                      {t("editor.popover.noMatchingVar")}
+                    </div>
+                  ) : (
+                    filteredTemplateVars.map((vPreset, vi) => {
+                      const preview = resolveTemplateVariables(vPreset.token, lang);
+                      return (
+                        <button
+                          key={vPreset.token}
+                          className={`popover-item ${popover.index === vi ? "active" : ""}`}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            applyTemplateVariablePick(popover, vPreset.token);
+                          }}
+                        >
+                          <Sparkles size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                              <code
+                                style={{
+                                  fontFamily: "var(--font-mono)",
+                                  fontSize: 11.5,
+                                  color: "var(--accent)",
+                                  fontWeight: 600,
+                                }}
+                              >
+                                {vPreset.token}
+                              </code>
+                              <span
+                                style={{
+                                  fontSize: 11,
+                                  color: "var(--text-muted)",
+                                  fontFamily: "var(--font-mono)",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {preview}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {lang === "ja" ? vPreset.labelJa : vPreset.labelEn}
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })
+                  )}
                 </>
               )}
 

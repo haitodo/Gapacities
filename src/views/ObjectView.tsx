@@ -378,8 +378,13 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
       setTypeCfg(resolveObjectTypeUiConfig(findObjType(d.object.typeId)));
       onDetailLoaded(d);
 
-      // Capacities behavior: Newly created Untitled objects auto-focus & select Title so you can type right away!
-      if (isUntitledTitle(d.object.title) && d.object.wordCount === 0) {
+      // Capacities behavior: Newly created Untitled objects (including freshly instantiated template pages)
+      // auto-focus & select Title so you can type right away!
+      const createdAgeMs = Date.now() - Date.parse(d.object.createdAt);
+      const isFreshlyCreated =
+        d.object.wordCount === 0 ||
+        (d.object.revision === 1 && createdAgeMs >= 0 && createdAgeMs < 10_000);
+      if (isUntitledTitle(d.object.title) && isFreshlyCreated) {
         requestAnimationFrame(() => {
           if (objectIdRef.current !== targetId) return;
           const el = titleInputRef.current;

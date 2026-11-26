@@ -149,6 +149,22 @@ describe("ProseMirror WYSIWYG commands & invariants", () => {
       to: 6,
       query: "head",
     });
+
+    // Template dynamic variable `{{` trigger (enabled only in Template Studio)
+    let varState = createTestState([
+      { id: "p3", blockType: "paragraph", content: "定例 {{da", props: {} },
+    ]);
+    varState = varState.apply(
+      varState.tr.setSelection(TextSelection.create(varState.doc, 8)),
+    );
+    expect(detectPopoverTrigger(varState)).toBeNull();
+    expect(detectPopoverTrigger(varState, { enableTemplateVars: true })).toEqual({
+      kind: "template_var",
+      blockId: "p3",
+      from: 4,
+      to: 8,
+      query: "da",
+    });
   });
 
   it("enforces unique block IDs automatically when duplicate block IDs are inserted", () => {

@@ -305,12 +305,13 @@ export interface ObjectTemplateSummary {
   defaultTitle: string;
   subtitle: string;
   coverColor: string | null;
-  coverMediaId: string | null;
+  hasCoverMedia: boolean;
   wideMode: boolean;
   blockCount: number;
   tagIds: string[];
   collectionIds: string[];
   sortOrder: number;
+  createdAt: string;
   updatedAt: string;
 }
 

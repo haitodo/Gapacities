@@ -142,9 +142,12 @@ fn month_names(month: u32, is_ja: bool) -> (&'static str, &'static str) {
 
 /// Safe custom date/time formatter supporting Capacities / Day.js style tokens (`YYYY`, `YY`, `MMMM`, `MMM`,
 /// `MM`, `M`, `DD`, `D`, `dddd`, `ddd`, `GGGG`, `WW`, `W`, `HH`, `mm`, `ss`, and `[literal]` escapes).
-fn format_custom_date_pattern(pattern: &str, ctx: &TemplateVarContext) -> String {
+fn format_custom_date_pattern_for_date(
+    pattern: &str,
+    d: NaiveDate,
+    ctx: &TemplateVarContext,
+) -> String {
     let is_ja = ctx.lang == "ja";
-    let d = ctx.target_date;
     let t = ctx.now.time();
     let iso_wk = d.iso_week();
     let (wd_short, wd_long) = weekday_names(d.weekday(), is_ja);
@@ -162,7 +165,7 @@ fn format_custom_date_pattern(pattern: &str, ctx: &TemplateVarContext) -> String
             i += end_rel + 2;
             continue;
         }
-        if rest.starts_with("YYYY") {
+        if rest.starts_with("YYYY") || rest.starts_with("yyyy") {
             out.push_str(&format!("{:04}", d.year()));
             i += 4;
         } else if rest.starts_with("GGGG") {
@@ -220,6 +223,10 @@ fn format_custom_date_pattern(pattern: &str, ctx: &TemplateVarContext) -> String
     out
 }
 
+fn format_custom_date_pattern(pattern: &str, ctx: &TemplateVarContext) -> String {
+    format_custom_date_pattern_for_date(pattern, ctx.target_date, ctx)
+}
+
 fn evaluate_single_token(expr: &str, ctx: &TemplateVarContext) -> Option<String> {
     let trimmed = expr.trim();
     if trimmed.is_empty() || trimmed.len() > 80 {
@@ -245,18 +252,27 @@ fn evaluate_single_token(expr: &str, ctx: &TemplateVarContext) -> Option<String>
             d.format("%Y-%m-%d"),
             ctx.now.format("%H:%M")
         )),
+        ("datetime", Some(fmt)) if !fmt.is_empty() => Some(format_custom_date_pattern(fmt, ctx)),
         ("yesterday", None) => Some(
             d.checked_sub_days(Days::new(1))
                 .unwrap_or(d)
                 .format("%Y-%m-%d")
                 .to_string(),
         ),
+        ("yesterday", Some(fmt)) if !fmt.is_empty() => {
+            let prev = d.checked_sub_days(Days::new(1)).unwrap_or(d);
+            Some(format_custom_date_pattern_for_date(fmt, prev, ctx))
+        }
         ("tomorrow", None) => Some(
             d.checked_add_days(Days::new(1))
                 .unwrap_or(d)
                 .format("%Y-%m-%d")
                 .to_string(),
         ),
+        ("tomorrow", Some(fmt)) if !fmt.is_empty() => {
+            let next = d.checked_add_days(Days::new(1)).unwrap_or(d);
+            Some(format_custom_date_pattern_for_date(fmt, next, ctx))
+        }
         ("weekday", None) => Some(weekday_names(d.weekday(), is_ja).0.to_string()),
         ("weekday_full", None) => Some(weekday_names(d.weekday(), is_ja).1.to_string()),
         ("week", None) => {
@@ -354,13 +370,22 @@ pub(super) fn resolve_template_blocks(
             } else {
                 resolve_template_variables(&b.content, ctx)
             };
+            let content_changed = content != b.content;
             let mut props = b.props.clone();
             if let Some(pmap) = props.as_object_mut() {
+                if content_changed {
+                    pmap.remove("rich");
+                }
                 if !is_code {
                     for text_key in ["details", "caption", "label"] {
                         if let Some(s) = pmap.get(text_key).and_then(|v| v.as_str()) {
                             let expanded = resolve_template_variables(s, ctx);
-                            pmap.insert(text_key.to_string(), Value::String(expanded));
+                            if expanded != s {
+                                pmap.insert(text_key.to_string(), Value::String(expanded));
+                                if text_key == "details" {
+                                    pmap.remove("detailsRich");
+                                }
+                            }
                         }
                     }
                 }
@@ -828,6 +853,261 @@ impl Database {
         sp.commit()?;
 
         self.get_template(&id)
+    }
+
+    /// Partial metadata & properties patch for an existing template without touching `blocks_json`.
+    /// Eliminates race conditions between debounced metadata inputs and ProseMirror block saves.
+    pub fn update_template_meta(&mut self, input: UpdateTemplateMetaInput) -> AppResult<ObjectTemplate> {
+        let sql = format!("SELECT {SELECT_TEMPLATE_COLS} FROM object_templates WHERE id = ?1");
+        let existing = self
+            .conn
+            .prepare_cached(&sql)?
+            .query_row(params![&input.id], map_template_full_row)
+            .optional()?
+            .ok_or_else(|| AppError::NotFound("template".into()))?;
+
+        let type_id = match input.type_id {
+            Some(ref tid) if !tid.trim().is_empty() => {
+                let clean_tid = tid.trim().to_string();
+                let type_exists: bool = self
+                    .conn
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM object_types WHERE id = ?1 AND space_id = ?2)",
+                    )?
+                    .query_row(params![&clean_tid, &existing.space_id], |r| {
+                        Ok(r.get::<_, i64>(0)? != 0)
+                    })?;
+                if !type_exists {
+                    return Err(AppError::NotFound("object type".into()));
+                }
+                clean_tid
+            }
+            _ => existing.type_id.clone(),
+        };
+
+        let name = match input.name {
+            Some(ref n) if !n.trim().is_empty() => {
+                security::validate_non_empty(n, 80, "template name")?
+            }
+            _ => existing.name.clone(),
+        };
+
+        let icon = match input.icon {
+            Some(ref ic) if !ic.trim().is_empty() => {
+                security::validate_non_empty(ic, 40, "icon")?
+            }
+            _ => existing.icon.clone(),
+        };
+
+        let description = match input.description {
+            Some(ref d) => {
+                security::validate_text_len(d, 400, "description")?;
+                d.trim().to_string()
+            }
+            None => existing.description.clone(),
+        };
+
+        let default_title = match input.default_title {
+            Some(ref dt) => {
+                security::validate_text_len(dt, 240, "default title")?;
+                dt.trim().to_string()
+            }
+            None => existing.default_title.clone(),
+        };
+
+        let subtitle = match input.subtitle {
+            Some(ref sub) => {
+                security::validate_text_len(sub, 500, "subtitle")?;
+                sub.trim().to_string()
+            }
+            None => existing.subtitle.clone(),
+        };
+
+        let cover_color = match input.cover_color {
+            Some(Some(c)) if !c.trim().is_empty() => Some(security::validate_color(&c)?),
+            Some(_) => None,
+            None => existing.cover_color.clone(),
+        };
+
+        let cover_media_id = match input.cover_media_id {
+            Some(Some(cid)) if !cid.trim().is_empty() => Some(cid.trim().to_string()),
+            Some(_) => None,
+            None => existing.cover_media_id.clone(),
+        };
+
+        if let Some(ref cid) = cover_media_id {
+            let valid_cover: bool = self
+                .conn
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM file_assets WHERE id = ?1 AND space_id = ?2 AND protection = 0)",
+                )?
+                .query_row(params![cid, &existing.space_id], |r| Ok(r.get::<_, i64>(0)? != 0))?;
+            if !valid_cover {
+                return Err(AppError::Validation(
+                    "テンプレートのカバー画像は通常保護区分（非機密）のファイルのみ指定できます。".into(),
+                ));
+            }
+        }
+
+        let wide_mode = input.wide_mode.unwrap_or(existing.wide_mode);
+        let props_val = match input.properties {
+            Some(p) if p.is_object() => p,
+            Some(_) => json!({}),
+            None => existing.properties.clone(),
+        };
+        let tag_ids = match input.tag_ids {
+            Some(ref raw) => self.filter_existing_tag_ids(&existing.space_id, raw)?,
+            None => existing.tag_ids.clone(),
+        };
+        let collection_ids = match input.collection_ids {
+            Some(ref raw) => self.filter_existing_collection_ids(&existing.space_id, raw)?,
+            None => existing.collection_ids.clone(),
+        };
+        let sort_order = input.sort_order.unwrap_or(existing.sort_order);
+
+        let props_str = serde_json::to_string(&props_val)?;
+        let tags_str = serde_json::to_string(&tag_ids)?;
+        let cols_str = serde_json::to_string(&collection_ids)?;
+        let now = now_iso();
+        let hlc = self.hlc.tick();
+
+        let sp = self.conn.savepoint()?;
+        sp.execute(
+            "UPDATE object_templates
+             SET type_id = ?1, name = ?2, description = ?3, icon = ?4, default_title = ?5,
+                 subtitle = ?6, cover_color = ?7, cover_media_id = ?8, wide_mode = ?9,
+                 properties_json = ?10, tag_ids_json = ?11, collection_ids_json = ?12,
+                 sort_order = ?13, hlc = ?14, updated_at = ?15
+             WHERE id = ?16 AND space_id = ?17",
+            params![
+                &type_id,
+                &name,
+                &description,
+                &icon,
+                &default_title,
+                &subtitle,
+                &cover_color,
+                &cover_media_id,
+                if wide_mode { 1 } else { 0 },
+                &props_str,
+                &tags_str,
+                &cols_str,
+                sort_order,
+                &hlc,
+                &now,
+                &existing.id,
+                &existing.space_id,
+            ],
+        )?;
+
+        if existing.type_id != type_id {
+            sp.execute(
+                "UPDATE object_types SET default_template_id = NULL, hlc = ?1, updated_at = ?2
+                 WHERE id = ?3 AND default_template_id = ?4",
+                params![&hlc, &now, &existing.type_id, &existing.id],
+            )?;
+            record_sync_change_conn(
+                &sp,
+                "object_type",
+                &existing.type_id,
+                Some(&existing.space_id),
+                ChangeOp::Upsert,
+                &hlc,
+            )?;
+        }
+
+        sync_template_asset_refs_conn(
+            &sp,
+            &existing.space_id,
+            &existing.id,
+            cover_media_id.as_deref(),
+            &props_val,
+            &existing.blocks,
+        )?;
+        record_sync_change_conn(
+            &sp,
+            "object_template",
+            &existing.id,
+            Some(&existing.space_id),
+            ChangeOp::Upsert,
+            &hlc,
+        )?;
+        sp.commit()?;
+
+        self.get_template(&existing.id)
+    }
+
+    /// Dedicated block-only persistence for templates (used directly by `BlockEditor` when `ownerKind == "template"`).
+    /// Never overwrites template metadata, default title, properties, or tags.
+    pub fn save_template_blocks(
+        &mut self,
+        template_id: &str,
+        blocks: Vec<BlockInput>,
+    ) -> AppResult<ObjectTemplate> {
+        let row: Option<(String, Option<String>, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT space_id, cover_media_id, properties_json FROM object_templates WHERE id = ?1",
+            )?
+            .query_row(params![template_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((space_id, cover_media_id, props_raw)) = row else {
+            return Err(AppError::NotFound("template".into()));
+        };
+        let props_val: Value = serde_json::from_str(&props_raw).unwrap_or_else(|_| json!({}));
+
+        let mut clean_blocks: Vec<BlockInput> = Vec::with_capacity(blocks.len().max(1));
+        for b in &blocks {
+            let btype = security::validate_block_type(&b.block_type)?;
+            security::validate_text_len(&b.content, 50_000, "block content")?;
+            clean_blocks.push(BlockInput {
+                id: b.id.clone(),
+                sort_key: None,
+                block_type: btype.to_string(),
+                content: b.content.clone(),
+                props: b.props.clone(),
+            });
+        }
+        if clean_blocks.is_empty() {
+            clean_blocks.push(BlockInput {
+                id: None,
+                sort_key: None,
+                block_type: "paragraph".into(),
+                content: String::new(),
+                props: json!({}),
+            });
+        }
+
+        let blocks_str = serde_json::to_string(&clean_blocks)?;
+        let now = now_iso();
+        let hlc = self.hlc.tick();
+
+        let sp = self.conn.savepoint()?;
+        sp.execute(
+            "UPDATE object_templates
+             SET blocks_json = ?1, hlc = ?2, updated_at = ?3
+             WHERE id = ?4 AND space_id = ?5",
+            params![&blocks_str, &hlc, &now, template_id, &space_id],
+        )?;
+        sync_template_asset_refs_conn(
+            &sp,
+            &space_id,
+            template_id,
+            cover_media_id.as_deref(),
+            &props_val,
+            &clean_blocks,
+        )?;
+        record_sync_change_conn(
+            &sp,
+            "object_template",
+            template_id,
+            Some(&space_id),
+            ChangeOp::Upsert,
+            &hlc,
+        )?;
+        sp.commit()?;
+
+        self.get_template(template_id)
     }
 
     pub fn duplicate_template(&mut self, template_id: &str) -> AppResult<ObjectTemplate> {

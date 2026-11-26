@@ -409,6 +409,8 @@ pub fn run() {
             commands::list_templates,
             commands::get_template,
             commands::upsert_template,
+            commands::update_template_meta,
+            commands::save_template_blocks,
             commands::duplicate_template,
             commands::set_default_template,
             commands::delete_template,

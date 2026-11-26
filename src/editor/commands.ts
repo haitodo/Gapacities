@@ -699,8 +699,57 @@ export function replaceRangeWithTag(
   view.focus();
 }
 
+export function replaceRangeWithPlainText(
+  view: EditorView,
+  from: number,
+  to: number,
+  text: string,
+): void {
+  const tr = view.state.tr.insertText(text, from, to);
+  const nextPos = Math.min(from + text.length, tr.doc.content.size);
+  tr.setSelection(TextSelection.create(tr.doc, nextPos));
+  view.dispatch(tr.scrollIntoView());
+  view.focus();
+}
+
+export function insertPlainTextAtSelection(view: EditorView, text: string): void {
+  const { state } = view;
+  const { selection } = state;
+  if (selection.$from.parent.isTextblock) {
+    const tr = state.tr.insertText(text, selection.from, selection.to);
+    const nextPos = Math.min(selection.from + text.length, tr.doc.content.size);
+    tr.setSelection(TextSelection.create(tr.doc, nextPos));
+    view.dispatch(tr.scrollIntoView());
+    view.focus();
+    return;
+  }
+
+  // Fallback when an atom/non-text block is selected: insert into last textblock or append a paragraph
+  const entries = listTopLevelBlocks(state.doc);
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.node.isTextblock) {
+      const insertPos = entry.pos + entry.node.nodeSize - 1;
+      const tr = state.tr.insertText(text, insertPos, insertPos);
+      tr.setSelection(TextSelection.create(tr.doc, insertPos + text.length));
+      view.dispatch(tr.scrollIntoView());
+      view.focus();
+      return;
+    }
+  }
+
+  const newParaId = makeBlockId();
+  const newPara = gapacitiesSchema.nodes.paragraph.create(
+    { id: newParaId, width: "standard" },
+    text ? gapacitiesSchema.text(text) : null,
+  );
+  const nextChildren = [...entries.map((e) => e.node), newPara];
+  replaceTopLevelChildren(view, nextChildren, newParaId, "end");
+  view.focus();
+}
+
 export interface PopoverTriggerMatch {
-  kind: "slash" | "mention" | "tag" | "quick_create";
+  kind: "slash" | "mention" | "tag" | "quick_create" | "template_var";
   blockId: string;
   from: number;
   to: number;
@@ -710,9 +759,12 @@ export interface PopoverTriggerMatch {
 
 /**
  * Inspects the current collapsed caret inside a non-code textblock to detect
- * Capacities `/`, `+`, `@`, `[[`, and `#` inline triggers cleanly without crossing atom nodes.
+ * Capacities `/`, `+`, `@`, `[[`, `#` (and `{{` inside Template Studio) inline triggers cleanly without crossing atom nodes.
  */
-export function detectPopoverTrigger(state: EditorState): PopoverTriggerMatch | null {
+export function detectPopoverTrigger(
+  state: EditorState,
+  options?: { enableTemplateVars?: boolean },
+): PopoverTriggerMatch | null {
   const { selection } = state;
   if (!selection.empty || !(selection instanceof TextSelection)) return null;
 
@@ -729,6 +781,23 @@ export function detectPopoverTrigger(state: EditorState): PopoverTriggerMatch | 
   const segment = textBeforeNode.text;
   const segmentStartPos = $from.pos - segment.length;
   const isAtBlockStart = $from.parentOffset === segment.length;
+
+  // 0. Template dynamic variable trigger `{{` (only inside Template Studio)
+  if (options?.enableTemplateVars) {
+    const varIdx = segment.lastIndexOf("{{");
+    if (varIdx !== -1) {
+      const tail = segment.slice(varIdx + 2);
+      if (!tail.includes("}}") && !tail.includes("}") && !tail.includes("\n")) {
+        return {
+          kind: "template_var",
+          blockId: topBlock.id,
+          from: segmentStartPos + varIdx,
+          to: $from.pos,
+          query: tail.toLowerCase(),
+        };
+      }
+    }
+  }
 
   // 1. Slash command (at start of block)
   if (isAtBlockStart && segment.startsWith("/")) {

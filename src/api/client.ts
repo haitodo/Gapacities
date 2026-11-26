@@ -246,6 +246,24 @@ export const api = {
     sortOrder?: number;
     setAsDefault?: boolean;
   }) => invoke<ObjectTemplate>("upsert_template", { input }),
+  updateTemplateMeta: (input: {
+    id: string;
+    typeId?: string;
+    name?: string;
+    description?: string;
+    icon?: string;
+    defaultTitle?: string;
+    subtitle?: string;
+    coverColor?: string | null;
+    coverMediaId?: string | null;
+    wideMode?: boolean;
+    properties?: Record<string, unknown>;
+    tagIds?: string[];
+    collectionIds?: string[];
+    sortOrder?: number;
+  }) => invoke<ObjectTemplate>("update_template_meta", { input }),
+  saveTemplateBlocks: (templateId: string, blocks: BlockInput[]) =>
+    invoke<ObjectTemplate>("save_template_blocks", { templateId, blocks }),
   duplicateTemplate: (templateId: string) =>
     invoke<ObjectTemplate>("duplicate_template", { templateId }),
   setDefaultTemplate: (spaceId: string, typeId: string, templateId: string | null) =>

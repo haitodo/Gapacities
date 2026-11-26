@@ -773,6 +773,38 @@ pub struct UpsertTemplateInput {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UpdateTemplateMetaInput {
+    pub id: String,
+    #[serde(default)]
+    pub type_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub default_title: Option<String>,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub cover_color: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub cover_media_id: Option<Option<String>>,
+    #[serde(default)]
+    pub wide_mode: Option<bool>,
+    #[serde(default)]
+    pub properties: Option<Value>,
+    #[serde(default)]
+    pub tag_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub collection_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub sort_order: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SaveObjectAsTemplateInput {
     pub object_id: String,
     pub name: String,

@@ -1891,6 +1891,26 @@ pub async fn upsert_template(
 }
 
 #[tauri::command]
+pub async fn update_template_meta(
+    state: State<'_, AppState>,
+    input: UpdateTemplateMetaInput,
+) -> AppResult<ObjectTemplate> {
+    run_blocking(&state, move |rt| rt.db_mut()?.update_template_meta(input)).await
+}
+
+#[tauri::command]
+pub async fn save_template_blocks(
+    state: State<'_, AppState>,
+    template_id: String,
+    blocks: Vec<BlockInput>,
+) -> AppResult<ObjectTemplate> {
+    run_blocking(&state, move |rt| {
+        rt.db_mut()?.save_template_blocks(&template_id, blocks)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn duplicate_template(
     state: State<'_, AppState>,
     template_id: String,

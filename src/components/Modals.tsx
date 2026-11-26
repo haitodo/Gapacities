@@ -76,8 +76,11 @@ export const QuickCreateModal: React.FC<{
     if (!typeId || creating) return;
     setCreating(true);
     try {
+      const chosenTpl = templates.find((x) => x.id === selectedTemplateId);
+      const fallbackTitle =
+        title.trim() || (chosenTpl && !chosenTpl.defaultTitle.trim() ? t("common.untitled") : null);
       const detail = selectedTemplateId
-        ? await api.createObjectFromTemplate(selectedTemplateId, title.trim() || null)
+        ? await api.createObjectFromTemplate(selectedTemplateId, fallbackTitle)
         : await api.createObject(
             {
               spaceId: bootstrap.activeSpace.id,

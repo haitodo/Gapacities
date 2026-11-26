@@ -6,14 +6,29 @@ type ObjectUpdateListener = (detail: ObjectDetail) => void;
 const flushers = new Map<string, FlushFn>();
 const objectUpdateListeners = new Set<ObjectUpdateListener>();
 const objectSaveQueues = new Map<string, Promise<unknown>>();
+const activeSaveKeys = new Set<string>();
 
 /**
  * Serialize all mutating saves (block writes & meta updates) for the same objectId
  * so rapid consecutive edits never collide on optimistic-concurrency revision checks.
+ *
+ * Includes a re-entrancy guard (`activeSaveKeys`) so if an active save callback
+ * invokes `enqueueObjectSave` for the same key, it runs inline rather than
+ * self-deadlocking behind its own unsettled queue tail.
  */
 export function enqueueObjectSave<T>(objectId: string, fn: () => Promise<T>): Promise<T> {
+  if (activeSaveKeys.has(objectId)) {
+    return Promise.resolve().then(fn);
+  }
   const prev = objectSaveQueues.get(objectId) ?? Promise.resolve();
-  const next = prev.catch(() => {}).then(fn);
+  const next = prev.catch(() => {}).then(async () => {
+    activeSaveKeys.add(objectId);
+    try {
+      return await fn();
+    } finally {
+      activeSaveKeys.delete(objectId);
+    }
+  });
   const tail = next.catch(() => {});
   objectSaveQueues.set(objectId, tail);
   void tail.finally(() => {
