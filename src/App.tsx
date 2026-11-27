@@ -4,7 +4,15 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CircleDashed, Languages, ListTree, Network, PanelRight, Paperclip, Search } from "lucide-react";
 import { api, extractErrorCode, extractErrorMessage } from "./api/client";
 import { localizeTypeName, localizeTypePlural, translate, useI18n, type Language } from "./i18n";
-import { flushAllPendingSaves } from "./utils/flushRegistry";
+import {
+  enqueueObjectSave,
+  flushAllPendingSaves,
+  registerFlushHandler,
+} from "./utils/flushRegistry";
+import {
+  buildWorkspaceSessionPayload,
+  createWorkspaceSessionPersister,
+} from "./utils/workspaceSession";
 import { getActiveEditorFileDropHandler } from "./utils/fileDropBus";
 import { clearImageAssetCache } from "./utils/mediaCache";
 import {
@@ -346,27 +354,31 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     persistDbSetting("language", lang);
   }, [lang, persistDbSetting]);
 
+  const workspaceSessionPersisterRef = useRef(
+    createWorkspaceSessionPersister({
+      save: (payload) => api.setAppSetting("workspaceSession", payload),
+      canPersist: () => dbSettingsReadyRef.current,
+      debounceMs: 800,
+    }),
+  );
+
+  // Ensure pending debounced workspaceSession writes are flushed before window close or vault lock
+  useEffect(() => {
+    const persister = workspaceSessionPersisterRef.current;
+    const unregister = registerFlushHandler("app:workspaceSession", () => persister.flush());
+    return () => {
+      unregister();
+      persister.reset();
+    };
+  }, []);
+
   // Persist open workspace tabs & sidebar visibility inside encrypted DB (never plaintext localStorage!)
   useEffect(() => {
     if (!dbSettingsReadyRef.current || !activeSpaceId || !bootstrap) return;
-    const tmr = window.setTimeout(() => {
-      const compactTabs = tabs.slice(0, 12).map((tab) => ({
-        id: tab.id,
-        title: tab.title,
-        icon: tab.icon,
-        color: tab.color,
-        route: tab.history[tab.historyIndex] ?? { kind: "home" as const },
-      }));
-      api
-        .setAppSetting("workspaceSession", {
-          spaceId: activeSpaceId,
-          activeTabId,
-          sidebarOpen,
-          tabs: compactTabs,
-        })
-        .catch(() => {});
-    }, 800);
-    return () => window.clearTimeout(tmr);
+    if (bootstrap.activeSpace.id !== activeSpaceId) return;
+    workspaceSessionPersisterRef.current.schedule(
+      buildWorkspaceSessionPayload(activeSpaceId, activeTabId, sidebarOpen, tabs),
+    );
   }, [tabs, activeTabId, sidebarOpen, activeSpaceId, bootstrap]);
 
   // Refresh localized titles & colors on open non-object tabs whenever display language or metadata changes
@@ -433,6 +445,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
       setSecurityStatus(payload.security);
       if (payload.security.isLocked || payload.security.recoveryMode || !payload.bootstrap) {
         clearSensitiveCaches();
+        workspaceSessionPersisterRef.current.reset();
         dbSettingsReadyRef.current = false;
         lastDbValuesRef.current = {};
         setBootstrap(null);
@@ -488,6 +501,10 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         if (typeof s.weblinkAutoFetch === "boolean") {
           setWeblinkAutoFetchEnabled(s.weblinkAutoFetch);
         }
+        if (typeof s.activeSpaceId === "string" && s.activeSpaceId.trim()) {
+          lastDbValuesRef.current.activeSpaceId = JSON.stringify(s.activeSpaceId.trim());
+        }
+        workspaceSessionPersisterRef.current.seedPersisted(s.workspaceSession);
         dbSettingsReadyRef.current = true;
       }
 
@@ -553,7 +570,8 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   const loadBootstrap = useCallback(
     async (spaceId?: string | null) => {
       try {
-        const payload = await api.bootWorkspace(spaceId ?? activeSpaceId);
+        const targetSpaceId = spaceId === undefined ? activeSpaceId : spaceId;
+        const payload = await api.bootWorkspace(targetSpaceId);
         applyBootPayload(payload);
       } catch (e) {
         setBootFailed(true);
@@ -567,7 +585,8 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   const refreshBootstrap = useCallback(
     async (spaceId?: string | null) => {
       try {
-        const boot = await api.getBootstrap(spaceId ?? activeSpaceId);
+        const targetSpaceId = spaceId === undefined ? activeSpaceId : spaceId;
+        const boot = await api.getBootstrap(targetSpaceId);
         setBootstrap(boot);
         setActiveSpaceId(boot.activeSpace.id);
       } catch (e) {
@@ -685,7 +704,9 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
       listen("vault:locked", () => {
         if (!alive) return;
         clearSensitiveCaches();
+        workspaceSessionPersisterRef.current.reset();
         dbSettingsReadyRef.current = false;
+        lastDbValuesRef.current = {};
         setBootstrap(null);
         setBootObjectDetail(null);
         setActiveObjectDetail(null);
@@ -734,6 +755,9 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           );
           if (s.isLocked || s.recoveryMode) {
             clearSensitiveCaches();
+            workspaceSessionPersisterRef.current.reset();
+            dbSettingsReadyRef.current = false;
+            lastDbValuesRef.current = {};
             setBootstrap(null);
             setBootObjectDetail(null);
             setActiveObjectDetail(null);
@@ -1072,6 +1096,9 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
       await flushAllPendingSaves(2500);
       const sec = await api.lockVault();
       clearSensitiveCaches();
+      workspaceSessionPersisterRef.current.reset();
+      dbSettingsReadyRef.current = false;
+      lastDbValuesRef.current = {};
       setSecurityStatus(sec);
       setBootstrap(null);
       setBootObjectDetail(null);
@@ -1286,15 +1313,74 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     void flushAllPendingSaves(1500);
     setActiveTabId(tid);
   }, []);
+  const sidebarOpenRef = useRef(sidebarOpen);
+  sidebarOpenRef.current = sidebarOpen;
+  const sidePanelItemsRef = useRef(sidePanelItems);
+  sidePanelItemsRef.current = sidePanelItems;
+  const spaceSwitchSeqRef = useRef(0);
+
   const handleSwitchSpace = useCallback(
     async (sid: string) => {
+      const seq = ++spaceSwitchSeqRef.current;
       await flushAllPendingSaves(1500);
+      if (spaceSwitchSeqRef.current !== seq) return;
       clearSensitiveCaches();
-      setActiveSpaceId(sid);
-      await refreshBootstrap(sid);
-      navigate({ kind: "home" });
+      try {
+        await enqueueObjectSave("app:activeSpaceId", async () => {
+          if (spaceSwitchSeqRef.current !== seq) return;
+          const boot = await api.getBootstrap(sid);
+          if (spaceSwitchSeqRef.current !== seq) return;
+          const nextSpaceId = boot.activeSpace.id;
+          const homeTab: WorkspaceTab = {
+            id: makeTabId(),
+            title: translate(langLiveRef.current, "app.route.home"),
+            icon: "home",
+            color: "#9333EA",
+            history: [{ kind: "home" }],
+            historyIndex: 0,
+          };
+          setBootstrap(boot);
+          setActiveSpaceId(nextSpaceId);
+          setBootObjectDetail(null);
+          setActiveObjectDetail(null);
+          const remainingSidePanel = sidePanelItemsRef.current.filter(
+            (item) => item.kind === "inspector",
+          );
+          setSidePanelItems(remainingSidePanel);
+          if (remainingSidePanel.length === 0) {
+            setSidePanelOpen(false);
+          }
+          setTabs([homeTab]);
+          setActiveTabId(homeTab.id);
+
+          workspaceSessionPersisterRef.current.schedule(
+            buildWorkspaceSessionPayload(nextSpaceId, homeTab.id, sidebarOpenRef.current, [
+              homeTab,
+            ]),
+          );
+
+          const serialized = JSON.stringify(nextSpaceId);
+          if (lastDbValuesRef.current.activeSpaceId !== serialized) {
+            lastDbValuesRef.current.activeSpaceId = serialized;
+            try {
+              await api.setAppSetting("activeSpaceId", nextSpaceId);
+            } catch {
+              if (lastDbValuesRef.current.activeSpaceId === serialized) {
+                delete lastDbValuesRef.current.activeSpaceId;
+              }
+            }
+          }
+        });
+      } catch (e) {
+        if (spaceSwitchSeqRef.current !== seq) return;
+        if (extractErrorCode(e) === "VAULT_LOCKED") {
+          void loadBootstrap(sid);
+          return;
+        }
+        pushToast(extractErrorMessage(e), "error");
+      }
     },
-    [refreshBootstrap, navigate, clearSensitiveCaches],
+    [clearSensitiveCaches, loadBootstrap, pushToast],
   );
   const handleOpenNewSpace = useCallback(() => setSimpleModal("space"), []);
   const handleOpenAddWeblink = useCallback(
@@ -1914,8 +2000,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           onClose={() => setSimpleModal(null)}
           onCreated={(createdId) => {
             if (simpleModal === "space" && createdId) {
-              setActiveSpaceId(createdId);
-              void refreshBootstrap(createdId);
+              void handleSwitchSpace(createdId);
             } else {
               void refreshBootstrap(bootstrap.activeSpace.id);
             }
@@ -1945,15 +2030,15 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           onTypeUiConfigChanged={() => setTypeUiConfigVersion((v) => v + 1)}
           onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
           onSwitchSpace={(sid) => {
-            setActiveSpaceId(sid);
-            void refreshBootstrap(sid);
-            navigate({ kind: "home" });
+            void handleSwitchSpace(sid);
           }}
           onSecurityUpdated={(s) => {
             setSecurityStatus(s);
             if (s.isLocked) {
               clearSensitiveCaches();
+              workspaceSessionPersisterRef.current.reset();
               dbSettingsReadyRef.current = false;
+              lastDbValuesRef.current = {};
               setBootstrap(null);
               setBootObjectDetail(null);
               setActiveObjectDetail(null);
@@ -1961,8 +2046,11 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           }}
           onVaultRestored={() => {
             clearSensitiveCaches();
+            workspaceSessionPersisterRef.current.reset();
             dbSettingsReadyRef.current = false;
+            lastDbValuesRef.current = {};
             initialRoutedRef.current = false;
+            setActiveSpaceId(null);
             void loadBootstrap(null);
           }}
           onOpenTagsView={() => navigate({ kind: "tags" })}

@@ -11,6 +11,30 @@ use super::helpers::{map_object_type_row, new_id, now_iso, slugify};
 use super::search::delete_object_fts_conn;
 use super::Database;
 
+const APP_SETTING_ACTIVE_SPACE_ID: &str = "activeSpaceId";
+const APP_SETTING_WORKSPACE_SESSION: &str = "workspaceSession";
+
+fn resolve_persisted_active_space_id<'a>(
+    app_settings: &'a HashMap<String, Value>,
+    spaces: &[Space],
+) -> Option<&'a str> {
+    let from_active = app_settings
+        .get(APP_SETTING_ACTIVE_SPACE_ID)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|sid| !sid.is_empty() && spaces.iter().any(|sp| sp.id == *sid));
+    if from_active.is_some() {
+        return from_active;
+    }
+
+    app_settings
+        .get(APP_SETTING_WORKSPACE_SESSION)
+        .and_then(|v| v.get("spaceId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|sid| !sid.is_empty() && spaces.iter().any(|sp| sp.id == *sid))
+}
+
 impl Database {
     // ---------- Spaces ----------
 
@@ -110,10 +134,18 @@ impl Database {
         dek: Option<&[u8; 32]>,
     ) -> AppResult<SpaceBootstrap> {
         let spaces = self.list_spaces()?;
+        let app_settings = self.get_all_app_settings()?;
         let active_space = if let Some(sid) = space_id {
             spaces
                 .iter()
                 .find(|s| s.id == sid)
+                .cloned()
+                .ok_or_else(|| AppError::NotFound("space".into()))?
+        } else if let Some(persisted_sid) = resolve_persisted_active_space_id(&app_settings, &spaces)
+        {
+            spaces
+                .iter()
+                .find(|s| s.id == persisted_sid)
                 .cloned()
                 .ok_or_else(|| AppError::NotFound("space".into()))?
         } else {
@@ -169,7 +201,6 @@ impl Database {
                 "SELECT COUNT(*) FROM objects WHERE space_id = ?1 AND deleted_at IS NOT NULL",
             )?
             .query_row(params![sid], |r| r.get(0))?;
-        let app_settings = self.get_all_app_settings()?;
 
         Ok(SpaceBootstrap {
             spaces,

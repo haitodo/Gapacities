@@ -4040,3 +4040,171 @@ fn local_capacities_zip_dry_run_into_temp_encrypted_vault_if_present() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn persisted_active_space_restores_on_reopen_with_workspace_session_fallback() {
+    let dir = temp_vault("persisted_active_space");
+
+    let (space1_id, space2_id, space3_id, space2_pinned_id) = {
+        let mut rt = VaultRuntime::open(&dir).unwrap();
+        let boot1 = rt.db().unwrap().get_bootstrap(None, None).unwrap();
+        let space1_id = boot1.active_space.id.clone();
+
+        let space2 = rt
+            .db_mut()
+            .unwrap()
+            .create_space(CreateSpaceInput {
+                name: "Work Space".into(),
+                icon: "briefcase".into(),
+                color: "#2563EB".into(),
+                description: "Second space".into(),
+            })
+            .unwrap();
+        let space3 = rt
+            .db_mut()
+            .unwrap()
+            .create_space(CreateSpaceInput {
+                name: "Research Space".into(),
+                icon: "book-open".into(),
+                color: "#10B981".into(),
+                description: "Third space".into(),
+            })
+            .unwrap();
+
+        let boot2 = rt.db().unwrap().get_bootstrap(Some(&space2.id), None).unwrap();
+        let page_type = boot2
+            .object_types
+            .iter()
+            .find(|t| t.slug == "page")
+            .unwrap()
+            .id
+            .clone();
+        let created = rt
+            .db_mut()
+            .unwrap()
+            .create_object(
+                CreateObjectInput {
+                    space_id: space2.id.clone(),
+                    type_id: page_type,
+                    title: "Space 2 Pinned Page".into(),
+                    subtitle: None,
+                    icon: None,
+                    cover_color: None,
+                    cover_media_id: None,
+                    daily_date: None,
+                    properties: None,
+                    tag_ids: None,
+                    collection_ids: None,
+                    initial_blocks: None,
+                },
+                None,
+            )
+            .unwrap();
+        rt.db_mut()
+            .unwrap()
+            .update_object_meta(
+                UpdateObjectMetaInput {
+                    id: created.object.id.clone(),
+                    expected_revision: None,
+                    type_id: None,
+                    title: None,
+                    subtitle: None,
+                    icon: None,
+                    cover_color: None,
+                    cover_media_id: None,
+                    wide_mode: None,
+                    properties: None,
+                    pinned: Some(true),
+                    tag_ids: None,
+                    collection_ids: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        // 1. Legacy/fallback path: only `workspaceSession.spaceId` is stored
+        rt.db()
+            .unwrap()
+            .set_app_setting(
+                "workspaceSession",
+                json!({
+                    "spaceId": space2.id,
+                    "activeTabId": "tab_2",
+                    "sidebarOpen": true,
+                    "tabs": [{ "id": "tab_2", "title": "Home", "icon": "home", "route": { "kind": "home" } }]
+                }),
+            )
+            .unwrap();
+        let from_session = rt.db().unwrap().get_bootstrap(None, None).unwrap();
+        assert_eq!(
+            from_session.active_space.id, space2.id,
+            "get_bootstrap(None) must fall back to workspaceSession.spaceId when activeSpaceId is absent"
+        );
+
+        // 2. Explicit `activeSpaceId` takes priority over stale `workspaceSession.spaceId`
+        rt.db()
+            .unwrap()
+            .set_app_setting("activeSpaceId", json!(space3.id))
+            .unwrap();
+        let from_active_key = rt.db().unwrap().get_bootstrap(None, None).unwrap();
+        assert_eq!(
+            from_active_key.active_space.id, space3.id,
+            "Explicit activeSpaceId setting must take precedence over workspaceSession.spaceId"
+        );
+
+        // 3. Explicit `space_id: Some(...)` still overrides persisted activeSpaceId
+        let explicit_space1 = rt.db().unwrap().get_bootstrap(Some(&space1_id), None).unwrap();
+        assert_eq!(explicit_space1.active_space.id, space1_id);
+
+        // Persist Space 2 as final active space before shutting down runtime
+        rt.db()
+            .unwrap()
+            .set_app_setting("activeSpaceId", json!(space2.id))
+            .unwrap();
+        (space1_id, space2.id, space3.id, created.object.id)
+    };
+
+    // Reopen vault from scratch (simulates full app restart)
+    {
+        let mut rt2 = VaultRuntime::open(&dir).unwrap();
+        let reboot = rt2.db().unwrap().get_bootstrap(None, None).unwrap();
+        assert_eq!(
+            reboot.active_space.id, space2_id,
+            "Reopened vault must boot into the last active space"
+        );
+        assert!(
+            reboot.pinned_objects.iter().any(|o| o.id == space2_pinned_id),
+            "Bootstrapped pinned objects must belong to the restored active space"
+        );
+        assert_ne!(reboot.active_space.id, space1_id);
+        assert_ne!(reboot.active_space.id, space3_id);
+
+        // 4. Stale/deleted activeSpaceId falls back to valid workspaceSession.spaceId, then first space
+        rt2.db()
+            .unwrap()
+            .set_app_setting("activeSpaceId", json!("nonexistent_space_id"))
+            .unwrap();
+        let fallback_to_session = rt2.db().unwrap().get_bootstrap(None, None).unwrap();
+        assert_eq!(fallback_to_session.active_space.id, space2_id);
+
+        rt2.db()
+            .unwrap()
+            .set_app_setting(
+                "workspaceSession",
+                json!({
+                    "spaceId": "also_nonexistent_space_id",
+                    "activeTabId": "tab_x",
+                    "sidebarOpen": true,
+                    "tabs": []
+                }),
+            )
+            .unwrap();
+        let fallback_to_first = rt2.db().unwrap().get_bootstrap(None, None).unwrap();
+        assert_eq!(
+            fallback_to_first.active_space.id, space1_id,
+            "When both persisted IDs are invalid, get_bootstrap(None) must fall back to the first space"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,171 @@
+import type { AppRoute, WorkspaceTab } from "../types/models";
+import { enqueueObjectSave } from "./flushRegistry";
+
+export interface PersistedWorkspaceTab {
+  id: string;
+  title: string;
+  icon: string;
+  color?: string;
+  route: AppRoute;
+}
+
+export interface PersistedWorkspaceSession {
+  spaceId: string;
+  activeTabId: string;
+  sidebarOpen: boolean;
+  tabs: PersistedWorkspaceTab[];
+}
+
+export function buildWorkspaceSessionPayload(
+  spaceId: string,
+  activeTabId: string,
+  sidebarOpen: boolean,
+  tabs: WorkspaceTab[],
+): PersistedWorkspaceSession {
+  return {
+    spaceId,
+    activeTabId,
+    sidebarOpen,
+    tabs: tabs.slice(0, 12).map((tab) => ({
+      id: tab.id,
+      title: tab.title,
+      icon: tab.icon,
+      color: tab.color,
+      route: tab.history[tab.historyIndex] ?? { kind: "home" as const },
+    })),
+  };
+}
+
+function normalizePersistedWorkspaceSession(raw: unknown): PersistedWorkspaceSession | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.spaceId !== "string" ||
+    !obj.spaceId.trim() ||
+    typeof obj.activeTabId !== "string" ||
+    typeof obj.sidebarOpen !== "boolean" ||
+    !Array.isArray(obj.tabs)
+  ) {
+    return null;
+  }
+  const tabs: PersistedWorkspaceTab[] = [];
+  for (const item of obj.tabs.slice(0, 12)) {
+    if (!item || typeof item !== "object") continue;
+    const t = item as Record<string, unknown>;
+    if (
+      typeof t.id !== "string" ||
+      typeof t.title !== "string" ||
+      typeof t.icon !== "string" ||
+      !t.route ||
+      typeof t.route !== "object" ||
+      typeof (t.route as Record<string, unknown>).kind !== "string"
+    ) {
+      continue;
+    }
+    tabs.push({
+      id: t.id,
+      title: t.title,
+      icon: t.icon,
+      color: typeof t.color === "string" ? t.color : undefined,
+      route: t.route as AppRoute,
+    });
+  }
+  return {
+    spaceId: obj.spaceId,
+    activeTabId: obj.activeTabId,
+    sidebarOpen: obj.sidebarOpen,
+    tabs,
+  };
+}
+
+export interface WorkspaceSessionPersisterOptions {
+  save: (payload: PersistedWorkspaceSession) => Promise<void>;
+  canPersist: () => boolean;
+  debounceMs?: number;
+  queueKey?: string;
+}
+
+export interface WorkspaceSessionPersister {
+  seedPersisted: (raw: unknown) => void;
+  schedule: (payload: PersistedWorkspaceSession) => void;
+  flush: () => Promise<void>;
+  reset: () => void;
+}
+
+/**
+ * Debounced, deduplicated, FIFO-serialized persister for `workspaceSession`.
+ * Designed to register with `flushRegistry` so closing the window or locking
+ * the vault immediately flushes pending space/tab changes instead of dropping
+ * them when the user exits within the debounce window.
+ */
+export function createWorkspaceSessionPersister(
+  options: WorkspaceSessionPersisterOptions,
+): WorkspaceSessionPersister {
+  const debounceMs = options.debounceMs ?? 800;
+  const queueKey = options.queueKey ?? "app:workspaceSession";
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let pending: { payload: PersistedWorkspaceSession; serialized: string } | null = null;
+  let lastPersistedSerialized: string | null = null;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const flush = async (): Promise<void> => {
+    clearTimer();
+    const item = pending;
+    if (!item) return;
+    pending = null;
+    if (!options.canPersist()) return;
+    if (lastPersistedSerialized === item.serialized) return;
+
+    lastPersistedSerialized = item.serialized;
+    await enqueueObjectSave(queueKey, async () => {
+      try {
+        await options.save(item.payload);
+      } catch {
+        if (lastPersistedSerialized === item.serialized) {
+          lastPersistedSerialized = null;
+        }
+      }
+    });
+  };
+
+  const schedule = (payload: PersistedWorkspaceSession): void => {
+    if (!options.canPersist()) return;
+    const serialized = JSON.stringify(payload);
+    if (lastPersistedSerialized === serialized) {
+      pending = null;
+      clearTimer();
+      return;
+    }
+    pending = { payload, serialized };
+    clearTimer();
+    timer = setTimeout(() => {
+      timer = null;
+      void flush();
+    }, debounceMs);
+  };
+
+  const seedPersisted = (raw: unknown): void => {
+    const normalized = normalizePersistedWorkspaceSession(raw);
+    lastPersistedSerialized = normalized ? JSON.stringify(normalized) : null;
+  };
+
+  const reset = (): void => {
+    clearTimer();
+    pending = null;
+    lastPersistedSerialized = null;
+  };
+
+  return {
+    seedPersisted,
+    schedule,
+    flush,
+    reset,
+  };
+}
