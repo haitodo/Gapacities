@@ -2,8 +2,19 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Network, Play, Pause, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
 import { api, extractErrorMessage } from "../api/client";
 import { useI18n } from "../i18n";
-import type { GraphPayload, SpaceBootstrap } from "../types/models";
+import type { GraphEdge, GraphPayload, SpaceBootstrap } from "../types/models";
 import { UI_FONT_STACKS, type UiFontPreset } from "../utils/preferences";
+import {
+  DEFAULT_GRAPH_PHYSICS,
+  buildSimEdges,
+  computeFitCamera,
+  getGraphNodeRadius,
+  precomputeGraphLayout,
+  stepGraphSimulation,
+  type GraphCamera,
+  type SimEdge,
+  type SimNode,
+} from "../utils/graphLayout";
 
 interface GraphViewProps {
   bootstrap: SpaceBootstrap;
@@ -14,20 +25,18 @@ interface GraphViewProps {
   onToast: (msg: string, kind?: "info" | "success" | "error") => void;
 }
 
-interface SimNode {
-  id: string;
-  label: string;
-  kind: string;
-  typeId: string;
-  typeName: string;
-  color: string;
-  degree: number;
-  createdAt: string;
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
+interface ActiveGraphCache {
+  key: string;
+  activeNodes: SimNode[];
+  activeMap: Map<string, SimNode>;
+  activeEdges: GraphEdge[];
+  simEdges: SimEdge[];
+  degrees: Int32Array;
 }
+
+const MIN_ZOOM = 0.1;
+const MAX_ZOOM = 3.5;
+const DRAG_START_THRESHOLD_PX = 3;
 
 export const GraphView: React.FC<GraphViewProps> = ({
   bootstrap,
@@ -47,9 +56,15 @@ export const GraphView: React.FC<GraphViewProps> = ({
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const nodesRef = useRef<SimNode[]>([]);
-  const camRef = useRef({ x: 0, y: 0, zoom: 1 });
+  const camRef = useRef<GraphCamera>({ x: 0, y: 0, zoom: 1 });
   const hoverRef = useRef<string | null>(null);
   const dragNodeRef = useRef<SimNode | null>(null);
+  const pointerDownNodeRef = useRef<{
+    node: SimNode;
+    sx: number;
+    sy: number;
+    dragging: boolean;
+  } | null>(null);
   const panRef = useRef<{ active: boolean; sx: number; sy: number; cx: number; cy: number }>({
     active: false,
     sx: 0,
@@ -60,10 +75,13 @@ export const GraphView: React.FC<GraphViewProps> = ({
 
   // Simulation convergence & on-demand render wake control (zero CPU when settled!)
   const rafIdRef = useRef<number | null>(null);
-  const physicsActiveRef = useRef<boolean>(true);
-  const settleFramesRef = useRef<number>(0);
-  const wakeRef = useRef<(reheatPhysics?: boolean) => void>(() => {});
+  const alphaRef = useRef<number>(0);
+  const alphaTargetRef = useRef<number>(0);
+  const wakeRef = useRef<() => void>(() => {});
   const graphSeqRef = useRef<number>(0);
+  const layoutContextKeyRef = useRef<string>("");
+  const pendingAutoFitRef = useRef<boolean>(true);
+  const activeCacheRef = useRef<ActiveGraphCache | null>(null);
   const canvasSizeRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
   const renderStateRef = useRef({
     payload,
@@ -84,29 +102,87 @@ export const GraphView: React.FC<GraphViewProps> = ({
     playing,
   };
 
-  const wake = useCallback((reheatPhysics = false) => {
-    wakeRef.current(reheatPhysics);
+  const wake = useCallback(() => {
+    wakeRef.current();
   }, []);
+
+  const getActiveNodesNow = useCallback((): SimNode[] => {
+    const allNodes = nodesRef.current;
+    if (allNodes.length === 0) return [];
+    const { timelineProgress: curTimeline, hiddenTypes: curHiddenTypes } = renderStateRef.current;
+    const visibleLimit = Math.max(1, Math.ceil((allNodes.length * curTimeline) / 100));
+    if (curHiddenTypes.size === 0 && visibleLimit >= allNodes.length) {
+      return allNodes;
+    }
+    return allNodes.slice(0, visibleLimit).filter((n) => !curHiddenTypes.has(n.typeId));
+  }, []);
+
+  const fitView = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (canvas && (canvasSizeRef.current.width <= 0 || canvasSizeRef.current.height <= 0)) {
+      const rect = canvas.getBoundingClientRect();
+      canvasSizeRef.current = { width: rect.width, height: rect.height };
+    }
+    const { width, height } = canvasSizeRef.current;
+    if (width <= 0 || height <= 0) {
+      pendingAutoFitRef.current = true;
+      return;
+    }
+    const active = getActiveNodesNow();
+    const targetNodes = active.length > 0 ? active : nodesRef.current;
+    camRef.current = computeFitCamera(targetNodes, width, height);
+    pendingAutoFitRef.current = false;
+    wake();
+  }, [getActiveNodesNow, wake]);
 
   useEffect(() => {
     const seq = ++graphSeqRef.current;
+    const contextKey = `${bootstrap.activeSpace.id}::${centerObjectId ?? ""}`;
     api
       .getGraph(bootstrap.activeSpace.id, centerObjectId ?? null, includeTags, includeDaily)
       .then((g) => {
         if (graphSeqRef.current !== seq) return;
-        setPayload(g);
-        const radius = Math.max(120, Math.min(280, g.nodes.length * 14));
-        nodesRef.current = g.nodes.map((n, i) => {
-          const angle = (i / Math.max(1, g.nodes.length)) * Math.PI * 2;
-          return {
-            ...n,
-            x: n.id === centerObjectId ? 0 : Math.cos(angle) * radius + (Math.random() - 0.5) * 30,
-            y: n.id === centerObjectId ? 0 : Math.sin(angle) * radius + (Math.random() - 0.5) * 30,
-            vx: 0,
-            vy: 0,
-          };
+
+        // Preserve existing positions when toggling Tags / Daily Notes in the same space & mode
+        const sameContext = layoutContextKeyRef.current === contextKey && nodesRef.current.length > 0;
+        let previousPositions: Map<string, { x: number; y: number }> | undefined;
+        if (sameContext) {
+          previousPositions = new Map();
+          for (const n of nodesRef.current) {
+            previousPositions.set(n.id, { x: n.x, y: n.y });
+          }
+        }
+
+        const layout = precomputeGraphLayout(g, {
+          centerObjectId,
+          previousPositions,
         });
-        wake(true);
+
+        layoutContextKeyRef.current = contextKey;
+        nodesRef.current = layout.nodes;
+        activeCacheRef.current = null;
+        alphaRef.current = layout.remainingAlpha;
+        alphaTargetRef.current = 0;
+        dragNodeRef.current = null;
+        pointerDownNodeRef.current = null;
+
+        if (!sameContext) {
+          const canvas = canvasRef.current;
+          if (canvas && (canvasSizeRef.current.width <= 0 || canvasSizeRef.current.height <= 0)) {
+            const rect = canvas.getBoundingClientRect();
+            canvasSizeRef.current = { width: rect.width, height: rect.height };
+          }
+          const { width, height } = canvasSizeRef.current;
+          if (width > 0 && height > 0) {
+            camRef.current = computeFitCamera(layout.nodes, width, height);
+            pendingAutoFitRef.current = false;
+          } else {
+            pendingAutoFitRef.current = true;
+          }
+        }
+
+        setPayload(g);
+        wake();
       })
       .catch((e) => {
         if (graphSeqRef.current === seq) onToast(extractErrorMessage(e), "error");
@@ -128,19 +204,15 @@ export const GraphView: React.FC<GraphViewProps> = ({
     return () => window.clearInterval(id);
   }, [playing]);
 
-  // Wake canvas without tearing down ResizeObserver or resetting physics on timelapse/theme changes
+  // Re-render smoothly on filter, timeline, or theme changes without re-exploding physics
   useEffect(() => {
-    wake(true);
-  }, [payload, hiddenTypes, wake]);
+    activeCacheRef.current = null;
+    wake();
+  }, [payload, hiddenTypes, timelineProgress, playing, theme, uiFontPreset, centerObjectId, wake]);
 
-  useEffect(() => {
-    wake(playing);
-  }, [timelineProgress, playing, theme, uiFontPreset, centerObjectId, wake]);
-
-  // Physics + On-Demand Canvas Render Loop (mounted once; automatically sleeps once kinetic energy converges!)
+  // Physics + On-Demand Canvas Render Loop (mounted once; automatically sleeps once settled!)
   useEffect(() => {
     let alive = true;
-    const MAX_REPULSE_DIST_SQ = 460 * 460;
 
     const syncCanvasSize = () => {
       const canvas = canvasRef.current;
@@ -149,7 +221,47 @@ export const GraphView: React.FC<GraphViewProps> = ({
       canvasSizeRef.current = { width: rect.width, height: rect.height };
     };
 
-    const renderFrame = (runPhysics: boolean): boolean => {
+    const getActiveCache = (): ActiveGraphCache => {
+      const { payload: curPayload, hiddenTypes: curHiddenTypes, timelineProgress: curTimeline } =
+        renderStateRef.current;
+      const allNodes = nodesRef.current;
+      const visibleLimit = Math.max(1, Math.ceil((allNodes.length * curTimeline) / 100));
+      const hiddenKey = curHiddenTypes.size > 0 ? Array.from(curHiddenTypes).sort().join(",") : "";
+      const cacheKey = `${allNodes.length}:${curPayload.edges.length}:${visibleLimit}:${hiddenKey}`;
+
+      const existing = activeCacheRef.current;
+      if (existing && existing.key === cacheKey) {
+        return existing;
+      }
+
+      const activeNodes =
+        curHiddenTypes.size === 0 && visibleLimit >= allNodes.length
+          ? allNodes
+          : allNodes.slice(0, visibleLimit).filter((n) => !curHiddenTypes.has(n.typeId));
+
+      const activeMap = new Map<string, SimNode>();
+      for (let i = 0; i < activeNodes.length; i++) {
+        activeMap.set(activeNodes[i].id, activeNodes[i]);
+      }
+
+      const activeEdges = curPayload.edges.filter(
+        (e) => activeMap.has(e.source) && activeMap.has(e.target),
+      );
+      const { simEdges, degrees } = buildSimEdges(activeNodes, activeEdges);
+
+      const nextCache: ActiveGraphCache = {
+        key: cacheKey,
+        activeNodes,
+        activeMap,
+        activeEdges,
+        simEdges,
+        degrees,
+      };
+      activeCacheRef.current = nextCache;
+      return nextCache;
+    };
+
+    const renderFrame = (): boolean => {
       const canvas = canvasRef.current;
       if (!canvas) return false;
       const dpr = window.devicePixelRatio || 1;
@@ -169,75 +281,47 @@ export const GraphView: React.FC<GraphViewProps> = ({
       const ctx = canvas.getContext("2d");
       if (!ctx) return false;
 
-      const {
-        payload: curPayload,
-        hiddenTypes: curHiddenTypes,
-        timelineProgress: curTimeline,
-        theme: curTheme,
-        uiFontPreset: curFont,
-        centerObjectId: curCenterId,
-        playing: curPlaying,
-      } = renderStateRef.current;
+      const { theme: curTheme, uiFontPreset: curFont, centerObjectId: curCenterId } =
+        renderStateRef.current;
 
-      const allNodes = nodesRef.current;
-      const visibleLimit = Math.max(1, Math.ceil((allNodes.length * curTimeline) / 100));
-      const activeNodes = allNodes
-        .slice(0, visibleLimit)
-        .filter((n) => !curHiddenTypes.has(n.typeId));
-      const activeMap = new Map(activeNodes.map((n) => [n.id, n]));
-      const activeEdges = curPayload.edges.filter(
-        (e) => activeMap.has(e.source) && activeMap.has(e.target),
-      );
+      const { activeNodes, activeMap, activeEdges, simEdges, degrees } = getActiveCache();
 
-      let totalSpeed = 0;
-      if (runPhysics && activeNodes.length > 0) {
-        for (let i = 0; i < activeNodes.length; i++) {
-          const a = activeNodes[i];
-          a.vx -= a.x * 0.0022;
-          a.vy -= a.y * 0.0022;
-          for (let j = i + 1; j < activeNodes.length; j++) {
-            const b = activeNodes[j];
-            const dx = a.x - b.x;
-            const dy = a.y - b.y;
-            const distSq = dx * dx + dy * dy + 1;
-            if (distSq > MAX_REPULSE_DIST_SQ) continue;
-            const dist = Math.sqrt(distSq);
-            const repulse = 2600 / distSq;
-            const fx = (dx / dist) * repulse;
-            const fy = (dy / dist) * repulse;
-            a.vx += fx;
-            a.vy += fy;
-            b.vx -= fx;
-            b.vy -= fy;
+      // Auto-fit once layout & canvas dimensions are both ready
+      if (pendingAutoFitRef.current && nodesRef.current.length > 0) {
+        const fitTarget = activeNodes.length > 0 ? activeNodes : nodesRef.current;
+        camRef.current = computeFitCamera(fitTarget, viewW, viewH);
+        pendingAutoFitRef.current = false;
+      }
+
+      // Run damped physics ONLY while actively dragging or finishing a gentle micro-settle
+      let keepRunning = false;
+      const isDragging = dragNodeRef.current !== null;
+      if (activeNodes.length > 0 && (isDragging || alphaRef.current > DEFAULT_GRAPH_PHYSICS.alphaMin)) {
+        const currentAlpha = Math.max(alphaRef.current, isDragging ? 0.08 : 0);
+        const step = stepGraphSimulation(activeNodes, simEdges, degrees, currentAlpha, {
+          pinnedNodeId: dragNodeRef.current?.id === curCenterId ? null : (curCenterId ?? null),
+          dragNodeId: dragNodeRef.current?.id ?? null,
+        });
+
+        if (isDragging) {
+          alphaRef.current += (alphaTargetRef.current - alphaRef.current) * 0.08;
+          keepRunning = true;
+        } else {
+          alphaRef.current *= 0.9;
+          const avgSpeed = step.totalSpeed / activeNodes.length;
+          if (
+            alphaRef.current <= DEFAULT_GRAPH_PHYSICS.alphaMin ||
+            (avgSpeed < 0.04 && step.maxSpeed < 0.25)
+          ) {
+            alphaRef.current = 0;
+            for (let i = 0; i < activeNodes.length; i++) {
+              activeNodes[i].vx = 0;
+              activeNodes[i].vy = 0;
+            }
+            keepRunning = false;
+          } else {
+            keepRunning = true;
           }
-        }
-        for (const e of activeEdges) {
-          const a = activeMap.get(e.source);
-          const b = activeMap.get(e.target);
-          if (!a || !b) continue;
-          const dx = b.x - a.x;
-          const dy = b.y - a.y;
-          const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-          const targetDist = 115;
-          const force = (dist - targetDist) * 0.009;
-          const fx = (dx / dist) * force;
-          const fy = (dy / dist) * force;
-          a.vx += fx;
-          a.vy += fy;
-          b.vx -= fx;
-          b.vy -= fy;
-        }
-        for (const n of activeNodes) {
-          if (dragNodeRef.current?.id === n.id) {
-            n.vx = 0;
-            n.vy = 0;
-            continue;
-          }
-          n.vx *= 0.85;
-          n.vy *= 0.85;
-          n.x += n.vx;
-          n.y += n.vy;
-          totalSpeed += Math.abs(n.vx) + Math.abs(n.vy);
         }
       }
 
@@ -250,98 +334,231 @@ export const GraphView: React.FC<GraphViewProps> = ({
       ctx.translate(viewW / 2 + cam.x, viewH / 2 + cam.y);
       ctx.scale(cam.zoom, cam.zoom);
 
+      // World-space frustum bounds for fast culling on large graphs
+      const padWorld = 140 / Math.max(MIN_ZOOM, cam.zoom);
+      const minWX = (-viewW / 2 - cam.x) / cam.zoom - padWorld;
+      const maxWX = (viewW / 2 - cam.x) / cam.zoom + padWorld;
+      const minWY = (-viewH / 2 - cam.y) / cam.zoom - padWorld;
+      const maxWY = (viewH / 2 - cam.y) / cam.zoom + padWorld;
+
       const hoveredId = hoverRef.current;
       const connectedSet = new Set<string>();
       if (hoveredId) {
         connectedSet.add(hoveredId);
-        for (const e of activeEdges) {
+        for (let i = 0; i < activeEdges.length; i++) {
+          const e = activeEdges[i];
           if (e.source === hoveredId) connectedSet.add(e.target);
-          if (e.target === hoveredId) connectedSet.add(e.source);
+          else if (e.target === hoveredId) connectedSet.add(e.source);
         }
       }
 
-      // Edges
-      for (const e of activeEdges) {
-        const a = activeMap.get(e.source)!;
-        const b = activeMap.get(e.target)!;
-        const isHi = hoveredId && (e.source === hoveredId || e.target === hoveredId);
-        ctx.beginPath();
+      // Batched Edges (2–4 stroke calls total regardless of edge count!)
+      const invZoomScale = 1 / Math.min(1, Math.max(0.35, cam.zoom));
+      const baseLineWidth = Math.min(2.2, 1.15 * invZoomScale);
+      const hiLineWidth = Math.min(3.5, 2.0 * invZoomScale);
+      const baseStroke = curTheme === "dark" ? "rgba(255,255,255,0.13)" : "rgba(15,23,42,0.13)";
+      const hiStroke = curTheme === "dark" ? "rgba(91,155,248,0.88)" : "rgba(37,99,235,0.85)";
+      const dimEdgeAlpha = hoveredId ? 0.35 : 1;
+
+      const hiSolid: GraphEdge[] = [];
+      const hiDashed: GraphEdge[] = [];
+
+      ctx.globalAlpha = dimEdgeAlpha;
+      ctx.strokeStyle = baseStroke;
+      ctx.lineWidth = baseLineWidth;
+
+      // Normal solid edges
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      let hasBaseSolid = false;
+      for (let i = 0; i < activeEdges.length; i++) {
+        const e = activeEdges[i];
+        const a = activeMap.get(e.source);
+        const b = activeMap.get(e.target);
+        if (!a || !b) continue;
+        if (
+          (a.x < minWX && b.x < minWX) ||
+          (a.x > maxWX && b.x > maxWX) ||
+          (a.y < minWY && b.y < minWY) ||
+          (a.y > maxWY && b.y > maxWY)
+        ) {
+          continue;
+        }
+        const isHi = hoveredId !== null && (e.source === hoveredId || e.target === hoveredId);
+        if (isHi) {
+          if (e.kind === "tag") hiDashed.push(e);
+          else hiSolid.push(e);
+          continue;
+        }
+        if (e.kind === "tag") continue;
         ctx.moveTo(a.x, a.y);
         ctx.lineTo(b.x, b.y);
-        ctx.strokeStyle = isHi
-          ? curTheme === "dark"
-            ? "rgba(91,155,248,0.88)"
-            : "rgba(37,99,235,0.85)"
-          : curTheme === "dark"
-            ? "rgba(255,255,255,0.12)"
-            : "rgba(15,23,42,0.13)";
-        ctx.lineWidth = isHi ? 2 : 1.15;
-        if (e.kind === "tag") ctx.setLineDash([4, 4]);
-        else ctx.setLineDash([]);
+        hasBaseSolid = true;
+      }
+      if (hasBaseSolid) ctx.stroke();
+
+      // Normal dashed tag edges
+      ctx.setLineDash([4 * invZoomScale, 4 * invZoomScale]);
+      ctx.beginPath();
+      let hasBaseDashed = false;
+      for (let i = 0; i < activeEdges.length; i++) {
+        const e = activeEdges[i];
+        if (e.kind !== "tag") continue;
+        if (hoveredId !== null && (e.source === hoveredId || e.target === hoveredId)) continue;
+        const a = activeMap.get(e.source);
+        const b = activeMap.get(e.target);
+        if (!a || !b) continue;
+        if (
+          (a.x < minWX && b.x < minWX) ||
+          (a.x > maxWX && b.x > maxWX) ||
+          (a.y < minWY && b.y < minWY) ||
+          (a.y > maxWY && b.y > maxWY)
+        ) {
+          continue;
+        }
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        hasBaseDashed = true;
+      }
+      if (hasBaseDashed) ctx.stroke();
+
+      // Highlighted edges for hovered node
+      ctx.globalAlpha = 1;
+      if (hiSolid.length > 0) {
+        ctx.setLineDash([]);
+        ctx.strokeStyle = hiStroke;
+        ctx.lineWidth = hiLineWidth;
+        ctx.beginPath();
+        for (let i = 0; i < hiSolid.length; i++) {
+          const a = activeMap.get(hiSolid[i].source)!;
+          const b = activeMap.get(hiSolid[i].target)!;
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+        }
+        ctx.stroke();
+      }
+      if (hiDashed.length > 0) {
+        ctx.setLineDash([4 * invZoomScale, 4 * invZoomScale]);
+        ctx.strokeStyle = hiStroke;
+        ctx.lineWidth = hiLineWidth;
+        ctx.beginPath();
+        for (let i = 0; i < hiDashed.length; i++) {
+          const a = activeMap.get(hiDashed[i].source)!;
+          const b = activeMap.get(hiDashed[i].target)!;
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(b.x, b.y);
+        }
         ctx.stroke();
       }
       ctx.setLineDash([]);
 
-      // Nodes
+      // Nodes & Labels
       const fontStack = UI_FONT_STACKS[curFont];
-      for (const n of activeNodes) {
+      const textColor = curTheme === "dark" ? "#eceff4" : "#1d2129";
+      const ringColor = curTheme === "dark" ? "#ffffff" : "#1d2129";
+      const denseMode = activeNodes.length > 60 && cam.zoom < 0.62;
+      const hubLabelMinDegree = cam.zoom < 0.34 ? 4 : 2;
+      let hoveredNode: SimNode | null = null;
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "alphabetic";
+      ctx.font = `500 12px ${fontStack}`;
+
+      for (let i = 0; i < activeNodes.length; i++) {
+        const n = activeNodes[i];
+        if (n.x < minWX || n.x > maxWX || n.y < minWY || n.y > maxWY) continue;
+        if (n.id === hoveredId) {
+          hoveredNode = n;
+          continue;
+        }
+
         const dimmed = hoveredId !== null && !connectedSet.has(n.id);
-        const radius = n.kind === "tag" ? 6 + Math.min(6, n.degree) : 8 + Math.min(12, n.degree * 1.8);
-        ctx.globalAlpha = dimmed ? 0.2 : 1;
+        const radius = getGraphNodeRadius(n);
+        ctx.globalAlpha = dimmed ? 0.18 : 1;
 
         ctx.beginPath();
         ctx.arc(n.x, n.y, radius, 0, Math.PI * 2);
         ctx.fillStyle = n.color;
         ctx.fill();
 
-        if (n.id === hoveredId || n.id === curCenterId) {
-          ctx.lineWidth = 2.5;
-          ctx.strokeStyle = curTheme === "dark" ? "#ffffff" : "#1d2129";
+        if (n.id === curCenterId) {
+          ctx.lineWidth = Math.min(3.5, 2.5 * invZoomScale);
+          ctx.strokeStyle = ringColor;
           ctx.stroke();
         }
 
-        // Crisp Label
-        ctx.font = `${n.id === hoveredId ? "600 " : "500 "}12px ${fontStack}`;
-        ctx.textAlign = "center";
-        ctx.fillStyle = curTheme === "dark" ? "#eceff4" : "#1d2129";
-        const label = n.label.length > 26 ? `${n.label.slice(0, 25)}…` : n.label;
-        ctx.fillText(label, n.x, n.y + radius + 15);
+        const showLabel =
+          !denseMode ||
+          n.id === curCenterId ||
+          (hoveredId !== null && connectedSet.has(n.id)) ||
+          n.degree >= hubLabelMinDegree;
+
+        if (showLabel) {
+          ctx.fillStyle = textColor;
+          const label = n.label.length > 26 ? `${n.label.slice(0, 25)}…` : n.label;
+          ctx.fillText(label, n.x, n.y + radius + 15);
+        }
       }
+
+      // Draw hovered node & crisp screen-readable label last so it always sits on top
+      if (hoveredNode) {
+        const n = hoveredNode;
+        const radius = getGraphNodeRadius(n);
+        ctx.globalAlpha = 1;
+
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, radius, 0, Math.PI * 2);
+        ctx.fillStyle = n.color;
+        ctx.fill();
+
+        ctx.lineWidth = Math.min(3.5, 2.5 * invZoomScale);
+        ctx.strokeStyle = ringColor;
+        ctx.stroke();
+
+        const label = n.label.length > 32 ? `${n.label.slice(0, 31)}…` : n.label;
+        const zoomedOut = cam.zoom < 0.85;
+        const labelFontSize = zoomedOut ? Math.min(38, Math.round(12 / Math.max(0.25, cam.zoom))) : 12;
+        ctx.font = `600 ${labelFontSize}px ${fontStack}`;
+
+        const labelY = n.y + radius + Math.round(labelFontSize * 1.25);
+        if (zoomedOut) {
+          const metrics = ctx.measureText(label);
+          const padX = Math.round(labelFontSize * 0.45);
+          const padY = Math.round(labelFontSize * 0.25);
+          const boxW = metrics.width + padX * 2;
+          const boxH = labelFontSize + padY * 2;
+          const boxX = n.x - boxW / 2;
+          const boxY = labelY - labelFontSize - padY * 0.35;
+          ctx.fillStyle = curTheme === "dark" ? "rgba(24,27,34,0.88)" : "rgba(255,255,255,0.92)";
+          if (typeof ctx.roundRect === "function") {
+            ctx.beginPath();
+            ctx.roundRect(boxX, boxY, boxW, boxH, Math.round(labelFontSize * 0.35));
+            ctx.fill();
+          } else {
+            ctx.fillRect(boxX, boxY, boxW, boxH);
+          }
+        }
+        ctx.fillStyle = textColor;
+        ctx.fillText(label, n.x, labelY);
+      }
+
       ctx.globalAlpha = 1;
       ctx.restore();
 
-      if (!runPhysics) return false;
-      if (dragNodeRef.current || curPlaying) {
-        settleFramesRef.current = 0;
-        return true;
-      }
-      const threshold = Math.max(0.18, activeNodes.length * 0.035);
-      if (totalSpeed < threshold) {
-        settleFramesRef.current += 1;
-      } else {
-        settleFramesRef.current = 0;
-      }
-      // Sleep after 24 consecutive low-energy frames (0% CPU while idle!)
-      return settleFramesRef.current < 24 && activeNodes.length > 0;
+      return keepRunning;
     };
 
     const tick = () => {
       rafIdRef.current = null;
       if (!alive) return;
-      const keepRunning = renderFrame(physicsActiveRef.current);
+      const keepRunning = renderFrame();
       if (keepRunning) {
         rafIdRef.current = requestAnimationFrame(tick);
-      } else {
-        physicsActiveRef.current = false;
       }
     };
 
-    const scheduleWake = (reheatPhysics = false) => {
+    const scheduleWake = () => {
       if (!alive) return;
-      if (reheatPhysics) {
-        physicsActiveRef.current = true;
-        settleFramesRef.current = 0;
-      }
       if (rafIdRef.current === null) {
         rafIdRef.current = requestAnimationFrame(tick);
       }
@@ -349,7 +566,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
 
     wakeRef.current = scheduleWake;
     syncCanvasSize();
-    scheduleWake(true);
+    scheduleWake();
 
     const canvas = canvasRef.current;
     const ro =
@@ -364,7 +581,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
             } else {
               syncCanvasSize();
             }
-            scheduleWake(false);
+            scheduleWake();
           })
         : null;
     if (canvas && ro) ro.observe(canvas);
@@ -379,15 +596,27 @@ export const GraphView: React.FC<GraphViewProps> = ({
     };
   }, []);
 
-  // Attach non-passive wheel listener for smooth zoom without Chromium passive warnings
+  // Attach non-passive wheel listener for smooth cursor-centered zoom
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.12 : 0.89;
-      camRef.current.zoom = Math.max(0.3, Math.min(3, camRef.current.zoom * factor));
-      wake(false);
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const cam = camRef.current;
+      const oldZoom = cam.zoom;
+      const factor = e.deltaY < 0 ? 1.14 : 1 / 1.14;
+      const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, oldZoom * factor));
+      if (nextZoom === oldZoom) return;
+
+      const wx = (sx - rect.width / 2 - cam.x) / oldZoom;
+      const wy = (sy - rect.height / 2 - cam.y) / oldZoom;
+      cam.zoom = nextZoom;
+      cam.x = sx - rect.width / 2 - wx * nextZoom;
+      cam.y = sy - rect.height / 2 - wy * nextZoom;
+      wake();
     };
     canvas.addEventListener("wheel", onWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", onWheel);
@@ -404,12 +633,29 @@ export const GraphView: React.FC<GraphViewProps> = ({
   };
 
   const hitTestNode = (wx: number, wy: number): SimNode | null => {
-    for (const n of nodesRef.current) {
-      if (hiddenTypes.has(n.typeId)) continue;
-      const r = 14 + Math.min(10, n.degree * 1.6);
-      if ((n.x - wx) ** 2 + (n.y - wy) ** 2 <= r * r) return n;
+    const activeNodes = getActiveNodesNow();
+    const minWorldHitR = Math.min(34, 12 / Math.max(MIN_ZOOM, camRef.current.zoom));
+    let best: SimNode | null = null;
+    let bestDistSq = Infinity;
+    for (let i = activeNodes.length - 1; i >= 0; i--) {
+      const n = activeNodes[i];
+      const r = Math.max(getGraphNodeRadius(n) + 5, minWorldHitR);
+      const dx = n.x - wx;
+      const dy = n.y - wy;
+      const distSq = dx * dx + dy * dy;
+      if (distSq <= r * r && distSq < bestDistSq) {
+        best = n;
+        bestDistSq = distSq;
+      }
     }
-    return null;
+    return best;
+  };
+
+  const setCursor = (cursor: string) => {
+    const canvas = canvasRef.current;
+    if (canvas && canvas.style.cursor !== cursor) {
+      canvas.style.cursor = cursor;
+    }
   };
 
   return (
@@ -447,8 +693,13 @@ export const GraphView: React.FC<GraphViewProps> = ({
           <button
             className="icon-btn"
             onClick={() => {
-              camRef.current.zoom = Math.min(2.5, camRef.current.zoom * 1.2);
-              wake(false);
+              const cam = camRef.current;
+              const nextZoom = Math.min(MAX_ZOOM, cam.zoom * 1.25);
+              const ratio = nextZoom / cam.zoom;
+              cam.x *= ratio;
+              cam.y *= ratio;
+              cam.zoom = nextZoom;
+              wake();
             }}
             title={t("graph.zoomIn")}
           >
@@ -457,8 +708,13 @@ export const GraphView: React.FC<GraphViewProps> = ({
           <button
             className="icon-btn"
             onClick={() => {
-              camRef.current.zoom = Math.max(0.35, camRef.current.zoom / 1.2);
-              wake(false);
+              const cam = camRef.current;
+              const nextZoom = Math.max(MIN_ZOOM, cam.zoom / 1.25);
+              const ratio = nextZoom / cam.zoom;
+              cam.x *= ratio;
+              cam.y *= ratio;
+              cam.zoom = nextZoom;
+              wake();
             }}
             title={t("graph.zoomOut")}
           >
@@ -466,10 +722,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
           </button>
           <button
             className="icon-btn"
-            onClick={() => {
-              camRef.current = { x: 0, y: 0, zoom: 1 };
-              wake(false);
-            }}
+            onClick={fitView}
             title={t("graph.resetView")}
           >
             <RotateCcw size={14} />
@@ -554,31 +807,53 @@ export const GraphView: React.FC<GraphViewProps> = ({
           style={{ width: "100%", height: "100%", display: "block", cursor: "grab" }}
           onMouseMove={(e) => {
             const w = screenToWorld(e.clientX, e.clientY);
-            if (dragNodeRef.current) {
-              dragNodeRef.current.x = w.x;
-              dragNodeRef.current.y = w.y;
-              wake(true);
+            const down = pointerDownNodeRef.current;
+            if (down) {
+              if (!down.dragging) {
+                const moved = Math.hypot(e.clientX - down.sx, e.clientY - down.sy);
+                if (moved >= DRAG_START_THRESHOLD_PX) {
+                  down.dragging = true;
+                  dragNodeRef.current = down.node;
+                  alphaTargetRef.current = 0.08;
+                  alphaRef.current = Math.max(alphaRef.current, 0.22);
+                  setCursor("grabbing");
+                }
+              }
+              if (down.dragging && dragNodeRef.current) {
+                dragNodeRef.current.x = w.x;
+                dragNodeRef.current.y = w.y;
+                dragNodeRef.current.vx = 0;
+                dragNodeRef.current.vy = 0;
+                alphaRef.current = Math.max(alphaRef.current, 0.16);
+                wake();
+              }
               return;
             }
             if (panRef.current.active) {
               camRef.current.x = panRef.current.cx + (e.clientX - panRef.current.sx);
               camRef.current.y = panRef.current.cy + (e.clientY - panRef.current.sy);
-              wake(false);
+              wake();
               return;
             }
             const hit = hitTestNode(w.x, w.y);
             const nextHover = hit ? hit.id : null;
+            setCursor(hit ? "pointer" : "grab");
             if (nextHover !== hoverRef.current) {
               hoverRef.current = nextHover;
-              wake(false);
+              wake();
             }
           }}
           onMouseDown={(e) => {
+            if (e.button !== 0) return;
             const w = screenToWorld(e.clientX, e.clientY);
             const hit = hitTestNode(w.x, w.y);
             if (hit) {
-              dragNodeRef.current = hit;
-              wake(true);
+              pointerDownNodeRef.current = {
+                node: hit,
+                sx: e.clientX,
+                sy: e.clientY,
+                dragging: false,
+              };
             } else {
               panRef.current = {
                 active: true,
@@ -587,18 +862,33 @@ export const GraphView: React.FC<GraphViewProps> = ({
                 cx: camRef.current.x,
                 cy: camRef.current.y,
               };
+              setCursor("grabbing");
             }
           }}
           onMouseUp={() => {
-            dragNodeRef.current = null;
+            if (dragNodeRef.current) {
+              dragNodeRef.current = null;
+              alphaTargetRef.current = 0;
+              alphaRef.current = Math.min(alphaRef.current, 0.14);
+              wake();
+            }
+            pointerDownNodeRef.current = null;
             panRef.current.active = false;
+            setCursor(hoverRef.current ? "pointer" : "grab");
           }}
           onMouseLeave={() => {
-            dragNodeRef.current = null;
+            if (dragNodeRef.current) {
+              dragNodeRef.current = null;
+              alphaTargetRef.current = 0;
+              alphaRef.current = Math.min(alphaRef.current, 0.14);
+              wake();
+            }
+            pointerDownNodeRef.current = null;
             panRef.current.active = false;
+            setCursor("grab");
             if (hoverRef.current !== null) {
               hoverRef.current = null;
-              wake(false);
+              wake();
             }
           }}
           onDoubleClick={(e) => {
