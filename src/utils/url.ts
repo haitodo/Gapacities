@@ -24,12 +24,32 @@ export function normalizeDisplayUrl(input: string): string {
 }
 
 export function extractHostname(rawUrl: string): string {
+  const { url } = parseLabeledUrl(rawUrl);
   try {
-    const u = new URL(normalizeDisplayUrl(rawUrl));
+    const u = new URL(normalizeDisplayUrl(url));
     return u.hostname.replace(/^www\./i, "");
   } catch {
-    return rawUrl;
+    return url;
   }
+}
+
+/**
+ * Parses a URL property value that may either be a bare URL (`https://example.com`)
+ * or a Markdown labeled link (`[公式サイト](https://example.com/)`, as exported by Capacities).
+ */
+export function parseLabeledUrl(raw: string): { label: string | null; url: string } {
+  const s = raw.trim();
+  if (s.startsWith("[") && s.endsWith(")")) {
+    const closeBracket = s.indexOf("](");
+    if (closeBracket > 0) {
+      const label = s.slice(1, closeBracket).trim();
+      const innerUrl = s.slice(closeBracket + 2, -1).trim();
+      if (looksLikeUrl(innerUrl)) {
+        return { label: label || null, url: innerUrl };
+      }
+    }
+  }
+  return { label: null, url: s };
 }
 
 /** Default-OFF opt-in privacy setting: external metadata fetch never triggers unless explicitly enabled. */

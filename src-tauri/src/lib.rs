@@ -1,5 +1,6 @@
 pub mod backup;
 pub mod blob_store;
+pub mod capacities_import;
 pub mod commands;
 pub mod db;
 pub mod diagnostics;
@@ -457,6 +458,7 @@ pub fn run() {
             commands::import_encrypted_backup_dialog,
             commands::export_markdown_dialog,
             commands::import_markdown_or_json_dialog,
+            commands::import_capacities_dialog,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gapacities");

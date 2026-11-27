@@ -28,6 +28,7 @@ import {
   Network,
   PanelRight,
   Paperclip,
+  Pencil,
   Pin,
   Plus,
   RefreshCw,
@@ -75,7 +76,12 @@ import {
   type EditorPreferences,
   type ObjectTypeUiConfig,
 } from "../utils/preferences";
-import { extractHostname, looksLikeUrl, normalizeDisplayUrl } from "../utils/url";
+import {
+  extractHostname,
+  looksLikeUrl,
+  normalizeDisplayUrl,
+  parseLabeledUrl,
+} from "../utils/url";
 
 interface ObjectViewProps {
   objectId: string;
@@ -160,7 +166,10 @@ function serializeBlocksToMarkdown(
         lines.push(`## ${clean}`);
         break;
       case "heading3":
-        lines.push(`### ${clean}`);
+        lines.push(`${indent}### ${clean}`);
+        break;
+      case "heading4":
+        lines.push(`${indent}#### ${clean}`);
         break;
       case "bullet":
         lines.push(`${indent}- ${clean}`);
@@ -179,6 +188,9 @@ function serializeBlocksToMarkdown(
         break;
       case "code":
         lines.push(`\`\`\`${String(b.props?.language || "")}`, b.content, "```");
+        break;
+      case "table":
+        if (b.content.trim()) lines.push(b.content);
         break;
       case "divider":
         lines.push("---");
@@ -556,7 +568,6 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   const displayTypePlural = objType ? typePlural(objType) : displayTypeName;
   const accentColor = obj.coverColor || obj.typeColor;
   const isWeblink = obj.typeSlug === "weblink";
-  const isFileObject = obj.typeSlug === "file";
   const primaryFileAsset: FileAssetSummary | null = (() => {
     const refs = detail.assetRefs || {};
     if (refs["primary_file"]) return refs["primary_file"];
@@ -569,6 +580,12 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     if (propAssetId && refs[propAssetId]) return refs[propAssetId];
     return null;
   })();
+  const isFileObject =
+    obj.typeSlug === "file" ||
+    obj.typeSlug === "image" ||
+    obj.typeSlug === "pdf" ||
+    obj.typeSlug === "audio" ||
+    Boolean(primaryFileAsset);
   const pageLayout: PageLayout = objType?.layout ?? "standard";
   const effectiveWide = obj.wideMode || (pageLayout === "standard" && typeCfg.defaultWideLayout);
   const weblinkUrl = typeof obj.properties?.url === "string" ? obj.properties.url.trim() : "";
@@ -957,9 +974,14 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
         fileExt: first.originalExt ? first.originalExt.toUpperCase() : "BIN",
         fileSize: formatFileBytes(first.sizeBytes),
       };
+      const syncCoverForImageType =
+        liveObj.typeSlug === "image" && first.previewKind === "image"
+          ? { coverMediaId: first.id }
+          : {};
       await updateMeta({
         id: targetId,
         ...(shouldAdoptTitle ? { title: first.displayName } : {}),
+        ...syncCoverForImageType,
         properties: nextProps,
       });
       onToast(t("editor.toast.filesAttached", { count: 1 }), "success");
@@ -1048,9 +1070,10 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   };
 
   const handleOpenExternal = async (urlStr: string) => {
-    if (!looksLikeUrl(urlStr)) return;
+    const { url } = parseLabeledUrl(urlStr);
+    if (!looksLikeUrl(url)) return;
     try {
-      await api.openExternalUrl(normalizeDisplayUrl(urlStr));
+      await api.openExternalUrl(normalizeDisplayUrl(url));
     } catch (e) {
       onToast(extractErrorMessage(e, lang), "error");
     }
@@ -1250,6 +1273,9 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
 
   const renderCoverBanner = () => {
     if (isWeblink || pageLayout === "profile") return null;
+    if (isFileObject && primaryFileAsset && obj.coverMediaId === primaryFileAsset.id) {
+      return null;
+    }
     if (obj.coverMediaId) {
       return (
         <div
@@ -1564,57 +1590,131 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
                     }}
                   />
                 ) : prop.propType === "rating" ? (
-                  <div style={{ display: "flex", gap: 2, paddingLeft: 2 }}>
-                    {[1, 2, 3, 4, 5].map((n) => (
-                      <button
-                        key={n}
-                        type="button"
-                        className="icon-btn"
-                        style={{ width: 22, height: 22 }}
-                        onClick={() => handlePropChange(prop.key, val === n ? 0 : n)}
-                      >
-                        <Star
-                          size={13.5}
-                          style={{
-                            color: Number(val || 0) >= n ? "#F59E0B" : "var(--text-muted)",
-                            fill: Number(val || 0) >= n ? "#F59E0B" : "none",
-                          }}
-                        />
-                      </button>
-                    ))}
-                  </div>
+                  (() => {
+                    const numVal = Number(val || 0);
+                    return (
+                      <div style={{ display: "flex", alignItems: "center", gap: 2, paddingLeft: 2 }}>
+                        {[1, 2, 3, 4, 5].map((n) => {
+                          const isFull = numVal >= n;
+                          const isHalf = !isFull && numVal >= n - 0.5;
+                          return (
+                            <button
+                              key={n}
+                              type="button"
+                              className="icon-btn"
+                              style={{ width: 22, height: 22, position: "relative" }}
+                              onClick={(e) => {
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                const clickedLeftHalf = e.clientX - rect.left < rect.width / 2;
+                                const targetRating = clickedLeftHalf ? n - 0.5 : n;
+                                handlePropChange(prop.key, numVal === targetRating ? 0 : targetRating);
+                              }}
+                            >
+                              <Star
+                                size={13.5}
+                                style={{
+                                  color: isFull || isHalf ? "#F59E0B" : "var(--text-muted)",
+                                  fill: isFull ? "#F59E0B" : "none",
+                                }}
+                              />
+                              {isHalf && (
+                                <span
+                                  aria-hidden="true"
+                                  style={{
+                                    position: "absolute",
+                                    inset: 0,
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    justifyContent: "center",
+                                    clipPath: "inset(0 50% 0 0)",
+                                    pointerEvents: "none",
+                                  }}
+                                >
+                                  <Star size={13.5} style={{ color: "#F59E0B", fill: "#F59E0B" }} />
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
+                        {numVal > 0 && !Number.isInteger(numVal) && (
+                          <span style={{ fontSize: 11.5, color: "var(--text-muted)", marginLeft: 4 }}>
+                            {numVal}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()
                 ) : prop.propType === "url" ? (
-                  <div style={{ display: "flex", alignItems: "center", gap: 3, flex: 1, minWidth: 0 }}>
-                    <input
-                      type="url"
-                      className="prop-input"
-                      value={prop.key in propDrafts ? propDrafts[prop.key] : strVal}
-                      placeholder="https://..."
-                      onChange={(e) => {
-                        const nextRaw = e.target.value;
-                        setPropDrafts((prev) => ({ ...prev, [prop.key]: nextRaw }));
-                        setPendingPropValue(prop.key, nextRaw.trim());
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing) return;
-                        if (e.key === "Enter") {
-                          e.currentTarget.blur();
-                        }
-                      }}
-                      onBlur={(e) => commitTextPropDraft(prop.key, e.target.value, true, strVal)}
-                    />
-                    {strVal && looksLikeUrl(strVal) && (
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        style={{ width: 24, height: 24 }}
-                        title={t("common.openInBrowser")}
-                        onClick={() => handleOpenExternal(strVal)}
-                      >
-                        <ExternalLink size={12.5} />
-                      </button>
-                    )}
-                  </div>
+                  (() => {
+                    const parsedUrl = parseLabeledUrl(strVal);
+                    const isEditingUrl = prop.key in propDrafts;
+                    if (!isEditingUrl && parsedUrl.label && looksLikeUrl(parsedUrl.url)) {
+                      return (
+                        <div style={{ display: "flex", alignItems: "center", gap: 4, flex: 1, minWidth: 0 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            style={{
+                              height: 24,
+                              padding: "0 7px",
+                              fontSize: 12.5,
+                              color: "var(--external-link)",
+                              maxWidth: "100%",
+                            }}
+                            title={parsedUrl.url}
+                            onClick={() => handleOpenExternal(parsedUrl.url)}
+                          >
+                            <ExternalLink size={11.5} />
+                            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {parsedUrl.label}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 22, height: 22 }}
+                            title={t("common.change")}
+                            onClick={() => setPropDrafts((prev) => ({ ...prev, [prop.key]: strVal }))}
+                          >
+                            <Pencil size={11.5} />
+                          </button>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div style={{ display: "flex", alignItems: "center", gap: 3, flex: 1, minWidth: 0 }}>
+                        <input
+                          type="text"
+                          className="prop-input"
+                          value={isEditingUrl ? propDrafts[prop.key] : strVal}
+                          placeholder="https://..."
+                          onChange={(e) => {
+                            const nextRaw = e.target.value;
+                            setPropDrafts((prev) => ({ ...prev, [prop.key]: nextRaw }));
+                            setPendingPropValue(prop.key, nextRaw.trim());
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing) return;
+                            if (e.key === "Enter") {
+                              e.currentTarget.blur();
+                            }
+                          }}
+                          onBlur={(e) => commitTextPropDraft(prop.key, e.target.value, true, strVal)}
+                        />
+                        {parsedUrl.url && looksLikeUrl(parsedUrl.url) && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            title={t("common.openInBrowser")}
+                            onClick={() => handleOpenExternal(parsedUrl.url)}
+                          >
+                            <ExternalLink size={12.5} />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()
                 ) : (
                   <input
                     type="text"
@@ -2167,7 +2267,10 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
 
   const headings = detail.blocks.filter(
     (b) =>
-      (b.blockType === "heading1" || b.blockType === "heading2" || b.blockType === "heading3") &&
+      (b.blockType === "heading1" ||
+        b.blockType === "heading2" ||
+        b.blockType === "heading3" ||
+        b.blockType === "heading4") &&
       b.content.trim().length > 0,
   );
 

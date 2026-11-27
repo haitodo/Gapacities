@@ -286,7 +286,22 @@ export function convertBlockNode(node: PMNode, targetType: BlockType, defaultGro
   const preservedIndent = normalizeIndent(node.attrs.indent);
 
   if (targetType === "divider") {
-    return schema.nodes.divider.create({ id, width });
+    return schema.nodes.divider.create({ id, indent: preservedIndent, width });
+  }
+
+  if (targetType === "table") {
+    const firstCell =
+      node.type.name === "code_block"
+        ? node.textContent
+        : serializeInlineFragmentToMarkdown(extractInlineContentForConversion(node));
+    return schema.nodes.table.create({
+      id,
+      headers: ["Column 1", "Column 2"],
+      alignments: ["left", "left"],
+      rows: [[firstCell || "", ""]],
+      indent: preservedIndent,
+      width,
+    });
   }
 
   if (targetType === "code") {
@@ -302,7 +317,12 @@ export function convertBlockNode(node: PMNode, targetType: BlockType, defaultGro
           ? node.textContent
           : serializeInlineFragmentToMarkdown(node.content);
     return schema.nodes.code_block.create(
-      { id, language: typeof node.attrs.language === "string" ? node.attrs.language : "plaintext", width },
+      {
+        id,
+        language: typeof node.attrs.language === "string" ? node.attrs.language : "plaintext",
+        indent: preservedIndent,
+        width,
+      },
       rawText ? schema.text(rawText) : null,
     );
   }
@@ -313,8 +333,21 @@ export function convertBlockNode(node: PMNode, targetType: BlockType, defaultGro
     case "heading1":
     case "heading2":
     case "heading3":
+    case "heading4":
       return schema.nodes.heading.create(
-        { id, level: targetType === "heading1" ? 1 : targetType === "heading2" ? 2 : 3, width },
+        {
+          id,
+          level:
+            targetType === "heading1"
+              ? 1
+              : targetType === "heading2"
+                ? 2
+                : targetType === "heading4"
+                  ? 4
+                  : 3,
+          indent: preservedIndent,
+          width,
+        },
         inlineFrag,
       );
     case "bullet":
@@ -334,15 +367,15 @@ export function convertBlockNode(node: PMNode, targetType: BlockType, defaultGro
         inlineFrag,
       );
     case "quote":
-      return schema.nodes.quote.create({ id, width }, inlineFrag);
+      return schema.nodes.quote.create({ id, indent: preservedIndent, width }, inlineFrag);
     case "callout":
       return schema.nodes.callout.create(
-        { id, tone: typeof node.attrs.tone === "string" ? node.attrs.tone : "info", width },
+        { id, tone: typeof node.attrs.tone === "string" ? node.attrs.tone : "info", indent: preservedIndent, width },
         inlineFrag,
       );
     case "toggle":
       return schema.nodes.toggle.create(
-        { id, collapsed: false, width },
+        { id, collapsed: false, indent: preservedIndent, width },
         [
           schema.nodes.toggle_summary.create(null, inlineFrag),
           schema.nodes.toggle_details.create(null, Fragment.empty),
@@ -350,12 +383,17 @@ export function convertBlockNode(node: PMNode, targetType: BlockType, defaultGro
       );
     case "group":
       return schema.nodes.group.create(
-        { id, label: typeof node.attrs.label === "string" && node.attrs.label ? node.attrs.label : defaultGroupLabel, width },
+        {
+          id,
+          label: typeof node.attrs.label === "string" && node.attrs.label ? node.attrs.label : defaultGroupLabel,
+          indent: preservedIndent,
+          width,
+        },
         inlineFrag,
       );
     case "paragraph":
     default:
-      return schema.nodes.paragraph.create({ id, width }, inlineFrag);
+      return schema.nodes.paragraph.create({ id, indent: preservedIndent, width }, inlineFrag);
   }
 }
 
@@ -480,9 +518,8 @@ export function indentBlocks(
   let changed = false;
   for (const e of entries) {
     if (!targetIds.has(e.id)) continue;
-    if (e.blockType !== "bullet" && e.blockType !== "numbered" && e.blockType !== "todo") continue;
     const cur = normalizeIndent(e.node.attrs.indent);
-    const next = Math.max(0, Math.min(3, cur + delta));
+    const next = Math.max(0, Math.min(4, cur + delta));
     if (next === cur) continue;
     tr.setNodeMarkup(e.pos, undefined, { ...e.node.attrs, indent: next });
     changed = true;
@@ -843,9 +880,12 @@ export function detectPopoverTrigger(
     }
   }
 
-  // 4. `@` mention trigger (at segment start or after whitespace)
+  // 4. `@` mention trigger (at segment start, after whitespace, or after Japanese punctuation/brackets)
   const atIdx = segment.lastIndexOf("@");
-  if (atIdx !== -1 && (atIdx === 0 || /\s/.test(segment[atIdx - 1]))) {
+  if (
+    atIdx !== -1 &&
+    (atIdx === 0 || /[\s。、！？（）()\[\]「」『』【】〈〉《》]/.test(segment[atIdx - 1]))
+  ) {
     const tail = segment.slice(atIdx + 1);
     if (!tail.startsWith("[[") && !tail.includes(" ") && !tail.includes("\n")) {
       return {
@@ -859,9 +899,12 @@ export function detectPopoverTrigger(
     }
   }
 
-  // 5. `#` inline tag trigger (at segment start or after whitespace, >= 1 char after `#`)
+  // 5. `#` inline tag trigger (at segment start, after whitespace, or after Japanese sentence/bracket punctuation, >= 1 char after `#`)
   const hashIdx = segment.lastIndexOf("#");
-  if (hashIdx !== -1 && (hashIdx === 0 || /\s/.test(segment[hashIdx - 1]))) {
+  if (
+    hashIdx !== -1 &&
+    (hashIdx === 0 || /[\s。、！？（）()\[\]「」『』【】〈〉《》]/.test(segment[hashIdx - 1]))
+  ) {
     const tail = segment.slice(hashIdx + 1);
     if (tail.length > 0 && !tail.startsWith("#") && !tail.includes(" ") && !tail.includes("\n")) {
       return {

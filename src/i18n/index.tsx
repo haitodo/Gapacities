@@ -81,6 +81,9 @@ const BUILTIN_TYPE_LABELS: Record<
   meeting: { en: "Meeting", enPlural: "Meetings", ja: "ミーティング", jaPlural: "ミーティング" },
   weblink: { en: "Weblink", enPlural: "Weblinks", ja: "Webリンク", jaPlural: "Webリンク" },
   file: { en: "File", enPlural: "Files", ja: "ファイル", jaPlural: "ファイル" },
+  image: { en: "Image", enPlural: "Images", ja: "画像", jaPlural: "画像" },
+  pdf: { en: "PDF", enPlural: "PDFs", ja: "PDF", jaPlural: "PDF" },
+  audio: { en: "Audio", enPlural: "Audios", ja: "音声", jaPlural: "音声" },
   task: { en: "Task", enPlural: "Tasks", ja: "タスク", jaPlural: "タスク" },
 };
 

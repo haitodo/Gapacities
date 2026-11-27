@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { parseLabeledUrl } from "../../utils/url";
 import { gapacitiesSchema } from "../schema";
 import {
   computePreservedSortKeys,
@@ -235,5 +236,79 @@ describe("ProseMirror WYSIWYG serializer (lossless dual AST + Markdown projectio
     ];
     const inputs = localBlocksToBlockInputs(withMove, known);
     expect(inputs.map((i) => i.sortKey)).toEqual(["a0", null, "a1", "a2"]);
+  });
+
+  it("round-trips GFM Markdown tables, heading4, universal indents (0..4), and media refObjectId", () => {
+    const md = [
+      "#### 小見出し4",
+      "| 項目 | 揃え | リンク |",
+      "| :--- | :---: | ---: |",
+      "| サンプル項目 | 中央値 | @[[obj-1|参照ノート]] |",
+      "| 備考\\|注記 | OK | 100 |",
+    ].join("\n");
+
+    const parsedNodes = parseMarkdownTextToBlockNodes(md);
+    expect(parsedNodes).toHaveLength(2);
+    expect(parsedNodes[0].type.name).toBe("heading");
+    expect(parsedNodes[0].attrs.level).toBe(4);
+    expect(parsedNodes[1].type.name).toBe("table");
+    expect(parsedNodes[1].attrs.headers).toEqual(["項目", "揃え", "リンク"]);
+    expect(parsedNodes[1].attrs.alignments).toEqual(["left", "center", "right"]);
+    expect(parsedNodes[1].attrs.rows).toEqual([
+      ["サンプル項目", "中央値", "@[[obj-1|参照ノート]]"],
+      ["備考|注記", "OK", "100"],
+    ]);
+
+    const doc = gapacitiesSchema.nodes.doc.create(null, [
+      ...parsedNodes,
+      gapacitiesSchema.nodes.paragraph.create(
+        { id: "ind_p", indent: 4, width: "standard" },
+        gapacitiesSchema.text("深いインデント段落"),
+      ),
+      gapacitiesSchema.nodes.image.create({
+        id: "img_ref",
+        mediaId: "asset-1",
+        caption: "",
+        refObjectId: "img-obj-99",
+        refObjectTitle: "スクショ",
+      }),
+    ]);
+
+    const localBlocks = serializeDocToLocalBlocks(doc);
+    expect(localBlocks[0].blockType).toBe("heading4");
+    expect(localBlocks[1].blockType).toBe("table");
+    expect(localBlocks[2].props.indent).toBe(4);
+    expect(localBlocks[3].props.refObjectId).toBe("img-obj-99");
+    expect(localBlocks[3].props.refObjectTitle).toBe("スクショ");
+
+    const reloaded = parseBlocksToDoc(localBlocks);
+    expect(reloaded.toJSON()).toEqual(doc.toJSON());
+  });
+
+  it("supports Japanese punctuation #tag boundaries and filters unknown #hashtags on paste via allowedTagNames", () => {
+    const allowed = new Set(["映画", "poem"]);
+    const nodes = parseInlineMarkdownToNodes(
+      "今日は映画を観た。#映画 「名作」#poem 注目: #トピックA #トピックB",
+      { allowedTagNames: allowed },
+    );
+    const tagNodes = nodes.filter((n) => n.type.name === "tag");
+    expect(tagNodes.map((n) => n.attrs.name)).toEqual(["映画", "poem"]);
+    const fullText = nodes
+      .map((n) => (n.type.name === "tag" ? `#${n.attrs.name}` : n.text || ""))
+      .join("");
+    expect(fullText).toBe(
+      "今日は映画を観た。#映画 「名作」#poem 注目: #トピックA #トピックB",
+    );
+  });
+
+  it("parses Capacities Markdown labeled URLs cleanly", () => {
+    expect(parseLabeledUrl("[公式サイト](https://example.com/)")).toEqual({
+      label: "公式サイト",
+      url: "https://example.com/",
+    });
+    expect(parseLabeledUrl("https://example.com/path")).toEqual({
+      label: null,
+      url: "https://example.com/path",
+    });
   });
 });

@@ -540,6 +540,32 @@ fn is_inline_tag_char(ch: char) -> bool {
         || ('\u{3400}'..='\u{9fff}').contains(&ch)
 }
 
+pub fn is_inline_tag_boundary_before(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '。' | '、'
+                | '！'
+                | '？'
+                | '（'
+                | '）'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '【'
+                | '】'
+                | '〈'
+                | '〉'
+                | '《'
+                | '》'
+        )
+}
+
 /// Replaces inline `#old_name` tokens matching `RICH_INLINE_TOKEN_RE` boundaries with `#new_name`.
 pub fn replace_inline_tag_tokens(text: &str, old_name: &str, new_name: &str) -> Option<String> {
     if old_name.is_empty()
@@ -558,12 +584,12 @@ pub fn replace_inline_tag_tokens(text: &str, old_name: &str, new_name: &str) -> 
         if ch != '#' {
             continue;
         }
-        // Only match at start of string or immediately after whitespace (aligned with RICH_INLINE_TOKEN_RE)
+        // Match at start of string, after whitespace, or after natural Japanese sentence/bracket boundaries
         let prev_ok = byte_idx == 0
             || text[..byte_idx]
                 .chars()
                 .next_back()
-                .is_some_and(char::is_whitespace);
+                .is_some_and(is_inline_tag_boundary_before);
         if !prev_ok {
             continue;
         }

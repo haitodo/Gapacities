@@ -12,6 +12,7 @@ import {
   Heading1,
   Heading2,
   Heading3,
+  Heading4,
   Lightbulb,
   List,
   ListOrdered,
@@ -33,7 +34,7 @@ import {
 
 type BarPopoverKind = "hierarchy" | "list" | "width";
 
-const NON_TEXT_BLOCK_TYPES: Set<BlockType> = new Set(["image", "object_ref", "divider"]);
+const NON_TEXT_BLOCK_TYPES: Set<BlockType> = new Set(["image", "attachment", "object_ref", "divider", "table"]);
 
 export interface BlockSelectionBarProps {
   containerEl: HTMLElement | null;
@@ -173,7 +174,7 @@ export const BlockSelectionBar: React.FC<BlockSelectionBarProps> = ({
               type="button"
               className={`block-selection-btn wide ${
                 openPopover === "hierarchy" ||
-                ["heading1", "heading2", "heading3"].includes(primaryBlock.blockType)
+                ["heading1", "heading2", "heading3", "heading4"].includes(primaryBlock.blockType)
                   ? "active"
                   : ""
               }`}
@@ -191,6 +192,7 @@ export const BlockSelectionBar: React.FC<BlockSelectionBarProps> = ({
                     ["heading1", t("editor.turnInto.h1"), <Heading1 key="h1" size={14} />],
                     ["heading2", t("editor.turnInto.h2"), <Heading2 key="h2" size={14} />],
                     ["heading3", t("editor.turnInto.h3"), <Heading3 key="h3" size={14} />],
+                    ["heading4", t("editor.turnInto.h4"), <Heading4 key="h4" size={14} />],
                   ] as [BlockType, string, React.ReactNode][]
                 ).map(([bt, label, icon]) => {
                   const active = primaryBlock.blockType === bt;

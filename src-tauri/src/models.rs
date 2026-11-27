@@ -65,7 +65,7 @@ pub struct Block {
     pub position: i64,
     #[serde(default)]
     pub sort_key: String,
-    pub block_type: String, // paragraph | heading1..3 | todo | bullet | numbered | toggle | quote | callout | code | divider | group | object_ref | image | attachment
+    pub block_type: String, // paragraph | heading1..4 | todo | bullet | numbered | toggle | quote | callout | code | table | divider | group | object_ref | image | attachment
     pub content: String,
     pub props: Value,
     pub created_at: String,
@@ -344,13 +344,38 @@ pub struct ExpandTemplateBlocksResult {
     pub tag_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportBundleReport {
     pub imported_objects: usize,
     pub imported_media: usize,
     pub skipped: usize,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub created_types: usize,
+    #[serde(default)]
+    pub created_tags: usize,
+    #[serde(default)]
+    pub resolved_links: usize,
+    #[serde(default)]
+    pub target_space_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapacitiesImportOptions {
+    #[serde(default)]
+    pub space_id: Option<String>,
+    #[serde(default)]
+    pub create_new_space: bool,
+    #[serde(default)]
+    pub new_space_name: Option<String>,
+    #[serde(default)]
+    pub source_kind: String, // "zip" | "folder"
+    #[serde(default = "default_true")]
+    pub skip_boilerplate_and_empty_logs: bool,
+    #[serde(default = "default_true")]
+    pub merge_weblink_preview_images: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

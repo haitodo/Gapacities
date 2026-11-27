@@ -3342,3 +3342,84 @@ pub async fn import_markdown_or_json_dialog(
     })
     .await
 }
+
+#[tauri::command]
+pub async fn import_capacities_dialog(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    options: CapacitiesImportOptions,
+) -> AppResult<Option<ImportBundleReport>> {
+    run_blocking(&state, |rt| rt.crypto.require_unlocked()).await?;
+
+    let pick_folder = options.source_kind == "folder";
+    let parent_win = app.get_webview_window("main");
+    let picked = spawn_io(move || {
+        let mut dlg = rfd::FileDialog::new();
+        if let Some(ref w) = parent_win {
+            dlg = dlg.set_parent(w);
+        }
+        if pick_folder {
+            Ok(dlg
+                .set_title("Capacities エクスポート展開フォルダを選択")
+                .pick_folder())
+        } else {
+            Ok(dlg
+                .set_title("Capacities エクスポート (.zip) を選択")
+                .add_filter("Capacities Export Archive", &["zip"])
+                .pick_file())
+        }
+    })
+    .await?;
+
+    let Some(src) = picked else {
+        return Ok(None);
+    };
+
+    let snap_params = run_blocking(&state, |rt| {
+        let vmk = rt.crypto.vmk().cloned();
+        let subkeys = rt.current_subkeys().ok();
+        let db = rt.db()?;
+        Ok(vmk.zip(subkeys).map(|(v, sub)| {
+            (
+                db.vault_dir.clone(),
+                db.gen_name.clone(),
+                db.db_path.clone(),
+                db.gen_key.clone(),
+                v,
+                sub,
+            )
+        }))
+    })
+    .await?;
+    if let Some((vdir, gen_name, db_path, gen_key, vmk, subkeys)) = snap_params {
+        let _ = spawn_io(move || {
+            backup::create_atomic_snapshot_detached(
+                &vdir,
+                &gen_name,
+                &db_path,
+                &gen_key,
+                &vmk,
+                Some(&subkeys),
+                "pre_import",
+            )
+        })
+        .await;
+    }
+
+    let pool = Arc::clone(&state.read_pool);
+    let ingest_counter = Arc::clone(&state.active_ingest_count);
+    ingest_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let res = run_blocking(&state, move |rt| {
+        let dek = rt.crypto.dek().copied();
+        let db = rt.db_mut()?;
+        let report =
+            crate::capacities_import::import_capacities_bundle(db, &src, &options, dek.as_ref())?;
+        if let Ok(mut rp) = pool.lock() {
+            rp.clear();
+        }
+        Ok(Some(report))
+    })
+    .await;
+    ingest_counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    res
+}

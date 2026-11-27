@@ -99,8 +99,12 @@ pub(super) fn prepare_blocks_payload(
         let is_media_block = matches!(btype, "image" | "attachment");
         let effective_content = if is_media_block { "" } else { b.content.as_str() };
 
-        let stripped = strip_inline_markdown(effective_content);
-        if !effective_content.trim().is_empty() {
+        let stripped = if btype == "table" {
+            extract_table_plain_text(&b.props, effective_content)
+        } else {
+            strip_inline_markdown(effective_content)
+        };
+        if !stripped.trim().is_empty() {
             plain_texts.push(stripped.clone());
         }
         let mut fts_line = stripped.clone();
@@ -145,18 +149,34 @@ pub(super) fn prepare_blocks_payload(
             }
         }
 
-        // Extract block-level object_ref embeds
-        if btype == "object_ref"
+        // Extract block-level object_ref and linked image/attachment embeds
+        if matches!(btype, "object_ref" | "image" | "attachment")
             && let Some(target_id) = b.props.get("refObjectId").and_then(|v| v.as_str())
             && !target_id.is_empty()
             && target_id != object_id
         {
+            let raw_label = if btype == "object_ref" {
+                "Embedded object card".to_string()
+            } else {
+                b.props
+                    .get("caption")
+                    .and_then(|v| v.as_str())
+                    .map(strip_inline_markdown)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if btype == "image" {
+                            "Embedded image".to_string()
+                        } else {
+                            "Embedded file".to_string()
+                        }
+                    })
+            };
             let stored_snip = encrypt_field_if_conf(
                 is_confidential,
                 dek,
                 object_id,
                 "link_snippet",
-                "Embedded object card",
+                &truncate_snippet(&raw_label, 160),
             )?;
             extracted_links.push((
                 target_id.to_string(),
@@ -529,6 +549,76 @@ pub(super) fn iso_to_local_ymd(iso: &str) -> Option<String> {
     None
 }
 
+/// Normalize an RFC3339 or `YYYY-MM-DD` string into canonical UTC RFC3339.
+pub fn normalize_iso_timestamp(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.with_timezone(&Utc).to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    }
+    if trimmed.len() == 10
+        && let Ok(nd) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        && let Some(ndt) = nd.and_hms_opt(0, 0, 0)
+    {
+        return Some(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc).to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    }
+    None
+}
+
+pub(super) fn extract_table_plain_text(props: &Value, fallback_content: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(headers) = props.get("headers").and_then(|v| v.as_array()) {
+        for h in headers {
+            if let Some(s) = h.as_str() {
+                let clean = strip_inline_markdown(s);
+                if !clean.trim().is_empty() {
+                    parts.push(clean);
+                }
+            }
+        }
+    }
+    if let Some(rows) = props.get("rows").and_then(|v| v.as_array()) {
+        for r in rows {
+            if let Some(cells) = r.as_array() {
+                for c in cells {
+                    if let Some(s) = c.as_str() {
+                        let clean = strip_inline_markdown(s);
+                        if !clean.trim().is_empty() {
+                            parts.push(clean);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !parts.is_empty() {
+        return parts.join(" ");
+    }
+    // Fallback: strip markdown table pipes and alignment delimiter lines
+    let mut lines = Vec::new();
+    for line in fallback_content.lines() {
+        let t = line.trim().trim_matches('|').trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.chars().all(|c| matches!(c, '-' | ':' | '|' | ' ')) {
+            continue;
+        }
+        let row_txt = t
+            .split('|')
+            .map(|cell| strip_inline_markdown(cell.trim()))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !row_txt.is_empty() {
+            lines.push(row_txt);
+        }
+    }
+    lines.join(" ")
+}
+
 pub(super) fn sub_one_month_clamped(d: NaiveDate) -> NaiveDate {
     let (year, month) = if d.month() == 1 {
         (d.year() - 1, 12)
@@ -621,7 +711,7 @@ pub fn format_daily_title(date_yyyy_mm_dd: &str) -> String {
     }
 }
 
-pub(super) fn slugify(input: &str) -> String {
+pub fn slugify(input: &str) -> String {
     let s: String = input
         .to_lowercase()
         .chars()

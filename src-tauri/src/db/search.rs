@@ -8,7 +8,8 @@ use crate::models::*;
 use crate::security;
 
 use super::helpers::{
-    decrypt_field_or_placeholder, load_blocks_conn, strip_mention_markup, truncate_snippet,
+    decrypt_field_or_placeholder, extract_table_plain_text, load_blocks_conn, strip_mention_markup,
+    truncate_snippet,
 };
 use super::Database;
 
@@ -486,7 +487,11 @@ pub fn rebuild_object_fts_conn(
     let body = blocks
         .iter()
         .map(|b| {
-            let mut s = strip_mention_markup(&b.content);
+            let mut s = if b.block_type == "table" {
+                extract_table_plain_text(&b.props, &b.content)
+            } else {
+                strip_mention_markup(&b.content)
+            };
             if let Some(d) = b.props.get("details").and_then(|v| v.as_str()) {
                 s.push(' ');
                 s.push_str(&strip_mention_markup(d));

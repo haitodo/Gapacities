@@ -281,11 +281,13 @@ export function serializeBlocksMarkdown(blocks: readonly BlockLike[]): string {
       const indent = "  ".repeat(Math.max(0, Number(b.props?.indent || 0)));
       switch (b.blockType) {
         case "heading1":
-          return `# ${clean}`;
+          return `${indent}# ${clean}`;
         case "heading2":
-          return `## ${clean}`;
+          return `${indent}## ${clean}`;
         case "heading3":
-          return `### ${clean}`;
+          return `${indent}### ${clean}`;
+        case "heading4":
+          return `${indent}#### ${clean}`;
         case "bullet":
           return `${indent}- ${clean}`;
         case "numbered":
@@ -293,11 +295,13 @@ export function serializeBlocksMarkdown(blocks: readonly BlockLike[]): string {
         case "todo":
           return `${indent}- [${b.props?.checked ? "x" : " "}] ${clean}`;
         case "quote":
-          return `> ${clean}`;
+          return `${indent}> ${clean}`;
         case "callout":
-          return `> [!NOTE] ${clean}`;
+          return `${indent}> [!NOTE] ${clean}`;
         case "code":
           return `\`\`\`${String(b.props?.language || "")}\n${b.content}\n\`\`\``;
+        case "table":
+          return b.content;
         case "divider":
           return "---";
         case "toggle": {
@@ -305,10 +309,10 @@ export function serializeBlocksMarkdown(blocks: readonly BlockLike[]): string {
             typeof b.props?.details === "string" && b.props.details.trim()
               ? `\n  ${b.props.details}`
               : "";
-          return `- **${clean}**${details}`;
+          return `${indent}- **${clean}**${details}`;
         }
         default:
-          return clean;
+          return indent ? `${indent}${clean}` : clean;
       }
     })
     .join("\n");

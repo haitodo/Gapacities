@@ -55,7 +55,12 @@ import {
   saveObjectTypeUiConfig,
   type ObjectTypeUiConfig,
 } from "../utils/preferences";
-import { extractHostname, looksLikeUrl, normalizeDisplayUrl } from "../utils/url";
+import {
+  extractHostname,
+  looksLikeUrl,
+  normalizeDisplayUrl,
+  parseLabeledUrl,
+} from "../utils/url";
 import { resolveTemplateVariables } from "../utils/templateVars";
 
 type FilterRule = SavedQueryFilterRule;
@@ -462,8 +467,9 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
     onOpenObject(id, { newTab: e.ctrlKey || e.metaKey, sidePanel: e.shiftKey });
   };
 
-  const handleOpenExternal = (e: React.MouseEvent, url: string) => {
+  const handleOpenExternal = (e: React.MouseEvent, rawUrl: string) => {
     e.stopPropagation();
+    const { url } = parseLabeledUrl(rawUrl);
     if (!looksLikeUrl(url)) return;
     api.openExternalUrl(normalizeDisplayUrl(url)).catch((err) => onToast(extractErrorMessage(err), "error"));
   };
@@ -733,6 +739,9 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                 .slice(0, 4)
                 .map((p) => {
                   const v = obj.properties[p.key];
+                  const ratingNum = p.propType === "rating" ? Number(v || 0) : 0;
+                  const parsedUrl =
+                    p.propType === "url" && typeof v === "string" ? parseLabeledUrl(v) : null;
                   return (
                     <span
                       key={p.key}
@@ -746,14 +755,18 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                     >
                       {propLabel(p.label)}:{" "}
                       {p.propType === "rating"
-                        ? "★".repeat(Number(v || 0))
-                        : p.propType === "checkbox"
-                          ? v
-                            ? t("common.done")
-                            : t("common.incomplete")
-                          : Array.isArray(v)
-                            ? v.map((x) => optLabel(String(x))).join(", ")
-                            : optLabel(String(v))}
+                        ? Number.isInteger(ratingNum)
+                          ? "★".repeat(Math.max(0, ratingNum))
+                          : `★ ${ratingNum}`
+                        : p.propType === "url" && parsedUrl && looksLikeUrl(parsedUrl.url)
+                          ? parsedUrl.label || extractHostname(parsedUrl.url)
+                          : p.propType === "checkbox"
+                            ? v
+                              ? t("common.done")
+                              : t("common.incomplete")
+                            : Array.isArray(v)
+                              ? v.map((x) => optLabel(String(x))).join(", ")
+                              : optLabel(String(v))}
                     </span>
                   );
                 })}
@@ -955,6 +968,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                 )}
                 {visibleSchema.map((c) => {
                   const v = obj.properties?.[c.key];
+                  const parsedUrl =
+                    c.propType === "url" && typeof v === "string" ? parseLabeledUrl(v) : null;
                   return (
                     <td key={c.key} style={{ color: "var(--text-secondary)" }}>
                       {c.propType === "rating" && Number(v) > 0 ? (
@@ -963,13 +978,14 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                         </span>
                       ) : c.propType === "checkbox" ? (
                         v ? `✓ ${t("common.done")}` : "—"
-                      ) : c.propType === "url" && typeof v === "string" && looksLikeUrl(v) ? (
+                      ) : parsedUrl && looksLikeUrl(parsedUrl.url) ? (
                         <button
                           className="btn btn-sm btn-ghost"
                           style={{ height: 22, padding: "0 6px", fontSize: 11.5, color: "var(--external-link)" }}
-                          onClick={(e) => handleOpenExternal(e, v)}
+                          title={parsedUrl.url}
+                          onClick={(e) => handleOpenExternal(e, parsedUrl.url)}
                         >
-                          <ExternalLink size={11} /> {extractHostname(v)}
+                          <ExternalLink size={11} /> {parsedUrl.label || extractHostname(parsedUrl.url)}
                         </button>
                       ) : Array.isArray(v) && v.length > 0 ? (
                         v.map((x) => optLabel(String(x))).join(", ")

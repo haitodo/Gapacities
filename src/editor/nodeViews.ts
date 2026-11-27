@@ -11,7 +11,7 @@ import {
 
 export interface PortalEntry {
   key: string;
-  kind: "image" | "attachment" | "object_ref" | "mention";
+  kind: "image" | "attachment" | "object_ref" | "table" | "mention";
   container: HTMLElement;
   node: PMNode;
   getPos: () => number | undefined;
@@ -43,13 +43,12 @@ function syncBlockRowDom(dom: HTMLElement, node: PMNode, blockType: string): voi
   dom.classList.toggle("width-wide", width === "wide");
   dom.classList.toggle("width-full", width === "full");
 
-  if (blockType === "todo" || blockType === "bullet" || blockType === "numbered") {
-    const indent = normalizeIndent(node.attrs.indent);
-    dom.classList.toggle("indent-1", indent === 1);
-    dom.classList.toggle("indent-2", indent === 2);
-    dom.classList.toggle("indent-3", indent === 3);
-    dom.setAttribute("data-indent", String(indent));
-  }
+  const indent = normalizeIndent(node.attrs.indent);
+  dom.classList.toggle("indent-1", indent === 1);
+  dom.classList.toggle("indent-2", indent === 2);
+  dom.classList.toggle("indent-3", indent === 3);
+  dom.classList.toggle("indent-4", indent === 4);
+  dom.setAttribute("data-indent", String(indent));
 }
 
 function createSvgIcon(paths: string[], size = 15, color = "currentColor"): SVGSVGElement {
@@ -581,11 +580,11 @@ class ReactPortalBlockNodeView implements NodeView {
   dom: HTMLElement;
   private portalTarget: HTMLElement;
   private portalKey: string;
-  private kind: "image" | "attachment" | "object_ref";
+  private kind: "image" | "attachment" | "object_ref" | "table";
   private ctx: NodeViewContext;
 
   constructor(
-    kind: "image" | "attachment" | "object_ref",
+    kind: "image" | "attachment" | "object_ref" | "table",
     node: PMNode,
     getPos: () => number | undefined,
     ctx: NodeViewContext,
@@ -620,11 +619,15 @@ class ReactPortalBlockNodeView implements NodeView {
   stopEvent(event: Event): boolean {
     const target = event.target as HTMLElement | null;
     if (!target) return false;
+    if (this.kind === "table" && target.closest(".table-block-card")) {
+      return true;
+    }
     if (
       target.tagName === "INPUT" ||
+      target.tagName === "TEXTAREA" ||
       target.tagName === "BUTTON" ||
       target.tagName === "SELECT" ||
-      Boolean(target.closest("button, a, input, select"))
+      Boolean(target.closest("button, a, input, textarea, select"))
     ) {
       return true;
     }
@@ -713,6 +716,9 @@ export function createGapacitiesNodeViews(ctx: NodeViewContext) {
     },
     object_ref(node: PMNode, _view: EditorView, getPos: () => number | undefined) {
       return new ReactPortalBlockNodeView("object_ref", node, getPos, ctx);
+    },
+    table(node: PMNode, _view: EditorView, getPos: () => number | undefined) {
+      return new ReactPortalBlockNodeView("table", node, getPos, ctx);
     },
     mention(node: PMNode, _view: EditorView, getPos: () => number | undefined) {
       return new ReactPortalMentionNodeView(node, getPos, ctx);

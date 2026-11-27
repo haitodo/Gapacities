@@ -1,6 +1,6 @@
 /** Shared inline markup detection aligned 1-to-1 with RichInlineText tokenizer (supports nested bold/italic!). */
 export const RICH_INLINE_TOKEN_RE =
-  /(@\[\[([^|\]]+)\|([^\]]+)\]\]|https?:\/\/[^\s<>"'`]+|`[^`]+`|\*\*\*(?:(?!\*\*\*)[^\n])+\*\*\*|\*\*(?:(?!\*\*)[^\n])+\*\*|~~(?:(?!~~)[^\n])+~~|\*(?:(?!\*)[^\n])+\*|(?:^|(?<=\s))#[a-zA-Z0-9_\-\u3040-\u30ff\u3400-\u9fff]+)/g;
+  /(@\[\[([^|\]]+)\|([^\]]+)\]\]|https?:\/\/[^\s<>"'`]+|`[^`]+`|\*\*\*(?:(?!\*\*\*)[^\n])+\*\*\*|\*\*(?:(?!\*\*)[^\n])+\*\*|~~(?:(?!~~)[^\n])+~~|\*(?:(?!\*)[^\n])+\*|(?:^|(?<=[\s。、！？（）()\[\]「」『』【】〈〉《》]))#[a-zA-Z0-9_\-\u3040-\u30ff\u3400-\u9fff]+)/g;
 
 export function hasRichMarkup(text: string): boolean {
   if (!text) return false;
@@ -12,7 +12,7 @@ export function hasRichMarkup(text: string): boolean {
     /\*(?:(?!\*)[^\n])+\*/.test(text) ||
     /`[^`]+`/.test(text) ||
     /~~(?:(?!~~)[^\n])+~~/.test(text) ||
-    /(?:^|\s)#[a-zA-Z0-9_\-\u3040-\u30ff\u3400-\u9fff]+/.test(text)
+    /(?:^|[\s。、！？（）()\[\]「」『』【】〈〉《》])#[a-zA-Z0-9_\-\u3040-\u30ff\u3400-\u9fff]+/.test(text)
   );
 }
 

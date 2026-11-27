@@ -1944,6 +1944,11 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           onChangeHomePrefs={handleChangeHomePrefs}
           onTypeUiConfigChanged={() => setTypeUiConfigVersion((v) => v + 1)}
           onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+          onSwitchSpace={(sid) => {
+            setActiveSpaceId(sid);
+            void refreshBootstrap(sid);
+            navigate({ kind: "home" });
+          }}
           onSecurityUpdated={(s) => {
             setSecurityStatus(s);
             if (s.isLocked) {

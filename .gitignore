@@ -47,17 +47,30 @@ credentials.json
 
 # Gapacities vault, personal data, backups & runtime state
 vault/
+vault-v2/
 vaults/
 blobs/
+thumbs/
+staging/
+snapshots/
 webview/
 logs/
+.store_id
+CURRENT
 vault.key.json
 vault.lock
 ui_theme.txt
+window_state.json
 space_export.json
+*export*.json
+gapacities-*.json
 *.gcap
+*.gcpack
 *.gkey
 *.gblob
+*.gbin
+*.gthumb
+*.enc
 *.db
 *.db-wal
 *.db-shm
@@ -68,6 +81,37 @@ space_export.json
 *.sqlite3-*
 *recovery-key*
 *recovery_key*
+
+# Personal imports, external PKM archives & user document/media files
+[Cc]apacities/
+[Cc]apacities (*)/
+*[Cc]apacities*.zip
+[Nn]otes/
+[Ee]xports/
+[Ii]mports/
+import_test*/
+backups/
+*.zip
+*.rar
+*.7z
+*.tgz
+*.tar.gz
+*.pdf
+*.oga
+*.ogg
+*.mp3
+*.m4a
+*.wav
+*.mp4
+*.mov
+*.docx
+*.xlsx
+*.pptx
+*.csv
+*.jpg
+*.jpeg
+*.webp
+*.gif
 
 # Logs & temporary files
 *.log

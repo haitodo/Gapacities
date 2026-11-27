@@ -11,8 +11,8 @@ mod templates;
 
 pub use helpers::{
     decrypt_field_if_encrypted, decrypt_field_or_placeholder, encrypt_field_if_conf,
-    extract_mention_ids, format_daily_title, local_today_ymd, new_id, now_iso,
-    rekey_confidential_db_conn, strip_inline_markdown, strip_mention_markup,
+    extract_mention_ids, format_daily_title, local_today_ymd, new_id, normalize_iso_timestamp,
+    now_iso, rekey_confidential_db_conn, slugify, strip_inline_markdown, strip_mention_markup,
 };
 pub use media::{
     classify_file_preview, decode_strict_utf8_text_preview, normalize_asset_search_name,

@@ -21,6 +21,7 @@ export interface EditorPlaceholderStrings {
   h1: string;
   h2: string;
   h3: string;
+  h4?: string;
   todo: string;
   list: string;
   callout: string;
@@ -103,7 +104,7 @@ function resolvePlaceholder(
       return isFocused ? p.focusedBlock : null;
     case "heading": {
       const level = Number(node.attrs.level);
-      return level === 1 ? p.h1 : level === 2 ? p.h2 : p.h3;
+      return level === 1 ? p.h1 : level === 2 ? p.h2 : level === 4 ? (p.h4 ?? p.h3) : p.h3;
     }
     case "todo":
       return p.todo;
@@ -342,7 +343,10 @@ export function buildGapacitiesInputRulesPlugin(getPrefs: () => EditorPreference
       schema.nodes.heading.create({ id: n.attrs.id || makeBlockId(), level: 2, width: n.attrs.width }),
     ),
     createBlockPrefixRule(/^###\s$/, (_s, _m, n) =>
-      schema.nodes.heading.create({ id: n.attrs.id || makeBlockId(), level: 3, width: n.attrs.width }),
+      schema.nodes.heading.create({ id: n.attrs.id || makeBlockId(), level: 3, indent: normalizeIndent(n.attrs.indent), width: n.attrs.width }),
+    ),
+    createBlockPrefixRule(/^####\s$/, (_s, _m, n) =>
+      schema.nodes.heading.create({ id: n.attrs.id || makeBlockId(), level: 4, indent: normalizeIndent(n.attrs.indent), width: n.attrs.width }),
     ),
     createBlockPrefixRule(/^[-*]\s$/, (_s, _m, n) =>
       schema.nodes.bullet.create({ id: n.attrs.id || makeBlockId(), indent: 0, width: n.attrs.width }),
@@ -667,11 +671,8 @@ const handleBackspace = (defaultGroupLabel: () => string): Command => (state, di
   const topBlock = findTopLevelBlockByPos(state.doc, $from.pos);
   if (!topBlock) return false;
 
-  // Outdent indented lists / todos first
-  if (
-    (topBlock.blockType === "bullet" || topBlock.blockType === "numbered" || topBlock.blockType === "todo") &&
-    normalizeIndent(topBlock.node.attrs.indent) > 0
-  ) {
+  // Outdent any indented block first when Backspace is pressed at offset 0
+  if (normalizeIndent(topBlock.node.attrs.indent) > 0) {
     if (dispatch) {
       dispatch(
         state.tr.setNodeMarkup(topBlock.pos, undefined, {
@@ -772,12 +773,9 @@ const handleTab = (delta: -1 | 1): Command => (state, dispatch) => {
   }
 
   const topBlock = findTopLevelBlockByPos(state.doc, $from.pos);
-  if (
-    topBlock &&
-    (topBlock.blockType === "bullet" || topBlock.blockType === "numbered" || topBlock.blockType === "todo")
-  ) {
+  if (topBlock && !topBlock.node.isAtom) {
     const cur = normalizeIndent(topBlock.node.attrs.indent);
-    const next = Math.max(0, Math.min(3, cur + delta));
+    const next = Math.max(0, Math.min(4, cur + delta));
     if (next !== cur && dispatch) {
       dispatch(
         state.tr.setNodeMarkup(topBlock.pos, undefined, {

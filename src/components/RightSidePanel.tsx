@@ -242,12 +242,49 @@ const SidePanelObjectPane: React.FC<{
                 </div>
               );
             }
-            if (b.blockType === "heading1" || b.blockType === "heading2" || b.blockType === "heading3") {
+            if (
+              b.blockType === "heading1" ||
+              b.blockType === "heading2" ||
+              b.blockType === "heading3" ||
+              b.blockType === "heading4"
+            ) {
               return (
                 <div key={b.id} style={{ fontWeight: 650, marginTop: 6 }}>
                   {renderSidePanelText(b.content, onOpenObject)}
                 </div>
               );
+            }
+            if (b.blockType === "table") {
+              const hdrs = Array.isArray(b.props.headers) ? (b.props.headers as string[]) : [];
+              const rws = Array.isArray(b.props.rows) ? (b.props.rows as string[][]) : [];
+              if (hdrs.length > 0) {
+                return (
+                  <div key={b.id} className="table-block-scroll" style={{ margin: "2px 0" }}>
+                    <table className="pm-markdown-table" style={{ fontSize: 11.5 }}>
+                      <thead>
+                        <tr>
+                          {hdrs.map((h, ci) => (
+                            <th key={ci} style={{ padding: "4px 8px" }}>
+                              {renderSidePanelText(String(h || ""), onOpenObject)}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rws.map((r, ri) => (
+                          <tr key={ri}>
+                            {hdrs.map((_, ci) => (
+                              <td key={ci} style={{ padding: "4px 8px" }}>
+                                {renderSidePanelText(String(r?.[ci] || ""), onOpenObject)}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                );
+              }
             }
             if (b.blockType === "todo") {
               const checked = Boolean(b.props.checked);
@@ -450,7 +487,8 @@ export const RightSidePanel: React.FC<RightSidePanelProps> = ({
         (b) =>
           (b.blockType === "heading1" ||
             b.blockType === "heading2" ||
-            b.blockType === "heading3") &&
+            b.blockType === "heading3" ||
+            b.blockType === "heading4") &&
           b.content.trim().length > 0,
       )
     : [];
@@ -549,7 +587,13 @@ export const RightSidePanel: React.FC<RightSidePanelProps> = ({
                                 className="outline-item-btn"
                                 style={{
                                   paddingLeft:
-                                    h.blockType === "heading3" ? 22 : h.blockType === "heading2" ? 12 : 4,
+                                    h.blockType === "heading4"
+                                      ? 30
+                                      : h.blockType === "heading3"
+                                        ? 22
+                                        : h.blockType === "heading2"
+                                          ? 12
+                                          : 4,
                                   fontWeight: h.blockType === "heading1" ? 550 : 400,
                                 }}
                                 onClick={() => scrollToHeading(h.id)}

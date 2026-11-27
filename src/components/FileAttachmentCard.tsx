@@ -14,6 +14,7 @@ import {
   FileText,
   Film,
   Image as ImageIcon,
+  Link2,
   Loader2,
   Lock,
   Maximize2,
@@ -148,6 +149,8 @@ export interface FileAttachmentCardProps {
   assetId: string;
   summary?: FileAssetSummary | null;
   caption?: string;
+  refObjectId?: string;
+  refObjectTitle?: string;
   onCaptionChange?: (next: string) => void;
   isHero?: boolean;
   onSummaryUpdated?: (updated: FileAssetSummary) => void;
@@ -165,6 +168,8 @@ export const FileAttachmentCard: React.FC<FileAttachmentCardProps> = React.memo(
   assetId,
   summary,
   caption,
+  refObjectId,
+  refObjectTitle,
   onCaptionChange,
   isHero = false,
   onSummaryUpdated,
@@ -470,7 +475,22 @@ export const FileAttachmentCard: React.FC<FileAttachmentCardProps> = React.memo(
             </button>
           )}
 
-          {!isHero && ownerKind === "object" && onOpenObject && (
+          {!isHero && refObjectId && onOpenObject ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              title={refObjectTitle || t("file.card.openLinkedNote")}
+              onClick={(e) =>
+                onOpenObject(refObjectId, {
+                  newTab: e.ctrlKey || e.metaKey,
+                  sidePanel: e.shiftKey,
+                })
+              }
+            >
+              <Link2 size={12.5} />
+              <span>{t("file.card.openLinkedNote")}</span>
+            </button>
+          ) : !isHero && ownerKind === "object" && onOpenObject ? (
             <button
               type="button"
               className="icon-btn"
@@ -480,7 +500,7 @@ export const FileAttachmentCard: React.FC<FileAttachmentCardProps> = React.memo(
             >
               <Sparkles size={13} />
             </button>
-          )}
+          ) : null}
         </div>
       </div>
 
@@ -667,6 +687,8 @@ export const ScopedImageBlock: React.FC<{
   mediaId: string;
   summary?: FileAssetSummary | null;
   caption: string;
+  refObjectId?: string;
+  refObjectTitle?: string;
   onCaptionChange: (v: string) => void;
   onOpenObject?: (objectId: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => void;
   onBootstrapRefresh?: () => void;
@@ -678,6 +700,8 @@ export const ScopedImageBlock: React.FC<{
   mediaId,
   summary,
   caption,
+  refObjectId,
+  refObjectTitle,
   onCaptionChange,
   onOpenObject,
   onBootstrapRefresh,
@@ -788,7 +812,21 @@ export const ScopedImageBlock: React.FC<{
           >
             <Download size={11.5} /> {t("file.card.saveAs")}
           </button>
-          {onOpenObject && (
+          {refObjectId && onOpenObject ? (
+            <button
+              type="button"
+              className="cover-overlay-btn"
+              onClick={(e) =>
+                onOpenObject(refObjectId, {
+                  newTab: e.ctrlKey || e.metaKey,
+                  sidePanel: e.shiftKey,
+                })
+              }
+              title={refObjectTitle || t("file.card.openLinkedNote")}
+            >
+              <Link2 size={11.5} /> {t("file.card.openLinkedNote")}
+            </button>
+          ) : onOpenObject ? (
             <button
               type="button"
               className="cover-overlay-btn"
@@ -797,7 +835,7 @@ export const ScopedImageBlock: React.FC<{
             >
               <Paperclip size={11.5} />
             </button>
-          )}
+          ) : null}
         </div>
       </div>
       <input

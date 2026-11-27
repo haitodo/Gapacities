@@ -4,12 +4,14 @@ import type { BlockType } from "../types/models";
 export type BlockWidthMode = "standard" | "wide" | "full";
 export type CalloutTone = "info" | "tip" | "warning" | "note";
 export type EmbedDisplayMode = "inline" | "small_card" | "wide_card" | "embed";
+export type TableColumnAlign = "left" | "center" | "right";
 
 export const NON_TEXT_BLOCK_TYPES: ReadonlySet<BlockType> = new Set([
   "image",
   "attachment",
   "object_ref",
   "divider",
+  "table",
 ]);
 
 export const TEXT_BLOCK_TYPES: ReadonlySet<BlockType> = new Set([
@@ -17,6 +19,7 @@ export const TEXT_BLOCK_TYPES: ReadonlySet<BlockType> = new Set([
   "heading1",
   "heading2",
   "heading3",
+  "heading4",
   "todo",
   "bullet",
   "numbered",
@@ -57,7 +60,38 @@ export function normalizeWidthMode(value: unknown): BlockWidthMode {
 export function normalizeIndent(value: unknown): number {
   const n = Number(value);
   if (!Number.isFinite(n)) return 0;
-  return Math.max(0, Math.min(3, Math.trunc(n)));
+  return Math.max(0, Math.min(4, Math.trunc(n)));
+}
+
+export function normalizeTableHeaders(value: unknown): string[] {
+  if (Array.isArray(value) && value.length > 0) {
+    return value.map((v) => String(v ?? ""));
+  }
+  return ["Column 1", "Column 2"];
+}
+
+export function normalizeTableAlignments(value: unknown, colCount: number): TableColumnAlign[] {
+  const raw = Array.isArray(value) ? value : [];
+  const out: TableColumnAlign[] = [];
+  for (let i = 0; i < colCount; i++) {
+    const a = raw[i];
+    out.push(a === "center" || a === "right" ? a : "left");
+  }
+  return out;
+}
+
+export function normalizeTableRows(value: unknown, colCount: number): string[][] {
+  if (!Array.isArray(value) || value.length === 0) {
+    return [new Array(colCount).fill("")];
+  }
+  return value.map((row) => {
+    const arr = Array.isArray(row) ? row : [];
+    const normalized: string[] = [];
+    for (let i = 0; i < colCount; i++) {
+      normalized.push(String(arr[i] ?? ""));
+    }
+    return normalized;
+  });
 }
 
 export function normalizeCalloutTone(value: unknown): CalloutTone {
@@ -78,6 +112,7 @@ export function nodeToBlockType(node: PMNode): BlockType {
       const level = Number(node.attrs.level);
       if (level === 1) return "heading1";
       if (level === 2) return "heading2";
+      if (level === 4) return "heading4";
       return "heading3";
     }
     case "todo":
@@ -94,6 +129,8 @@ export function nodeToBlockType(node: PMNode): BlockType {
       return "callout";
     case "code_block":
       return "code";
+    case "table":
+      return "table";
     case "divider":
       return "divider";
     case "group":
@@ -116,10 +153,8 @@ export function blockRowClassName(node: PMNode): string {
   if (width === "wide") parts.push("width-wide");
   else if (width === "full") parts.push("width-full");
 
-  if (bt === "bullet" || bt === "numbered" || bt === "todo") {
-    const indent = normalizeIndent(node.attrs.indent);
-    if (indent > 0) parts.push(`indent-${indent}`);
-  }
+  const indent = normalizeIndent(node.attrs.indent);
+  if (indent > 0) parts.push(`indent-${indent}`);
   return parts.join(" ");
 }
 
@@ -133,6 +168,7 @@ const nodes: Record<string, NodeSpec> = {
     content: "inline*",
     attrs: {
       id: { default: "" },
+      indent: { default: 0 },
       width: { default: "standard" },
     },
     parseDOM: [
@@ -142,6 +178,7 @@ const nodes: Record<string, NodeSpec> = {
           const dom = el as HTMLElement;
           return {
             id: dom.getAttribute("data-block-id") || "",
+            indent: normalizeIndent(dom.getAttribute("data-indent")),
             width: dom.classList.contains("width-full")
               ? "full"
               : dom.classList.contains("width-wide")
@@ -158,6 +195,7 @@ const nodes: Record<string, NodeSpec> = {
         {
           class: blockRowClassName(node),
           "data-block-id": node.attrs.id || "",
+          "data-indent": String(normalizeIndent(node.attrs.indent)),
         },
         [
           "div",
@@ -175,24 +213,33 @@ const nodes: Record<string, NodeSpec> = {
     attrs: {
       id: { default: "" },
       level: { default: 1 },
+      indent: { default: 0 },
       width: { default: "standard" },
     },
     parseDOM: [
       { tag: "h1", attrs: { level: 1 } },
       { tag: "h2", attrs: { level: 2 } },
       { tag: "h3", attrs: { level: 3 } },
-      { tag: "h4", attrs: { level: 3 } },
-      { tag: "h5", attrs: { level: 3 } },
-      { tag: "h6", attrs: { level: 3 } },
+      { tag: "h4", attrs: { level: 4 } },
+      { tag: "h5", attrs: { level: 4 } },
+      { tag: "h6", attrs: { level: 4 } },
     ],
     toDOM(node) {
       const level = Number(node.attrs.level) || 1;
-      const headingClass = level === 1 ? "block-h1" : level === 2 ? "block-h2" : "block-h3";
+      const headingClass =
+        level === 1
+          ? "block-h1"
+          : level === 2
+            ? "block-h2"
+            : level === 4
+              ? "block-h4"
+              : "block-h3";
       return [
         "div",
         {
           class: blockRowClassName(node),
           "data-block-id": node.attrs.id || "",
+          "data-indent": String(normalizeIndent(node.attrs.indent)),
         },
         [
           "div",
@@ -367,6 +414,7 @@ const nodes: Record<string, NodeSpec> = {
     defining: true,
     attrs: {
       id: { default: "" },
+      indent: { default: 0 },
       width: { default: "standard" },
     },
     parseDOM: [
@@ -379,6 +427,7 @@ const nodes: Record<string, NodeSpec> = {
         {
           class: blockRowClassName(node),
           "data-block-id": node.attrs.id || "",
+          "data-indent": String(normalizeIndent(node.attrs.indent)),
         },
         [
           "div",
@@ -396,6 +445,7 @@ const nodes: Record<string, NodeSpec> = {
     attrs: {
       id: { default: "" },
       tone: { default: "info" },
+      indent: { default: 0 },
       width: { default: "standard" },
     },
     parseDOM: [
@@ -415,6 +465,7 @@ const nodes: Record<string, NodeSpec> = {
           class: blockRowClassName(node),
           "data-block-id": node.attrs.id || "",
           "data-tone": tone,
+          "data-indent": String(normalizeIndent(node.attrs.indent)),
         },
         [
           "div",
@@ -432,6 +483,7 @@ const nodes: Record<string, NodeSpec> = {
     attrs: {
       id: { default: "" },
       collapsed: { default: false },
+      indent: { default: 0 },
       width: { default: "standard" },
     },
     parseDOM: [
@@ -450,6 +502,7 @@ const nodes: Record<string, NodeSpec> = {
           class: `${blockRowClassName(node)}${node.attrs.collapsed ? " is-collapsed" : ""}`,
           "data-block-id": node.attrs.id || "",
           "data-collapsed": node.attrs.collapsed ? "true" : "false",
+          "data-indent": String(normalizeIndent(node.attrs.indent)),
         },
         [
           "div",
@@ -485,6 +538,7 @@ const nodes: Record<string, NodeSpec> = {
     attrs: {
       id: { default: "" },
       label: { default: "" },
+      indent: { default: 0 },
       width: { default: "standard" },
     },
     parseDOM: [
@@ -500,6 +554,7 @@ const nodes: Record<string, NodeSpec> = {
           class: blockRowClassName(node),
           "data-block-id": node.attrs.id || "",
           "data-label": String(node.attrs.label || ""),
+          "data-indent": String(normalizeIndent(node.attrs.indent)),
         },
         [
           "div",
@@ -519,6 +574,7 @@ const nodes: Record<string, NodeSpec> = {
     attrs: {
       id: { default: "" },
       language: { default: "plaintext" },
+      indent: { default: 0 },
       width: { default: "standard" },
     },
     parseDOM: [
@@ -542,6 +598,7 @@ const nodes: Record<string, NodeSpec> = {
           class: blockRowClassName(node),
           "data-block-id": node.attrs.id || "",
           "data-language": lang,
+          "data-indent": String(normalizeIndent(node.attrs.indent)),
         },
         [
           "div",
@@ -552,12 +609,50 @@ const nodes: Record<string, NodeSpec> = {
     },
   },
 
+  table: {
+    group: "block",
+    atom: true,
+    selectable: true,
+    attrs: {
+      id: { default: "" },
+      headers: { default: ["Column 1", "Column 2"] },
+      alignments: { default: ["left", "left"] },
+      rows: { default: [["", ""]] },
+      indent: { default: 0 },
+      width: { default: "standard" },
+    },
+    parseDOM: [
+      {
+        tag: "div.block-type-table",
+        getAttrs: (el) => {
+          const dom = el as HTMLElement;
+          return {
+            id: dom.getAttribute("data-block-id") || "",
+            indent: normalizeIndent(dom.getAttribute("data-indent")),
+          };
+        },
+      },
+    ],
+    toDOM(node) {
+      return [
+        "div",
+        {
+          class: blockRowClassName(node),
+          "data-block-id": node.attrs.id || "",
+          "data-indent": String(normalizeIndent(node.attrs.indent)),
+        },
+        ["div", { class: "block-content-wrap" }],
+      ];
+    },
+  },
+
   divider: {
     group: "block",
     atom: true,
     selectable: true,
     attrs: {
       id: { default: "" },
+      indent: { default: 0 },
       width: { default: "standard" },
     },
     parseDOM: [{ tag: "hr" }, { tag: "div.block-type-divider" }],
@@ -567,6 +662,7 @@ const nodes: Record<string, NodeSpec> = {
         {
           class: blockRowClassName(node),
           "data-block-id": node.attrs.id || "",
+          "data-indent": String(normalizeIndent(node.attrs.indent)),
         },
         ["div", { class: "block-content-wrap" }, ["hr", { class: "block-divider" }]],
       ];
@@ -581,6 +677,9 @@ const nodes: Record<string, NodeSpec> = {
       id: { default: "" },
       mediaId: { default: "" },
       caption: { default: "" },
+      refObjectId: { default: "" },
+      refObjectTitle: { default: "" },
+      indent: { default: 0 },
       width: { default: "standard" },
     },
     parseDOM: [
@@ -591,6 +690,8 @@ const nodes: Record<string, NodeSpec> = {
           return {
             mediaId: dom.getAttribute("data-media-id") || "",
             caption: dom.getAttribute("data-caption") || "",
+            refObjectId: dom.getAttribute("data-ref-object-id") || "",
+            refObjectTitle: dom.getAttribute("data-ref-object-title") || "",
           };
         },
       },
@@ -603,6 +704,9 @@ const nodes: Record<string, NodeSpec> = {
           "data-block-id": node.attrs.id || "",
           "data-media-id": String(node.attrs.mediaId || ""),
           "data-caption": String(node.attrs.caption || ""),
+          "data-ref-object-id": String(node.attrs.refObjectId || ""),
+          "data-ref-object-title": String(node.attrs.refObjectTitle || ""),
+          "data-indent": String(normalizeIndent(node.attrs.indent)),
         },
         ["div", { class: "block-content-wrap" }],
       ];
@@ -617,6 +721,9 @@ const nodes: Record<string, NodeSpec> = {
       id: { default: "" },
       assetId: { default: "" },
       caption: { default: "" },
+      refObjectId: { default: "" },
+      refObjectTitle: { default: "" },
+      indent: { default: 0 },
       width: { default: "standard" },
     },
     parseDOM: [
@@ -627,6 +734,8 @@ const nodes: Record<string, NodeSpec> = {
           return {
             assetId: dom.getAttribute("data-asset-id") || "",
             caption: dom.getAttribute("data-caption") || "",
+            refObjectId: dom.getAttribute("data-ref-object-id") || "",
+            refObjectTitle: dom.getAttribute("data-ref-object-title") || "",
           };
         },
       },
@@ -639,6 +748,9 @@ const nodes: Record<string, NodeSpec> = {
           "data-block-id": node.attrs.id || "",
           "data-asset-id": String(node.attrs.assetId || ""),
           "data-caption": String(node.attrs.caption || ""),
+          "data-ref-object-id": String(node.attrs.refObjectId || ""),
+          "data-ref-object-title": String(node.attrs.refObjectTitle || ""),
+          "data-indent": String(normalizeIndent(node.attrs.indent)),
         },
         ["div", { class: "block-content-wrap" }],
       ];
@@ -653,6 +765,7 @@ const nodes: Record<string, NodeSpec> = {
       id: { default: "" },
       refObjectId: { default: "" },
       display: { default: "wide_card" },
+      indent: { default: 0 },
       width: { default: "standard" },
     },
     parseDOM: [
@@ -675,6 +788,7 @@ const nodes: Record<string, NodeSpec> = {
           "data-block-id": node.attrs.id || "",
           "data-ref-object-id": String(node.attrs.refObjectId || ""),
           "data-display": normalizeEmbedDisplay(node.attrs.display),
+          "data-indent": String(normalizeIndent(node.attrs.indent)),
         },
         ["div", { class: "block-content-wrap" }],
       ];

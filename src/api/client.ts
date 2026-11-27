@@ -7,6 +7,7 @@ import type {
   BlockInput,
   CalendarDayDetail,
   CalendarDaySummary,
+  CapacitiesImportOptions,
   Collection,
   ExpandTemplateBlocksResult,
   ExportFileOutcome,
@@ -463,4 +464,6 @@ export const api = {
     invoke<number | null>("export_markdown_dialog", { spaceId, includeAttachments }),
   importMarkdownOrJsonDialog: (spaceId: string, mode: "file" | "folder" = "file") =>
     invoke<ImportBundleReport | null>("import_markdown_or_json_dialog", { spaceId, mode }),
+  importCapacitiesDialog: (options: CapacitiesImportOptions) =>
+    invoke<ImportBundleReport | null>("import_capacities_dialog", { options }),
 };

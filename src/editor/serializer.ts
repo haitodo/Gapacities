@@ -7,8 +7,12 @@ import {
   normalizeCalloutTone,
   normalizeEmbedDisplay,
   normalizeIndent,
+  normalizeTableAlignments,
+  normalizeTableHeaders,
+  normalizeTableRows,
   normalizeWidthMode,
   sanitizeLinkHref,
+  type TableColumnAlign,
 } from "./schema";
 
 export interface LocalBlock {
@@ -223,7 +227,15 @@ function deserializeVerifiedRichFragment(rawRich: unknown, expectedContent: stri
 }
 
 const INLINE_PARSE_RE =
-  /(\n|@\[\[([^|\]]+)\|([^\]]+)\]\]|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"'`)\]]+|`` ([^`\n]+?) ``|`([^`\n]+)`|<u>((?:(?!<\/u>)[^\n])+)<\/u>|\*\*\*((?:(?!\*\*\*)[^\n])+)\*\*\*|\*\*((?:(?!\*\*)[^\n])+)\*\*|~~((?:(?!~~)[^\n])+)~~|==((?:(?!==)[^\n])+)==|(?<!\*)\*((?:(?!\*)[^\n])+)\*(?!\*)|(?:^|(?<=\s))#([a-zA-Z0-9_\-\u3040-\u30ff\u3400-\u9fff]+))/g;
+  /(\n|@\[\[([^|\]]+)\|([^\]]+)\]\]|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"'`)\]]+|`` ([^`\n]+?) ``|`([^`\n]+)`|<u>((?:(?!<\/u>)[^\n])+)<\/u>|\*\*\*((?:(?!\*\*\*)[^\n])+)\*\*\*|\*\*((?:(?!\*\*)[^\n])+)\*\*|~~((?:(?!~~)[^\n])+)~~|==((?:(?!==)[^\n])+)==|(?<!\*)\*((?:(?!\*)[^\n])+)\*(?!\*)|(?:^|(?<=[\s。、！？（）()\[\]「」『』【】〈〉《》]))#([a-zA-Z0-9_\-\u3040-\u30ff\u3400-\u9fff]+))/g;
+
+export interface InlineParseOptions {
+  /**
+   * When provided (e.g. during external clipboard paste), only `#name` tokens matching an
+   * existing tag (case-insensitive) become `tag` nodes; unknown `#words` stay plain text!
+   */
+  allowedTagNames?: ReadonlySet<string>;
+}
 
 /**
  * Parses a Markdown inline string (including `@[[id|label]]`, `#tag`, `[text](url)`, `https://...`,
@@ -232,10 +244,28 @@ const INLINE_PARSE_RE =
  */
 export function parseInlineMarkdownToNodes(
   text: string,
-  inheritedMarks: readonly Mark[] = [],
+  options?: InlineParseOptions,
+): PMNode[];
+export function parseInlineMarkdownToNodes(
+  text: string,
+  inheritedMarks?: readonly Mark[],
+  depth?: number,
+  options?: InlineParseOptions,
+): PMNode[];
+export function parseInlineMarkdownToNodes(
+  text: string,
+  marksOrOptions: readonly Mark[] | InlineParseOptions = [],
   depth = 0,
+  maybeOptions?: InlineParseOptions,
 ): PMNode[] {
   if (!text) return [];
+  const isMarksArray = Array.isArray(marksOrOptions);
+  const inheritedMarks: readonly Mark[] = isMarksArray
+    ? (marksOrOptions as readonly Mark[])
+    : [];
+  const options: InlineParseOptions | undefined = isMarksArray
+    ? maybeOptions
+    : (marksOrOptions as InlineParseOptions | undefined);
   const schema = gapacitiesSchema;
   const nodes: PMNode[] = [];
   const re = new RegExp(INLINE_PARSE_RE.source, "g");
@@ -272,7 +302,7 @@ export function parseInlineMarkdownToNodes(
       if (safeHref) {
         const linkMarks = addMark(inheritedMarks, schema.marks.link.create({ href: safeHref }));
         if (depth < 4) {
-          nodes.push(...parseInlineMarkdownToNodes(match[4], linkMarks, depth + 1));
+          nodes.push(...parseInlineMarkdownToNodes(match[4], linkMarks, depth + 1, options));
         } else {
           pushText(match[4], linkMarks);
         }
@@ -295,7 +325,7 @@ export function parseInlineMarkdownToNodes(
       // <u>...</u>
       const innerMarks = addMark(inheritedMarks, schema.marks.underline.create());
       if (depth < 4) {
-        nodes.push(...parseInlineMarkdownToNodes(match[8], innerMarks, depth + 1));
+        nodes.push(...parseInlineMarkdownToNodes(match[8], innerMarks, depth + 1, options));
       } else {
         pushText(match[8], innerMarks);
       }
@@ -306,7 +336,7 @@ export function parseInlineMarkdownToNodes(
         schema.marks.italic.create(),
       );
       if (depth < 4) {
-        nodes.push(...parseInlineMarkdownToNodes(match[9], innerMarks, depth + 1));
+        nodes.push(...parseInlineMarkdownToNodes(match[9], innerMarks, depth + 1, options));
       } else {
         pushText(match[9], innerMarks);
       }
@@ -314,7 +344,7 @@ export function parseInlineMarkdownToNodes(
       // **bold**
       const innerMarks = addMark(inheritedMarks, schema.marks.bold.create());
       if (depth < 4) {
-        nodes.push(...parseInlineMarkdownToNodes(match[10], innerMarks, depth + 1));
+        nodes.push(...parseInlineMarkdownToNodes(match[10], innerMarks, depth + 1, options));
       } else {
         pushText(match[10], innerMarks);
       }
@@ -322,7 +352,7 @@ export function parseInlineMarkdownToNodes(
       // ~~strike~~
       const innerMarks = addMark(inheritedMarks, schema.marks.strike.create());
       if (depth < 4) {
-        nodes.push(...parseInlineMarkdownToNodes(match[11], innerMarks, depth + 1));
+        nodes.push(...parseInlineMarkdownToNodes(match[11], innerMarks, depth + 1, options));
       } else {
         pushText(match[11], innerMarks);
       }
@@ -330,7 +360,7 @@ export function parseInlineMarkdownToNodes(
       // ==highlight==
       const innerMarks = addMark(inheritedMarks, schema.marks.highlight.create());
       if (depth < 4) {
-        nodes.push(...parseInlineMarkdownToNodes(match[12], innerMarks, depth + 1));
+        nodes.push(...parseInlineMarkdownToNodes(match[12], innerMarks, depth + 1, options));
       } else {
         pushText(match[12], innerMarks);
       }
@@ -338,13 +368,18 @@ export function parseInlineMarkdownToNodes(
       // *italic*
       const innerMarks = addMark(inheritedMarks, schema.marks.italic.create());
       if (depth < 4) {
-        nodes.push(...parseInlineMarkdownToNodes(match[13], innerMarks, depth + 1));
+        nodes.push(...parseInlineMarkdownToNodes(match[13], innerMarks, depth + 1, options));
       } else {
         pushText(match[13], innerMarks);
       }
     } else if (match[14] !== undefined) {
       // #tag
-      nodes.push(schema.nodes.tag.create({ name: match[14] }));
+      const tagName = match[14];
+      if (!options?.allowedTagNames || options.allowedTagNames.has(tagName.toLowerCase())) {
+        nodes.push(schema.nodes.tag.create({ name: tagName }));
+      } else {
+        pushText(token, inheritedMarks);
+      }
     } else {
       pushText(token, inheritedMarks);
     }
@@ -373,31 +408,172 @@ export interface BlockLikeInput {
   props?: Record<string, unknown> | null;
 }
 
+function splitMarkdownTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) trimmed = trimmed.slice(0, -1);
+
+  const cells: string[] = [];
+  let cur = "";
+  let inCode = false;
+  let bracketDepth = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === "`") {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < trimmed.length && (trimmed[i + 1] === "|" || trimmed[i + 1] === "\\") && !inCode) {
+      cur += trimmed[i + 1];
+      i += 1;
+      continue;
+    }
+    if (!inCode) {
+      if (ch === "[") {
+        bracketDepth += 1;
+      } else if (ch === "]") {
+        bracketDepth = Math.max(0, bracketDepth - 1);
+      } else if (ch === "|" && bracketDepth === 0) {
+        cells.push(cur.trim());
+        cur = "";
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+export function isMarkdownTableDelimiterLine(line: string): boolean {
+  const t = line.trim();
+  if (!t.includes("|") && !t.includes("-")) return false;
+  const cells = splitMarkdownTableRow(t);
+  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+export function parseMarkdownTableLines(lines: readonly string[]): {
+  headers: string[];
+  alignments: TableColumnAlign[];
+  rows: string[][];
+} | null {
+  if (lines.length < 2) return null;
+  if (!isMarkdownTableDelimiterLine(lines[1])) return null;
+  const rawHeaders = splitMarkdownTableRow(lines[0]);
+  const delimCells = splitMarkdownTableRow(lines[1]);
+  const colCount = Math.max(1, rawHeaders.length, delimCells.length);
+  const headers: string[] = [];
+  const alignments: TableColumnAlign[] = [];
+  for (let i = 0; i < colCount; i++) {
+    headers.push(rawHeaders[i] ?? "");
+    const dc = (delimCells[i] ?? "").trim();
+    if (dc.startsWith(":") && dc.endsWith(":")) alignments.push("center");
+    else if (dc.endsWith(":")) alignments.push("right");
+    else alignments.push("left");
+  }
+  const rows: string[][] = [];
+  for (let r = 2; r < lines.length; r++) {
+    if (!lines[r].trim()) continue;
+    const rawRow = splitMarkdownTableRow(lines[r]);
+    const row: string[] = [];
+    for (let c = 0; c < colCount; c++) {
+      row.push(rawRow[c] ?? "");
+    }
+    rows.push(row);
+  }
+  if (rows.length === 0) {
+    rows.push(new Array(colCount).fill(""));
+  }
+  return { headers, alignments, rows };
+}
+
+function escapeTableCell(cell: string): string {
+  const clean = String(cell ?? "").replace(/\r?\n/g, " ");
+  let out = "";
+  let inCode = false;
+  let bracketDepth = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    if (ch === "`") {
+      inCode = !inCode;
+      out += ch;
+      continue;
+    }
+    if (!inCode) {
+      if (ch === "[") {
+        bracketDepth += 1;
+      } else if (ch === "]") {
+        bracketDepth = Math.max(0, bracketDepth - 1);
+      } else if (ch === "|" && bracketDepth === 0) {
+        out += "\\|";
+        continue;
+      }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+export function formatMarkdownTable(
+  headers: readonly string[],
+  alignments: readonly TableColumnAlign[],
+  rows: readonly (readonly string[])[],
+): string {
+  const colCount = Math.max(1, headers.length);
+  const hCells: string[] = [];
+  const dCells: string[] = [];
+  for (let i = 0; i < colCount; i++) {
+    hCells.push(escapeTableCell(headers[i] ?? ""));
+    const al = alignments[i] ?? "left";
+    dCells.push(al === "center" ? ":---:" : al === "right" ? "---:" : ":---");
+  }
+  const outLines = [`| ${hCells.join(" | ")} |`, `| ${dCells.join(" | ")} |`];
+  const effectiveRows = rows.length > 0 ? rows : [new Array(colCount).fill("")];
+  for (const r of effectiveRows) {
+    const rCells: string[] = [];
+    for (let i = 0; i < colCount; i++) {
+      rCells.push(escapeTableCell(r[i] ?? ""));
+    }
+    outLines.push(`| ${rCells.join(" | ")} |`);
+  }
+  return outLines.join("\n");
+}
+
 export function blockToPMNode(block: BlockLikeInput): PMNode {
   const schema = gapacitiesSchema;
   const props = block.props || {};
   const id = block.id && block.id.trim() ? block.id : makeBlockId();
   const width = normalizeWidthMode(props.width);
+  const indent = normalizeIndent(props.indent);
   const content = typeof block.content === "string" ? block.content : "";
 
   switch (block.blockType) {
     case "heading1":
     case "heading2":
-    case "heading3": {
-      const level = block.blockType === "heading1" ? 1 : block.blockType === "heading2" ? 2 : 3;
+    case "heading3":
+    case "heading4": {
+      const level =
+        block.blockType === "heading1"
+          ? 1
+          : block.blockType === "heading2"
+            ? 2
+            : block.blockType === "heading4"
+              ? 4
+              : 3;
       return schema.nodes.heading.create(
-        { id, level, width },
+        { id, level, indent, width },
         parseRichOrMarkdownFragment(content, props.rich),
       );
     }
     case "bullet":
       return schema.nodes.bullet.create(
-        { id, indent: normalizeIndent(props.indent), width },
+        { id, indent, width },
         parseRichOrMarkdownFragment(content, props.rich),
       );
     case "numbered":
       return schema.nodes.numbered.create(
-        { id, indent: normalizeIndent(props.indent), width },
+        { id, indent, width },
         parseRichOrMarkdownFragment(content, props.rich),
       );
     case "todo":
@@ -407,19 +583,19 @@ export function blockToPMNode(block: BlockLikeInput): PMNode {
           checked: Boolean(props.checked),
           priority: typeof props.priority === "string" ? props.priority : "medium",
           dueDate: typeof props.dueDate === "string" ? props.dueDate : null,
-          indent: normalizeIndent(props.indent),
+          indent,
           width,
         },
         parseRichOrMarkdownFragment(content, props.rich),
       );
     case "quote":
       return schema.nodes.quote.create(
-        { id, width },
+        { id, indent, width },
         parseRichOrMarkdownFragment(content, props.rich),
       );
     case "callout":
       return schema.nodes.callout.create(
-        { id, tone: normalizeCalloutTone(props.tone), width },
+        { id, tone: normalizeCalloutTone(props.tone), indent, width },
         parseRichOrMarkdownFragment(content, props.rich),
       );
     case "toggle": {
@@ -427,7 +603,7 @@ export function blockToPMNode(block: BlockLikeInput): PMNode {
       const detailsText = typeof props.details === "string" ? props.details : "";
       const detailsFrag = parseRichOrMarkdownFragment(detailsText, props.detailsRich);
       return schema.nodes.toggle.create(
-        { id, collapsed: Boolean(props.collapsed), width },
+        { id, collapsed: Boolean(props.collapsed), indent, width },
         [
           schema.nodes.toggle_summary.create(null, summaryFrag),
           schema.nodes.toggle_details.create(null, detailsFrag),
@@ -436,21 +612,40 @@ export function blockToPMNode(block: BlockLikeInput): PMNode {
     }
     case "group":
       return schema.nodes.group.create(
-        { id, label: typeof props.label === "string" ? props.label : "", width },
+        { id, label: typeof props.label === "string" ? props.label : "", indent, width },
         parseRichOrMarkdownFragment(content, props.rich),
       );
     case "code":
       return schema.nodes.code_block.create(
-        { id, language: typeof props.language === "string" ? props.language : "plaintext", width },
+        { id, language: typeof props.language === "string" ? props.language : "plaintext", indent, width },
         content ? schema.text(content) : null,
       );
+    case "table": {
+      const parsedFromMd = !Array.isArray(props.headers) && content ? parseMarkdownTableLines(content.split("\n")) : null;
+      const headers = parsedFromMd ? parsedFromMd.headers : normalizeTableHeaders(props.headers);
+      const alignments = parsedFromMd
+        ? parsedFromMd.alignments
+        : normalizeTableAlignments(props.alignments, headers.length);
+      const rows = parsedFromMd ? parsedFromMd.rows : normalizeTableRows(props.rows, headers.length);
+      return schema.nodes.table.create({
+        id,
+        headers,
+        alignments,
+        rows,
+        indent,
+        width,
+      });
+    }
     case "divider":
-      return schema.nodes.divider.create({ id, width });
+      return schema.nodes.divider.create({ id, indent, width });
     case "image":
       return schema.nodes.image.create({
         id,
         mediaId: typeof props.mediaId === "string" ? props.mediaId : "",
         caption: typeof props.caption === "string" ? props.caption : "",
+        refObjectId: typeof props.refObjectId === "string" ? props.refObjectId : "",
+        refObjectTitle: typeof props.refObjectTitle === "string" ? props.refObjectTitle : "",
+        indent,
         width,
       });
     case "attachment":
@@ -458,6 +653,9 @@ export function blockToPMNode(block: BlockLikeInput): PMNode {
         id,
         assetId: typeof props.assetId === "string" ? props.assetId : "",
         caption: typeof props.caption === "string" ? props.caption : "",
+        refObjectId: typeof props.refObjectId === "string" ? props.refObjectId : "",
+        refObjectTitle: typeof props.refObjectTitle === "string" ? props.refObjectTitle : "",
+        indent,
         width,
       });
     case "object_ref":
@@ -465,12 +663,13 @@ export function blockToPMNode(block: BlockLikeInput): PMNode {
         id,
         refObjectId: typeof props.refObjectId === "string" ? props.refObjectId : "",
         display: normalizeEmbedDisplay(props.display),
+        indent,
         width,
       });
     case "paragraph":
     default:
       return schema.nodes.paragraph.create(
-        { id, width },
+        { id, indent, width },
         parseRichOrMarkdownFragment(content, props.rich),
       );
   }
@@ -502,9 +701,13 @@ export function pmNodeToLocalBlock(node: PMNode): LocalBlock {
   const blockType = nodeToBlockType(node);
   const id = String(node.attrs.id || "") || makeBlockId();
   const width = normalizeWidthMode(node.attrs.width);
+  const indent = normalizeIndent(node.attrs.indent);
   const props: Record<string, unknown> = {};
   if (width !== "standard") {
     props.width = width;
+  }
+  if (indent > 0) {
+    props.indent = indent;
   }
 
   switch (node.type.name) {
@@ -517,15 +720,41 @@ export function pmNodeToLocalBlock(node: PMNode): LocalBlock {
         props,
       };
     }
+    case "table": {
+      const headers = normalizeTableHeaders(node.attrs.headers);
+      const alignments = normalizeTableAlignments(node.attrs.alignments, headers.length);
+      const rows = normalizeTableRows(node.attrs.rows, headers.length);
+      props.headers = headers;
+      props.alignments = alignments;
+      props.rows = rows;
+      return {
+        id,
+        blockType: "table",
+        content: formatMarkdownTable(headers, alignments, rows),
+        props,
+      };
+    }
     case "divider":
       return { id, blockType: "divider", content: "", props };
     case "image":
       props.mediaId = String(node.attrs.mediaId || "");
       props.caption = String(node.attrs.caption || "");
+      if (typeof node.attrs.refObjectId === "string" && node.attrs.refObjectId) {
+        props.refObjectId = node.attrs.refObjectId;
+      }
+      if (typeof node.attrs.refObjectTitle === "string" && node.attrs.refObjectTitle) {
+        props.refObjectTitle = node.attrs.refObjectTitle;
+      }
       return { id, blockType: "image", content: "", props };
     case "attachment":
       props.assetId = String(node.attrs.assetId || "");
       props.caption = String(node.attrs.caption || "");
+      if (typeof node.attrs.refObjectId === "string" && node.attrs.refObjectId) {
+        props.refObjectId = node.attrs.refObjectId;
+      }
+      if (typeof node.attrs.refObjectTitle === "string" && node.attrs.refObjectTitle) {
+        props.refObjectTitle = node.attrs.refObjectTitle;
+      }
       return { id, blockType: "attachment", content: "", props };
     case "object_ref":
       props.refObjectId = String(node.attrs.refObjectId || "");
@@ -552,8 +781,6 @@ export function pmNodeToLocalBlock(node: PMNode): LocalBlock {
       if (typeof node.attrs.dueDate === "string" && node.attrs.dueDate) {
         props.dueDate = node.attrs.dueDate;
       }
-      const indent = normalizeIndent(node.attrs.indent);
-      if (indent > 0) props.indent = indent;
       const content = serializeInlineFragmentToMarkdown(node.content);
       if (fragmentNeedsRichAst(node.content)) {
         props.rich = node.content.toJSON();
@@ -562,8 +789,6 @@ export function pmNodeToLocalBlock(node: PMNode): LocalBlock {
     }
     case "bullet":
     case "numbered": {
-      const indent = normalizeIndent(node.attrs.indent);
-      if (indent > 0) props.indent = indent;
       const content = serializeInlineFragmentToMarkdown(node.content);
       if (fragmentNeedsRichAst(node.content)) {
         props.rich = node.content.toJSON();
@@ -713,7 +938,7 @@ export function blocksDifferFromDoc(doc: PMNode, incoming: readonly Block[]): bo
  * so pasting Markdown headings, lists, checkboxes, quotes, code fences, and inline styles
  * immediately renders as rich WYSIWYG blocks.
  */
-export function parseMarkdownTextToBlockNodes(rawText: string): PMNode[] {
+export function parseMarkdownTextToBlockNodes(rawText: string, options?: InlineParseOptions): PMNode[] {
   const schema = gapacitiesSchema;
   const lines = rawText.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
   const result: PMNode[] = [];
@@ -723,12 +948,13 @@ export function parseMarkdownTextToBlockNodes(rawText: string): PMNode[] {
     const line = lines[i];
 
     // Fenced code block
-    const fenceMatch = line.match(/^```([a-zA-Z0-9_+-]*)\s*$/);
+    const fenceMatch = line.match(/^(\s*)```([a-zA-Z0-9_+-]*)\s*$/);
     if (fenceMatch) {
-      const language = fenceMatch[1] ? fenceMatch[1].toLowerCase() : "plaintext";
+      const indent = Math.min(4, Math.floor(fenceMatch[1].length / 4));
+      const language = fenceMatch[2] ? fenceMatch[2].toLowerCase() : "plaintext";
       const codeLines: string[] = [];
       i += 1;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+      while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) {
         codeLines.push(lines[i]);
         i += 1;
       }
@@ -736,26 +962,55 @@ export function parseMarkdownTextToBlockNodes(rawText: string): PMNode[] {
       const codeText = codeLines.join("\n");
       result.push(
         schema.nodes.code_block.create(
-          { id: makeBlockId(), language, width: "standard" },
+          { id: makeBlockId(), language, indent, width: "standard" },
           codeText ? schema.text(codeText) : null,
         ),
       );
       continue;
     }
 
+    // GFM Markdown table
+    if (
+      line.trim().startsWith("|") &&
+      i + 1 < lines.length &&
+      isMarkdownTableDelimiterLine(lines[i + 1])
+    ) {
+      const tableLines: string[] = [line, lines[i + 1]];
+      i += 2;
+      while (i < lines.length && lines[i].trim().startsWith("|")) {
+        tableLines.push(lines[i]);
+        i += 1;
+      }
+      const parsedTable = parseMarkdownTableLines(tableLines);
+      if (parsedTable) {
+        result.push(
+          schema.nodes.table.create({
+            id: makeBlockId(),
+            headers: parsedTable.headers,
+            alignments: parsedTable.alignments,
+            rows: parsedTable.rows,
+            indent: 0,
+            width: "standard",
+          }),
+        );
+        continue;
+      }
+    }
+
     if (/^\s*(---|\*\*\*|___)\s*$/.test(line)) {
-      result.push(schema.nodes.divider.create({ id: makeBlockId(), width: "standard" }));
+      result.push(schema.nodes.divider.create({ id: makeBlockId(), indent: 0, width: "standard" }));
       i += 1;
       continue;
     }
 
-    const hMatch = line.match(/^(#{1,3})\s+(.*)$/);
+    const hMatch = line.match(/^(\s*)(#{1,6})\s+(.*)$/);
     if (hMatch) {
-      const level = hMatch[1].length as 1 | 2 | 3;
+      const indent = Math.min(4, Math.floor(hMatch[1].length / 4));
+      const level = Math.min(4, hMatch[2].length) as 1 | 2 | 3 | 4;
       result.push(
         schema.nodes.heading.create(
-          { id: makeBlockId(), level, width: "standard" },
-          Fragment.fromArray(parseInlineMarkdownToNodes(hMatch[2])),
+          { id: makeBlockId(), level, indent, width: "standard" },
+          Fragment.fromArray(parseInlineMarkdownToNodes(hMatch[3], [], 0, options)),
         ),
       );
       i += 1;
@@ -764,12 +1019,13 @@ export function parseMarkdownTextToBlockNodes(rawText: string): PMNode[] {
 
     const todoMatch = line.match(/^(\s*)(?:[-*+]\s+)?\[([ xX])\]\s+(.*)$/);
     if (todoMatch) {
-      const indent = Math.min(3, Math.floor(todoMatch[1].length / 2));
+      const rawSpaces = todoMatch[1].replace(/\t/g, "    ").length;
+      const indent = Math.min(4, rawSpaces >= 4 ? Math.floor(rawSpaces / 4) : Math.floor(rawSpaces / 2));
       const checked = todoMatch[2].toLowerCase() === "x";
       result.push(
         schema.nodes.todo.create(
           { id: makeBlockId(), checked, priority: "medium", dueDate: null, indent, width: "standard" },
-          Fragment.fromArray(parseInlineMarkdownToNodes(todoMatch[3])),
+          Fragment.fromArray(parseInlineMarkdownToNodes(todoMatch[3], [], 0, options)),
         ),
       );
       i += 1;
@@ -778,11 +1034,12 @@ export function parseMarkdownTextToBlockNodes(rawText: string): PMNode[] {
 
     const bulletMatch = line.match(/^(\s*)[-*+]\s+(.*)$/);
     if (bulletMatch) {
-      const indent = Math.min(3, Math.floor(bulletMatch[1].length / 2));
+      const rawSpaces = bulletMatch[1].replace(/\t/g, "    ").length;
+      const indent = Math.min(4, rawSpaces >= 4 ? Math.floor(rawSpaces / 4) : Math.floor(rawSpaces / 2));
       result.push(
         schema.nodes.bullet.create(
           { id: makeBlockId(), indent, width: "standard" },
-          Fragment.fromArray(parseInlineMarkdownToNodes(bulletMatch[2])),
+          Fragment.fromArray(parseInlineMarkdownToNodes(bulletMatch[2], [], 0, options)),
         ),
       );
       i += 1;
@@ -791,23 +1048,25 @@ export function parseMarkdownTextToBlockNodes(rawText: string): PMNode[] {
 
     const numMatch = line.match(/^(\s*)\d+\.\s+(.*)$/);
     if (numMatch) {
-      const indent = Math.min(3, Math.floor(numMatch[1].length / 2));
+      const rawSpaces = numMatch[1].replace(/\t/g, "    ").length;
+      const indent = Math.min(4, rawSpaces >= 4 ? Math.floor(rawSpaces / 4) : Math.floor(rawSpaces / 2));
       result.push(
         schema.nodes.numbered.create(
           { id: makeBlockId(), indent, width: "standard" },
-          Fragment.fromArray(parseInlineMarkdownToNodes(numMatch[2])),
+          Fragment.fromArray(parseInlineMarkdownToNodes(numMatch[2], [], 0, options)),
         ),
       );
       i += 1;
       continue;
     }
 
-    const quoteMatch = line.match(/^>\s?(.*)$/);
+    const quoteMatch = line.match(/^(\s*)>\s?(.*)$/);
     if (quoteMatch) {
+      const indent = Math.min(4, Math.floor(quoteMatch[1].length / 4));
       result.push(
         schema.nodes.quote.create(
-          { id: makeBlockId(), width: "standard" },
-          Fragment.fromArray(parseInlineMarkdownToNodes(quoteMatch[1])),
+          { id: makeBlockId(), indent, width: "standard" },
+          Fragment.fromArray(parseInlineMarkdownToNodes(quoteMatch[2], [], 0, options)),
         ),
       );
       i += 1;
@@ -822,8 +1081,8 @@ export function parseMarkdownTextToBlockNodes(rawText: string): PMNode[] {
 
     result.push(
       schema.nodes.paragraph.create(
-        { id: makeBlockId(), width: "standard" },
-        Fragment.fromArray(parseInlineMarkdownToNodes(line)),
+        { id: makeBlockId(), indent: 0, width: "standard" },
+        Fragment.fromArray(parseInlineMarkdownToNodes(line, [], 0, options)),
       ),
     );
     i += 1;

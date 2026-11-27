@@ -3685,3 +3685,340 @@ fn templates_confidential_boundary_asset_cloning_and_gc_protection() {
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+struct TempVaultGuard(std::path::PathBuf);
+impl Drop for TempVaultGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn capacities_zip_streaming_import_preserves_types_embeds_tables_tags_and_timestamps() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let guard = TempVaultGuard(temp_vault("cap_stream_import"));
+    let dir = guard.0.clone();
+    let png_real = make_tiny_png(30, 144, 255);
+    let png_ogp = make_tiny_png(250, 128, 40);
+    let fake_pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n";
+
+    // Build synthetic Capacities export `.zip` entirely in memory
+    let mut zip_buf: Vec<u8> = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_buf));
+        let opt = SimpleFileOptions::default();
+
+        // 1. Starter English tutorial sample (must be skipped -> no empty `Definition` type!)
+        zw.start_file("Notes/Definitions/📖 How to Use This Definitions Object.md", opt)
+            .unwrap();
+        zw.write_all(
+            b"---\ntype: Definition\ntitle: \xF0\x9F\x93\x96 How to Use This Definitions Object\n---\n\n# \xF0\x9F\x93\x96 How to Use This Definitions Object\n\nWelcome to your Definitions object!\n",
+        )
+        .unwrap();
+
+        // 2. Empty auto-generated placeholder Daily Note (must be skipped!)
+        zw.start_file("Notes/DailyNotes/2026-04-01.md", opt).unwrap();
+        zw.write_all(
+            b"---\ntype: DailyNote\ntitle: '2026-04-01'\ndate: '2026-04-01T00:00:00.000Z'\n---\n\n# 2026-04-01\n\n_Daily note not created yet._\n*(Bot Auto-generated)*\n",
+        )
+        .unwrap();
+
+        // 3. Rich Daily Note with 2-line mismatched `(N)` image embed, compound Weblink card,
+        //    spaceless + JP-punctuation inline `#tags`, 4-space indented paragraph, AND SNS trend noise
+        zw.start_file("Notes/DailyNotes/2026-04-05.md", opt).unwrap();
+        zw.write_all(
+            "---\ntype: DailyNote\ntitle: '2026-04-05'\ndate: '2026-04-05T00:00:00.000Z'\ntags: []\n---\n\n# 2026-04-05\n\n- 買い物リスト#todo\n    インデントされた補足メモ\u{200b}\n    2行目\n- 映画を観た。#映画\n\n![Untitled](../Images/Media/Untitled%20(1).png)\n[Untitled - Notes](../Images/Untitled%20(2).md)\n\n[Rust Blog](https://blog.rust-lang.org/)[Rust Blog - Notes](../Weblinks/Rust%20Blog.md)\n\n- 03:00 **自動日記(# 2026-04-05)**\n    - **注目ハッシュタグ**: #トピックA #トピックB\n"
+                .as_bytes(),
+        )
+        .unwrap();
+
+        // 4. Real user Image object (`Untitled (2).md` -> `Media/Untitled (1).png`)
+        zw.start_file("Notes/Images/Untitled (2).md", opt).unwrap();
+        zw.write_all(
+            b"---\ntype: Image\ntitle: Untitled\ncreatedAt: '2026-04-05T10:15:00.000Z'\n---\n\n# Untitled\n\nMedia: ![Image](./Media/Untitled%20(1).png)\n\nNote inside image object\n",
+        )
+        .unwrap();
+        zw.start_file("Notes/Images/Media/Untitled (1).png", opt).unwrap();
+        zw.write_all(&png_real).unwrap();
+
+        // 5. Pure Weblink OGP thumbnail Image (`Untitled (99).md` -> merged into Weblink cover!)
+        zw.start_file("Notes/Images/Untitled (99).md", opt).unwrap();
+        zw.write_all(
+            b"---\ntype: Image\ntitle: Untitled\n---\n\n# Untitled\n\nMedia: ![Image](./Media/Untitled%20(99).png)\n",
+        )
+        .unwrap();
+        zw.start_file("Notes/Images/Media/Untitled (99).png", opt).unwrap();
+        zw.write_all(&png_ogp).unwrap();
+
+        // 6. Weblink referencing `Untitled (99).md` + historical timestamp
+        zw.start_file("Notes/Weblinks/Rust Blog.md", opt).unwrap();
+        zw.write_all(
+            b"---\ntype: Weblink\ntitle: Rust Blog\nurl: 'https://blog.rust-lang.org/'\ndomain: blog.rust-lang.org\npreviewImage: '[Untitled](../Images/Untitled%20(99).md)'\ncreatedAt: '2025-08-10T14:22:33.000Z'\nlastUpdated: '2025-08-11T09:00:00.000Z'\n---\n\n# Rust Blog\n\nOfficial Rust release notes.\n",
+        )
+        .unwrap();
+
+        // 7. Book with YAML `>-` folded title & `2.5` half-star rating
+        zw.start_file("Notes/Books/Sample Book.md", opt).unwrap();
+        zw.write_all(
+            "---\ntype: Book\ntitle: >-\n  Sample Book:\n  Focused Reading\nauthor: Example Author\nratingScore: 2.5\nmedium: Audiobook\ntags:\n  - 読書\n---\n\n# Sample Book: Focused Reading\n\nKey takeaways.\n"
+                .as_bytes(),
+        )
+        .unwrap();
+
+        // 8. Custom `VendorAccount` with `[[Done]]`, labeled URL, GFM table, and `####` h4
+        zw.start_file("Notes/VendorAccounts/ExampleVendor.md", opt).unwrap();
+        zw.write_all(
+            "---\ntype: VendorAccount\ntitle: サンプルサービス\nstatus: '[[Done]]'\nurl: '[公式サイト](https://example.com/)'\n---\n\n# サンプルサービス\n\n#### 料金比較一覧\n\n| 項目 | 数値 | 備考 |\n| :--- | ---: | :---: |\n| 基本プラン | 100円 | [[Sample Book: Focused Reading|Sample Book - Notes]] |\n"
+                .as_bytes(),
+        )
+        .unwrap();
+
+        // 9. PDF object (`Spec.pdf` stored encrypted as card, never FTS-indexed)
+        zw.start_file("Notes/PDFs/Spec.md", opt).unwrap();
+        zw.write_all(
+            b"---\ntype: PDF\ntitle: Architecture Spec\npreviewImage: '[[00000000_preview]]'\n---\n\n# Architecture Spec\n\nMedia: ![PDF](./Media/Spec.pdf)\n",
+        )
+        .unwrap();
+        zw.start_file("Notes/PDFs/Media/Spec.pdf", opt).unwrap();
+        zw.write_all(fake_pdf).unwrap();
+
+        zw.finish().unwrap();
+    }
+
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+    let report = crate::capacities_import::import_capacities_zip_reader(
+        rt.db_mut().unwrap(),
+        "Capacities (2026-04-05 12-00-00).zip",
+        Cursor::new(&zip_buf),
+        &CapacitiesImportOptions {
+            space_id: None,
+            create_new_space: true,
+            new_space_name: Some("Capacities Test".into()),
+            source_kind: "zip".into(),
+            skip_boilerplate_and_empty_logs: true,
+            merge_weblink_preview_images: true,
+        },
+        None,
+    )
+    .unwrap();
+
+    assert!(report.warnings.is_empty(), "warnings: {:?}", report.warnings);
+    assert_eq!(report.skipped, 2, "2 boilerplate/empty files must be skipped");
+    assert_eq!(
+        report.imported_objects, 6,
+        "DailyNote + real Image + Weblink + Book + VendorAccount + PDF = 6 objects (OGP Untitled (99) merged!)"
+    );
+    assert_eq!(report.imported_media, 3, "real PNG + OGP PNG + Spec PDF = 3 encrypted assets");
+    assert!(report.resolved_links >= 3, "Forward & table links must be resolved");
+
+    let target_sid = report.target_space_id.clone().unwrap();
+    let vmk = rt.crypto.vmk().cloned();
+    let health = backup::verify_vault_health(rt.db().unwrap(), vmk.as_ref()).unwrap();
+    assert!(health.integrity_ok && health.foreign_keys_ok);
+
+    let boot = rt.db().unwrap().get_bootstrap(Some(&target_sid), None).unwrap();
+    // `Definition` must NOT exist; `Image`, `PDF`, `VendorAccount` MUST exist
+    assert!(!boot.object_types.iter().any(|t| t.name == "Definition"));
+    let image_ot = boot.object_types.iter().find(|t| t.slug == "image").unwrap();
+    assert_eq!(image_ot.object_count, 1, "Only the 1 real Image object should appear in Images");
+    let custom_ot = boot
+        .object_types
+        .iter()
+        .find(|t| t.name == "VendorAccount")
+        .unwrap();
+    assert!(custom_ot.properties_schema.iter().any(|p| p.key == "status" && p.prop_type == "select"));
+    assert!(custom_ot.properties_schema.iter().any(|p| p.key == "url" && p.prop_type == "url"));
+
+    // Tags: `読書`, `todo`, `映画` MUST exist; SNS trend `#トピックA` / `#トピックB` MUST NOT exist!
+    let tag_names: HashSet<String> = boot.tags.iter().map(|t| t.name.clone()).collect();
+    assert!(tag_names.contains("読書"));
+    assert!(tag_names.contains("todo"));
+    assert!(tag_names.contains("映画"));
+    assert!(!tag_names.contains("トピックA"));
+    assert!(!tag_names.contains("トピックB"));
+
+    // Check Weblink timestamp + merged OGP `coverMediaId`
+    let weblink_ot = boot.object_types.iter().find(|t| t.slug == "weblink").unwrap();
+    let weblinks = rt
+        .db()
+        .unwrap()
+        .list_objects(
+            ListObjectsFilter {
+                space_id: target_sid.clone(),
+                type_id: Some(weblink_ot.id.clone()),
+                tag_id: None,
+                collection_id: None,
+                search: None,
+                pinned_only: None,
+                confidential_only: None,
+                include_deleted: Some(false),
+                sort_by: None,
+                sort_dir: None,
+                limit: Some(10),
+                offset: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(weblinks.len(), 1);
+    assert!(weblinks[0].cover_media_id.is_some(), "OGP thumbnail must attach as Weblink cover");
+    assert_eq!(weblinks[0].created_at, "2025-08-10T14:22:33Z");
+    assert_eq!(weblinks[0].updated_at, "2025-08-11T09:00:00Z");
+
+    // Check Daily Note blocks (`image` with `refObjectId`, `object_ref`, verified `props.rich` on trend line)
+    let daily = rt
+        .db_mut()
+        .unwrap()
+        .get_or_create_daily_note(&target_sid, "2026-04-05", None)
+        .unwrap();
+    assert_eq!(daily.object.tag_ids.len(), 2, "Inline tags must be attached to Daily Note");
+    let img_blk = daily.blocks.iter().find(|b| b.block_type == "image").unwrap();
+    let real_img_obj_id = img_blk.props["refObjectId"].as_str().unwrap();
+    assert!(!real_img_obj_id.is_empty());
+    let real_img_detail = rt.db().unwrap().get_object_detail(real_img_obj_id, None).unwrap();
+    assert_eq!(
+        real_img_detail.backlinks.len(),
+        1,
+        "2-line media embed must create a real backlink on the Image object!"
+    );
+
+    let trend_blk = daily
+        .blocks
+        .iter()
+        .find(|b| b.content.contains("注目ハッシュタグ"))
+        .unwrap();
+    assert!(
+        trend_blk.props.get("rich").is_some(),
+        "SNS trend block must carry verified props.rich so #トピックA stays plain text"
+    );
+
+    // Check Custom Type `heading4` + `table` + FTS searchability + table cell mention backlink
+    let custom_list = rt
+        .db()
+        .unwrap()
+        .list_objects(
+            ListObjectsFilter {
+                space_id: target_sid.clone(),
+                type_id: Some(custom_ot.id.clone()),
+                tag_id: None,
+                collection_id: None,
+                search: None,
+                pinned_only: None,
+                confidential_only: None,
+                include_deleted: Some(false),
+                sort_by: None,
+                sort_dir: None,
+                limit: Some(10),
+                offset: None,
+            },
+            None,
+        )
+        .unwrap();
+    let custom_obj = rt
+        .db()
+        .unwrap()
+        .get_object_detail(&custom_list[0].id, None)
+        .unwrap();
+    assert_eq!(custom_obj.object.properties["status"], "Done");
+    assert_eq!(custom_obj.object.properties["url"], "[公式サイト](https://example.com/)");
+    assert!(custom_obj.blocks.iter().any(|b| b.block_type == "heading4"));
+    assert!(custom_obj.blocks.iter().any(|b| b.block_type == "table"));
+    let search_hits = rt
+        .db()
+        .unwrap()
+        .search_objects(&target_sid, "100円", 10, None)
+        .unwrap();
+    assert_eq!(search_hits.len(), 1, "Table cell text must be searchable via FTS5");
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_capacities_zip_dry_run_into_temp_encrypted_vault_if_present() {
+    let real_zip = if let Some(env_path) = std::env::var_os("GAPACITIES_TEST_CAPACITIES_ZIP") {
+        std::path::PathBuf::from(env_path)
+    } else {
+        let cap_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("Capacities");
+        let found = std::fs::read_dir(&cap_dir)
+            .ok()
+            .and_then(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.is_file() && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")))
+            });
+        match found {
+            Some(p) => p,
+            None => return,
+        }
+    };
+    if !real_zip.is_file() {
+        return;
+    }
+
+    let guard = TempVaultGuard(temp_vault("cap_local_dry_run"));
+    let dir = guard.0.clone();
+    {
+        let mut rt = VaultRuntime::open(&dir).unwrap();
+        let report = crate::capacities_import::import_capacities_bundle(
+            rt.db_mut().unwrap(),
+            &real_zip,
+            &CapacitiesImportOptions {
+                space_id: None,
+                create_new_space: true,
+                new_space_name: Some("Capacities Verify".into()),
+                source_kind: "zip".into(),
+                skip_boilerplate_and_empty_logs: true,
+                merge_weblink_preview_images: true,
+            },
+            None,
+        )
+        .unwrap();
+
+        // Privacy-strict assertions: verify aggregate counts & cryptographic DB integrity ONLY (never log content)
+        assert!(
+            report.warnings.is_empty(),
+            "Expected zero import warnings, got {} warning(s)",
+            report.warnings.len()
+        );
+        assert!(
+            report.imported_objects >= 500,
+            "Unexpected imported_objects count: {}",
+            report.imported_objects
+        );
+        assert!(
+            report.imported_media >= 190,
+            "Unexpected imported_media count: {}",
+            report.imported_media
+        );
+        assert!(
+            report.resolved_links >= 150,
+            "Unexpected resolved_links count: {}",
+            report.resolved_links
+        );
+
+        let vmk = rt.crypto.vmk().cloned();
+        let health = backup::verify_vault_health(rt.db().unwrap(), vmk.as_ref()).unwrap();
+        assert!(health.integrity_ok, "PRAGMA integrity_check failed");
+        assert!(health.foreign_keys_ok, "PRAGMA foreign_key_check failed");
+
+        println!(
+            "[Capacities Dry-Run Aggregate Summary] objects={}, media={}, skipped={}, created_types={}, created_tags={}, resolved_links={}, blocks={}, file_assets={}",
+            report.imported_objects,
+            report.imported_media,
+            report.skipped,
+            report.created_types,
+            report.created_tags,
+            report.resolved_links,
+            health.total_blocks,
+            health.total_file_assets
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

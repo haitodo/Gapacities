@@ -13,9 +13,9 @@ use crate::sync_primitives::{
 
 use super::helpers::{
     count_words_bilingual, decrypt_field_if_encrypted, decrypt_field_or_placeholder,
-    encrypt_field_if_conf, finalize_object_summary, load_blocks_conn, local_today_ymd,
-    map_raw_object_summary, new_id, now_iso, prepare_blocks_payload, strip_inline_markdown,
-    sync_object_links_conn, truncate_snippet,
+    encrypt_field_if_conf, finalize_object_summary, iso_to_local_ymd, load_blocks_conn,
+    local_today_ymd, map_raw_object_summary, new_id, normalize_iso_timestamp, now_iso,
+    prepare_blocks_payload, strip_inline_markdown, sync_object_links_conn, truncate_snippet,
 };
 use super::media::{
     extract_object_asset_slots, sync_object_asset_refs_conn, sync_revision_asset_refs_conn,
@@ -107,11 +107,35 @@ impl Database {
 
     pub(super) fn create_object_id_with_options(
         &mut self,
-        mut input: CreateObjectInput,
+        input: CreateObjectInput,
         is_confidential: bool,
         skip_default_template: bool,
+        initial_wide_mode: bool,
+        dek: Option<&[u8; 32]>,
+    ) -> AppResult<String> {
+        self.create_object_id_with_timestamps(
+            None,
+            input,
+            skip_default_template,
+            is_confidential,
+            initial_wide_mode,
+            dek,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_object_id_with_timestamps(
+        &mut self,
+        override_id: Option<String>,
+        mut input: CreateObjectInput,
+        skip_default_template: bool,
+        is_confidential: bool,
         mut initial_wide_mode: bool,
         dek: Option<&[u8; 32]>,
+        created_at_override: Option<&str>,
+        updated_at_override: Option<&str>,
     ) -> AppResult<String> {
         // Auto-apply the Object Type's Default Template when creating a fresh blank object
         // (`initial_blocks == None && properties == None && daily_date == None && !skip_default_template`).
@@ -209,10 +233,19 @@ impl Database {
             return Err(AppError::VaultLocked);
         }
 
-        let id = new_id();
+        let id = match override_id {
+            Some(oid) if !oid.trim().is_empty() => oid,
+            _ => new_id(),
+        };
         let now = now_iso();
+        let effective_created = created_at_override
+            .and_then(normalize_iso_timestamp)
+            .unwrap_or_else(|| now.clone());
+        let effective_updated = updated_at_override
+            .and_then(normalize_iso_timestamp)
+            .unwrap_or_else(|| effective_created.clone());
         let hlc = self.hlc.tick();
-        let created_day = local_today_ymd();
+        let created_day = iso_to_local_ymd(&effective_created).unwrap_or_else(local_today_ymd);
 
         let mut prop_hlcs = BTreeMap::new();
         if let Some(map) = props_val.as_object() {
@@ -286,8 +319,8 @@ impl Database {
             prepared.word_count,
             &hlc,
             created_day,
-            now,
-            now
+            effective_created,
+            effective_updated
         ])?;
 
         if let Some(tag_ids) = input.tag_ids {
@@ -331,7 +364,16 @@ impl Database {
             )?;
             for (bid, pos, skey, btype, content, props_str, _) in &stored_blocks {
                 stmt.execute(params![
-                    bid, id, pos, skey, btype, content, props_str, &hlc, now, now
+                    bid,
+                    id,
+                    pos,
+                    skey,
+                    btype,
+                    content,
+                    props_str,
+                    &hlc,
+                    effective_created,
+                    effective_updated
                 ])?;
                 record_sync_change_conn(
                     &sp,

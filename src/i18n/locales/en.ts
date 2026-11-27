@@ -1269,6 +1269,33 @@ export const en = {
   "cmd.group.templates": "Templates",
   "cmd.template.createFrom": "New {type} from \"{name}\"",
   "cmd.template.edit": "Edit Template: {name}",
+
+  // ==================== CAPACITIES MIGRATION, TABLES & H4 ====================
+  "editor.slash.heading4.label": "Heading 4",
+  "editor.slash.heading4.desc": "Compact subsection heading",
+  "editor.turnInto.h4": "Heading 4",
+  "editor.placeholder.h4": "Heading 4",
+  "editor.slash.table.label": "Table",
+  "editor.slash.table.desc": "Structured Markdown table with rich inline cells",
+  "editor.menu.table": "Table",
+  "editor.table.addRow": "Row",
+  "editor.table.addCol": "Column",
+  "editor.table.deleteRow": "Delete row",
+  "editor.table.deleteCol": "Delete column",
+  "editor.table.cycleAlign": "Change column alignment",
+  "file.card.openLinkedNote": "Open Media Note",
+  "settings.capacities.title": "Capacities Export Migration (.zip / Folder)",
+  "settings.capacities.desc": "Stream an official Capacities export (.zip or folder) directly into encrypted SQLite3MC + GCBLOB02 storage with zero temporary plaintext files — preserving Object Types, custom properties, Daily Notes, tags, tables, media embeds, and original timestamps.",
+  "settings.capacities.destLabel": "Import destination",
+  "settings.capacities.destCurrent": "Current Space ({name})",
+  "settings.capacities.destNew": "Create New Space",
+  "settings.capacities.newSpacePlaceholder": "New Space name (e.g. Capacities)",
+  "settings.capacities.optSkipBoilerplate": "Skip Capacities starter sample pages & empty auto-generated logs",
+  "settings.capacities.optMergeWeblinkThumbs": "Attach Untitled Weblink OGP thumbnails directly to Weblink covers",
+  "settings.capacities.importZipBtn": "Import Capacities .zip",
+  "settings.capacities.importFolderBtn": "Import Capacities Folder",
+  "settings.capacities.importingBtn": "Importing Capacities archive...",
+  "settings.capacities.toast.imported": "Imported {objects} objects, {media} media files, {types} new types, and {links} links from Capacities",
 } as const;
 
 export type TranslationKey = keyof typeof en;

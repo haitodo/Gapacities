@@ -263,5 +263,32 @@ describe("ProseMirror WYSIWYG commands & invariants", () => {
       defaultGroupLabel: () => "Group",
     });
     expect(keymaps).toHaveLength(2);
+
+    // 5. `#### ` converts paragraph to heading4
+    let s4 = EditorState.create({
+      doc: parseBlocksToDoc([{ id: "p4", blockType: "paragraph", content: "####", props: {} }]),
+      plugins: [inputPlugin, createUniqueBlockIdPlugin()],
+    });
+    s4 = runTextInput(s4, 5, 5, " ");
+    expect(serializeDocToLocalBlocks(s4.doc)[0].blockType).toBe("heading4");
+
+    // 6. `#tag` trigger works right after Japanese punctuation (`。`, `」`) during live typing, but NOT mid-word (`C#`)
+    let tagJp = EditorState.create({
+      doc: gapacitiesSchema.nodes.doc.create(null, [
+        gapacitiesSchema.nodes.paragraph.create({ id: "p5" }, gapacitiesSchema.text("読了。#漫")),
+      ]),
+    });
+    tagJp = tagJp.apply(tagJp.tr.setSelection(TextSelection.create(tagJp.doc, 6)));
+    expect(detectPopoverTrigger(tagJp)).toEqual({
+      kind: "tag",
+      blockId: "p5",
+      from: 4,
+      to: 6,
+      query: "漫",
+    });
+
+    let midWord = createTestState([{ id: "p6", blockType: "paragraph", content: "C#12", props: {} }]);
+    midWord = midWord.apply(midWord.tr.setSelection(TextSelection.create(midWord.doc, 5)));
+    expect(detectPopoverTrigger(midWord)).toBeNull();
   });
 });

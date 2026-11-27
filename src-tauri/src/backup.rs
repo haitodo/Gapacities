@@ -19,8 +19,8 @@ use crate::blob_store::{self, DomainAttachmentKeys};
 use crate::db::{sniff_and_stage_reader, strip_mention_markup, Database};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    BackupSnapshotInfo, BlockInput, CreateObjectInput, CreateTagInput, ImportBundleReport,
-    ListObjectsFilter, ObjectType, VaultHealthReport,
+    BackupSnapshotInfo, BlockInput, CapacitiesImportOptions, CreateObjectInput, CreateTagInput,
+    ImportBundleReport, ListObjectsFilter, ObjectType, VaultHealthReport,
 };
 use crate::security;
 use crate::sync_primitives::HlcClock;
@@ -1622,6 +1622,7 @@ pub fn export_markdown_bundle(
                 "heading1" => md.push_str(&format!("# {txt}\n\n")),
                 "heading2" => md.push_str(&format!("## {txt}\n\n")),
                 "heading3" => md.push_str(&format!("### {txt}\n\n")),
+                "heading4" => md.push_str(&format!("#### {txt}\n\n")),
                 "bullet" => md.push_str(&format!("{indent}- {txt}\n")),
                 "numbered" => md.push_str(&format!("{indent}1. {txt}\n")),
                 "todo" => {
@@ -1633,6 +1634,11 @@ pub fn export_markdown_bundle(
                 "code" => {
                     let lang = b.props.get("language").and_then(|v| v.as_str()).unwrap_or("");
                     md.push_str(&format!("```{lang}\n{}\n```\n\n", b.content));
+                }
+                "table" => {
+                    if !txt.trim().is_empty() {
+                        md.push_str(&format!("{txt}\n\n"));
+                    }
                 }
                 "divider" => md.push_str("---\n\n"),
                 "toggle" => {
@@ -1806,22 +1812,32 @@ pub fn import_markdown_or_json(
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        if ext == "zip" {
+            return crate::capacities_import::import_capacities_bundle(
+                db,
+                src_path,
+                &CapacitiesImportOptions {
+                    space_id: Some(space_id.to_string()),
+                    create_new_space: false,
+                    new_space_name: None,
+                    source_kind: "zip".into(),
+                    skip_boilerplate_and_empty_logs: true,
+                    merge_weblink_preview_images: true,
+                },
+                dek,
+            );
+        }
         if ext == "json" {
             return import_json_export(db, space_id, src_path, dek);
         }
         if ext == "md" || ext == "markdown" || ext == "txt" {
-            let mut report = ImportBundleReport {
-                imported_objects: 0,
-                imported_media: 0,
-                skipped: 0,
-                warnings: Vec::new(),
-            };
+            let mut report = ImportBundleReport::default();
             let mut ctx = MarkdownImportContext::load(db, space_id, src_path.parent())?;
             import_single_markdown_file(db, space_id, src_path, dek, &mut ctx, &mut report)?;
             return Ok(report);
         }
         return Err(AppError::Validation(
-            "対応形式は .md / .markdown / space_export.json です。".into(),
+            "対応形式は .md / .markdown / space_export.json / Capacities .zip です。".into(),
         ));
     }
 
@@ -1829,16 +1845,26 @@ pub fn import_markdown_or_json(
     if manifest_path.is_file() {
         return import_json_export(db, space_id, &manifest_path, dek);
     }
+    if crate::capacities_import::looks_like_capacities_folder(src_path) {
+        return crate::capacities_import::import_capacities_bundle(
+            db,
+            src_path,
+            &CapacitiesImportOptions {
+                space_id: Some(space_id.to_string()),
+                create_new_space: false,
+                new_space_name: None,
+                source_kind: "folder".into(),
+                skip_boilerplate_and_empty_logs: true,
+                merge_weblink_preview_images: true,
+            },
+            dek,
+        );
+    }
 
     let mut md_files = Vec::new();
     let mut visited_dirs = HashSet::new();
     collect_markdown_files(src_path, &mut md_files, &mut visited_dirs, 0)?;
-    let mut report = ImportBundleReport {
-        imported_objects: 0,
-        imported_media: 0,
-        skipped: 0,
-        warnings: Vec::new(),
-    };
+    let mut report = ImportBundleReport::default();
     let mut ctx = MarkdownImportContext::load(db, space_id, Some(src_path))?;
 
     for chunk in md_files.chunks(IMPORT_TX_BATCH_SIZE) {
@@ -1959,12 +1985,7 @@ fn import_json_export(
         serde_json::from_str(&raw)?
     };
     let base_dir = json_path.parent();
-    let mut report = ImportBundleReport {
-        imported_objects: 0,
-        imported_media: 0,
-        skipped: 0,
-        warnings: Vec::new(),
-    };
+    let mut report = ImportBundleReport::default();
 
     let types = db.list_object_types(space_id)?;
     let page_type_id = types
@@ -2158,7 +2179,11 @@ fn import_json_export(
                 None => None,
             };
 
-            let create_res = db.create_object_id_with_confidential(
+            let orig_created_at = obj_val.get("createdAt").and_then(|v| v.as_str());
+            let orig_updated_at = obj_val.get("updatedAt").and_then(|v| v.as_str());
+
+            let create_res = db.create_object_id_with_timestamps(
+                None,
                 CreateObjectInput {
                     space_id: space_id.to_string(),
                     type_id,
@@ -2181,8 +2206,12 @@ fn import_json_export(
                         Some(initial_blocks)
                     },
                 },
+                true,
+                false,
                 false,
                 dek,
+                orig_created_at,
+                orig_updated_at,
             );
             match create_res {
                 Ok(_) => report.imported_objects += 1,

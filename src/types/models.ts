@@ -5,6 +5,7 @@ export type BlockType =
   | "heading1"
   | "heading2"
   | "heading3"
+  | "heading4"
   | "todo"
   | "bullet"
   | "numbered"
@@ -12,6 +13,7 @@ export type BlockType =
   | "quote"
   | "callout"
   | "code"
+  | "table"
   | "divider"
   | "group"
   | "object_ref"
@@ -348,6 +350,19 @@ export interface ImportBundleReport {
   importedMedia: number;
   skipped: number;
   warnings: string[];
+  createdTypes?: number;
+  createdTags?: number;
+  resolvedLinks?: number;
+  targetSpaceId?: string | null;
+}
+
+export interface CapacitiesImportOptions {
+  spaceId?: string | null;
+  createNewSpace?: boolean;
+  newSpaceName?: string | null;
+  sourceKind?: "zip" | "folder";
+  skipBoilerplateAndEmptyLogs?: boolean;
+  mergeWeblinkPreviewImages?: boolean;
 }
 
 export interface GraphNode {

@@ -12,6 +12,7 @@ import {
   Heading1,
   Heading2,
   Heading3,
+  Heading4,
   IndentDecrease,
   IndentIncrease,
   Lightbulb,
@@ -21,6 +22,7 @@ import {
   Minus,
   MoveVertical,
   Sparkles,
+  Table2,
   Trash2,
   Type,
   X,
@@ -69,7 +71,7 @@ export interface BlockContextMenuProps {
   onDelete: () => void;
 }
 
-const NON_TEXT_BLOCK_TYPES: Set<BlockType> = new Set(["image", "attachment", "object_ref", "divider"]);
+const NON_TEXT_BLOCK_TYPES: Set<BlockType> = new Set(["image", "attachment", "object_ref", "divider", "table"]);
 
 export const BlockContextMenu: React.FC<BlockContextMenuProps> = ({
   anchorEl,
@@ -117,6 +119,8 @@ export const BlockContextMenu: React.FC<BlockContextMenuProps> = ({
         return t("editor.turnInto.h2");
       case "heading3":
         return t("editor.turnInto.h3");
+      case "heading4":
+        return t("editor.turnInto.h4");
       default:
         return t("editor.menu.hierarchyStandard");
     }
@@ -498,11 +502,12 @@ export const BlockContextMenu: React.FC<BlockContextMenuProps> = ({
                   ["heading1", t("editor.turnInto.h1"), <Heading1 key="h1" size={14} />],
                   ["heading2", t("editor.turnInto.h2"), <Heading2 key="h2" size={14} />],
                   ["heading3", t("editor.turnInto.h3"), <Heading3 key="h3" size={14} />],
+                  ["heading4", t("editor.turnInto.h4"), <Heading4 key="h4" size={14} />],
                 ] as [BlockType, string, React.ReactNode][]
               ).map(([bt, label, icon]) => {
                 const active =
                   bt === "paragraph"
-                    ? !["heading1", "heading2", "heading3"].includes(primaryBlock.blockType) &&
+                    ? !["heading1", "heading2", "heading3", "heading4"].includes(primaryBlock.blockType) &&
                       primaryBlock.blockType === "paragraph"
                     : primaryBlock.blockType === bt;
                 return (
@@ -580,6 +585,7 @@ export const BlockContextMenu: React.FC<BlockContextMenuProps> = ({
                 [
                   ["callout", t("editor.turnInto.callout"), <Lightbulb key="c" size={13.5} />],
                   ["code", t("editor.turnInto.code"), <Code2 key="cd" size={13.5} />],
+                  ["table", t("editor.menu.table"), <Table2 key="tb" size={13.5} />],
                   ["divider", t("editor.menu.divider"), <Minus key="d" size={13.5} />],
                 ] as [BlockType, string, React.ReactNode][]
               ).map(([bt, label, icon]) => {

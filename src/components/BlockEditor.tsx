@@ -32,6 +32,7 @@ import {
   Heading1,
   Heading2,
   Heading3,
+  Heading4,
   Highlighter,
   Image as ImageIcon,
   Italic,
@@ -47,6 +48,7 @@ import {
   Search,
   Sparkles,
   Strikethrough,
+  Table2,
   Underline,
   Unlink,
 } from "lucide-react";
@@ -76,6 +78,7 @@ import { BlockSelectionBar } from "./BlockSelectionBar";
 import { FileAttachmentCard, formatFileBytes, ScopedImageBlock } from "./FileAttachmentCard";
 import { CURATED_COLORS, StudioIcon } from "./Icon";
 import { MediaImage } from "./MediaImage";
+import { TableBlockCard } from "./TableBlockCard";
 import {
   computeBlockDropTarget,
   serializeBlocksMarkdown,
@@ -142,6 +145,9 @@ import {
   NON_TEXT_BLOCK_TYPES,
   normalizeEmbedDisplay,
   normalizeIndent,
+  normalizeTableAlignments,
+  normalizeTableHeaders,
+  normalizeTableRows,
   sanitizeLinkHref,
 } from "../editor/schema";
 import {
@@ -272,6 +278,7 @@ const SLASH_OPTION_DEFS: {
   { type: "heading1", labelKey: "editor.slash.heading1.label", descKey: "editor.slash.heading1.desc", keywords: "h1 heading 1 title 見出し", icon: <Heading1 size={14} /> },
   { type: "heading2", labelKey: "editor.slash.heading2.label", descKey: "editor.slash.heading2.desc", keywords: "h2 heading 2 section 見出し", icon: <Heading2 size={14} /> },
   { type: "heading3", labelKey: "editor.slash.heading3.label", descKey: "editor.slash.heading3.desc", keywords: "h3 heading 3 見出し", icon: <Heading3 size={14} /> },
+  { type: "heading4", labelKey: "editor.slash.heading4.label", descKey: "editor.slash.heading4.desc", keywords: "h4 heading 4 見出し", icon: <Heading4 size={14} /> },
   { type: "todo", labelKey: "editor.slash.todo.label", descKey: "editor.slash.todo.desc", keywords: "todo task check checkbox タスク", icon: <CheckSquare size={14} /> },
   { type: "bullet", labelKey: "editor.slash.bullet.label", descKey: "editor.slash.bullet.desc", keywords: "bullet ul list 箇条書き", icon: <List size={14} /> },
   { type: "numbered", labelKey: "editor.slash.numbered.label", descKey: "editor.slash.numbered.desc", keywords: "number ol list 番号", icon: <ListOrdered size={14} /> },
@@ -279,6 +286,7 @@ const SLASH_OPTION_DEFS: {
   { type: "callout", labelKey: "editor.slash.callout.label", descKey: "editor.slash.callout.desc", keywords: "callout info tip warning note コールアウト", icon: <Lightbulb size={14} /> },
   { type: "quote", labelKey: "editor.slash.quote.label", descKey: "editor.slash.quote.desc", keywords: "quote citation 引用", icon: <Quote size={14} /> },
   { type: "code", labelKey: "editor.slash.code.label", descKey: "editor.slash.code.desc", keywords: "code snippet sql rust コード", icon: <Code2 size={14} /> },
+  { type: "table", labelKey: "editor.slash.table.label", descKey: "editor.slash.table.desc", keywords: "table grid markdown 表 テーブル", icon: <Table2 size={14} /> },
   { type: "group", labelKey: "editor.slash.group.label", descKey: "editor.slash.group.desc", keywords: "group container box グループ", icon: <Layers size={14} /> },
   { type: "divider", labelKey: "editor.slash.divider.label", descKey: "editor.slash.divider.desc", keywords: "divider hr line 区切り線", icon: <Minus size={14} /> },
   { type: "insert_object_ref", labelKey: "editor.slash.embed.label", descKey: "editor.slash.embed.desc", keywords: "embed link card object ref 埋込 カード", icon: <Link2 size={14} /> },
@@ -292,6 +300,7 @@ const TURN_INTO_TOOLBAR_TYPES: { type: BlockType; labelKey: TranslationKey; icon
   { type: "heading1", labelKey: "editor.slash.heading1.label", icon: <Heading1 size={13} /> },
   { type: "heading2", labelKey: "editor.slash.heading2.label", icon: <Heading2 size={13} /> },
   { type: "heading3", labelKey: "editor.slash.heading3.label", icon: <Heading3 size={13} /> },
+  { type: "heading4", labelKey: "editor.slash.heading4.label", icon: <Heading4 size={13} /> },
   { type: "bullet", labelKey: "editor.slash.bullet.label", icon: <List size={13} /> },
   { type: "numbered", labelKey: "editor.slash.numbered.label", icon: <ListOrdered size={13} /> },
   { type: "todo", labelKey: "editor.slash.todo.label", icon: <CheckSquare size={13} /> },
@@ -308,10 +317,13 @@ function getHandleTopOffset(blockType: BlockType): number {
       return 7;
     case "heading3":
       return 5;
+    case "heading4":
+      return 4;
     case "callout":
     case "group":
       return 11;
     case "code":
+    case "table":
       return 8;
     case "toggle":
       return 9;
@@ -588,7 +600,7 @@ const EmbeddedObjectCard: React.FC<{
 });
 
 const MARKDOWN_PASTE_HINT_RE =
-  /(^#{1,3}\s|^[-*+]\s|^\d+\.\s|^\[[ xX]\]\s|^>\s|^```|\*\*[^*\n]+\*\*|~~[^~\n]+~~|==[^=\n]+==|`[^`\n]+`|@\[\[[^|\]]+\|[^\]]+\]\]|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/m;
+  /(^#{1,6}\s|^[-*+]\s|^\d+\.\s|^\[[ xX]\]\s|^>\s|^```|^\|.+\|$|\*\*[^*\n]+\*\*|~~[^~\n]+~~|==[^=\n]+==|`[^`\n]+`|@\[\[[^|\]]+\|[^\]]+\]\]|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/m;
 
 function buildSortKeyMap(blocks: readonly Block[]): Map<string, string> {
   const map = new Map<string, string>();
@@ -779,6 +791,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         h1: t("editor.placeholder.h1"),
         h2: t("editor.placeholder.h2"),
         h3: t("editor.placeholder.h3"),
+        h4: t("editor.placeholder.h4"),
         todo: t("editor.placeholder.todo"),
         list: t("editor.placeholder.list"),
         callout: t("editor.placeholder.callout"),
@@ -2408,15 +2421,16 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           // 3. Plain-text Markdown / multi-line paste (when no rich HTML is present and outside code block)
           if (!inCodeBlock && plain && !html && (plain.includes("\n") || MARKDOWN_PASTE_HINT_RE.test(plain))) {
             event.preventDefault();
-            if (!plain.includes("\n") && !/^(#{1,3}\s|[-*+]\s|\d+\.\s|\[[ xX]\]\s|>\s|```|---$)/.test(plain)) {
-              const inlineNodes = parseInlineMarkdownToNodes(plain);
+            const allowedTagNames = new Set(tagsRef.current.map((tg) => tg.name.toLowerCase()));
+            if (!plain.includes("\n") && !/^(#{1,6}\s|[-*+]\s|\d+\.\s|\[[ xX]\]\s|>\s|```|---$)/.test(plain)) {
+              const inlineNodes = parseInlineMarkdownToNodes(plain, { allowedTagNames });
               if (inlineNodes.length > 0) {
                 const slice = new Slice(Fragment.fromArray(inlineNodes), 0, 0);
                 v.dispatch(v.state.tr.replaceSelection(slice).scrollIntoView());
                 return true;
               }
             }
-            const parsedBlocks = parseMarkdownTextToBlockNodes(plain);
+            const parsedBlocks = parseMarkdownTextToBlockNodes(plain, { allowedTagNames });
             if (parsedBlocks.length > 0) {
               const slice = new Slice(Fragment.fromArray(parsedBlocks), 1, 1);
               nextImmediateSaveRef.current = true;
@@ -3226,11 +3240,9 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         if (!ids.has(b.id)) continue;
         if (firstIdx === -1) firstIdx = i;
         lastIdx = i;
-        if (b.blockType === "bullet" || b.blockType === "numbered" || b.blockType === "todo") {
-          const ind = normalizeIndent(b.props.indent);
-          if (ind < 3) canIndent = true;
-          if (ind > 0) canOutdent = true;
-        }
+        const ind = normalizeIndent(b.props.indent);
+        if (ind < 4) canIndent = true;
+        if (ind > 0) canOutdent = true;
       }
       return {
         canMoveUp: firstIdx > 0,
@@ -3311,6 +3323,8 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
               mediaId={mediaId}
               summary={localAssetMap[mediaId] ?? null}
               caption={String(entry.node.attrs.caption || "")}
+              refObjectId={String(entry.node.attrs.refObjectId || "")}
+              refObjectTitle={String(entry.node.attrs.refObjectTitle || "")}
               onCaptionChange={(cap) => {
                 const view = viewRef.current;
                 const pos = entry.getPos();
@@ -3339,6 +3353,8 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
               assetId={assetId}
               summary={localAssetMap[assetId] ?? null}
               caption={String(entry.node.attrs.caption || "")}
+              refObjectId={String(entry.node.attrs.refObjectId || "")}
+              refObjectTitle={String(entry.node.attrs.refObjectTitle || "")}
               onCaptionChange={(cap) => {
                 const view = viewRef.current;
                 const pos = entry.getPos();
@@ -3355,6 +3371,40 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
               onOpenObject={onOpenObject}
               onBootstrapRefresh={onBootstrapRefresh}
               onToast={onToast}
+            />,
+            entry.container,
+            entry.key,
+          ),
+        );
+      } else if (entry.kind === "table") {
+        const tblHeaders = normalizeTableHeaders(entry.node.attrs.headers);
+        const tblAligns = normalizeTableAlignments(entry.node.attrs.alignments, tblHeaders.length);
+        const tblRows = normalizeTableRows(entry.node.attrs.rows, tblHeaders.length);
+        portalElements.push(
+          createPortal(
+            <TableBlockCard
+              key={entry.key}
+              headers={tblHeaders}
+              alignments={tblAligns}
+              rows={tblRows}
+              tags={tags}
+              readOnly={readOnly}
+              onOpenObject={onOpenObject}
+              onChange={(next) => {
+                const view = viewRef.current;
+                const pos = entry.getPos();
+                if (!view || pos === undefined) return;
+                const cur = view.state.doc.nodeAt(pos);
+                if (!cur || cur.type.name !== "table") return;
+                view.dispatch(
+                  view.state.tr.setNodeMarkup(pos, undefined, {
+                    ...cur.attrs,
+                    headers: next.headers,
+                    alignments: next.alignments,
+                    rows: next.rows,
+                  }),
+                );
+              }}
             />,
             entry.container,
             entry.key,
