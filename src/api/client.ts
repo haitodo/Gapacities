@@ -142,6 +142,8 @@ export const api = {
   }) => invoke<ObjectType>("upsert_object_type", { input }),
   deleteObjectType: (spaceId: string, typeId: string) =>
     invoke<void>("delete_object_type", { spaceId, typeId }),
+  reorderObjectTypes: (spaceId: string, orderedTypeIds: string[]) =>
+    invoke<ObjectType[]>("reorder_object_types", { spaceId, orderedTypeIds }),
 
   // Objects & Blocks
   listObjects: (filter: {

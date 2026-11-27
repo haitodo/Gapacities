@@ -4208,3 +4208,122 @@ fn persisted_active_space_restores_on_reopen_with_workspace_session_fallback() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reorder_object_types_persists_validates_space_isolation_and_records_sync_changes() {
+    let dir = temp_vault("reorder_object_types");
+
+    let (space1_id, expected_ids): (String, Vec<String>) = {
+        let mut rt = VaultRuntime::open(&dir).unwrap();
+        let boot = rt.db().unwrap().get_bootstrap(None, None).unwrap();
+        let space1_id = boot.active_space.id.clone();
+        let initial_ids: Vec<String> = boot.object_types.iter().map(|ot| ot.id.clone()).collect();
+        assert!(initial_ids.len() >= 5);
+
+        let space2 = rt
+            .db_mut()
+            .unwrap()
+            .create_space(CreateSpaceInput {
+                name: "Other Space".into(),
+                icon: "folder".into(),
+                color: "#0EA5E9".into(),
+                description: String::new(),
+            })
+            .unwrap();
+        let space2_types = rt.db().unwrap().list_object_types(&space2.id).unwrap();
+        let foreign_type_id = space2_types[0].id.clone();
+
+        // Validation guards: empty, duplicates, nonexistent, and cross-space IDs must all fail.
+        assert!(rt
+            .db_mut()
+            .unwrap()
+            .reorder_object_types(&space1_id, &[])
+            .is_err());
+        assert!(rt
+            .db_mut()
+            .unwrap()
+            .reorder_object_types(&space1_id, &[initial_ids[0].clone(), initial_ids[0].clone()])
+            .is_err());
+        assert!(rt
+            .db_mut()
+            .unwrap()
+            .reorder_object_types(&space1_id, &["nonexistent_type".into()])
+            .is_err());
+        assert!(rt
+            .db_mut()
+            .unwrap()
+            .reorder_object_types(&space1_id, &[foreign_type_id])
+            .is_err());
+
+        // Move the last item to index 0 and the first item to index 2.
+        let mut desired = initial_ids.clone();
+        let moved_tail = desired.pop().unwrap();
+        desired.insert(0, moved_tail);
+        let moved_orig_first = desired.remove(1);
+        desired.insert(2, moved_orig_first);
+
+        let reordered = rt
+            .db_mut()
+            .unwrap()
+            .reorder_object_types(&space1_id, &desired)
+            .unwrap();
+        let reordered_ids: Vec<String> = reordered.iter().map(|ot| ot.id.clone()).collect();
+        assert_eq!(reordered_ids, desired);
+        for (idx, ot) in reordered.iter().enumerate() {
+            assert_eq!(ot.sort_order, idx as i64);
+        }
+
+        // Verify sync_change_log recorded object_type upserts for the moved rows.
+        let sync_count: i64 = rt
+            .db()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_change_log WHERE entity_type = 'object_type' AND space_id = ?1",
+                rusqlite::params![&space1_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sync_count > 0);
+
+        // Partial subset preserves omitted types at the tail in their existing relative order.
+        let subset = vec![desired[2].clone(), desired[0].clone()];
+        let after_partial = rt
+            .db_mut()
+            .unwrap()
+            .reorder_object_types(&space1_id, &subset)
+            .unwrap();
+        let after_partial_ids: Vec<String> = after_partial.iter().map(|ot| ot.id.clone()).collect();
+        let mut expected_partial = subset;
+        for id in &desired {
+            if !expected_partial.contains(id) {
+                expected_partial.push(id.clone());
+            }
+        }
+        assert_eq!(after_partial_ids, expected_partial);
+
+        // Space 2's order must remain completely untouched.
+        let space2_after: Vec<String> = rt
+            .db()
+            .unwrap()
+            .list_object_types(&space2.id)
+            .unwrap()
+            .into_iter()
+            .map(|ot| ot.id)
+            .collect();
+        let space2_before: Vec<String> = space2_types.into_iter().map(|ot| ot.id).collect();
+        assert_eq!(space2_after, space2_before);
+
+        (space1_id, expected_partial)
+    };
+
+    // Reopen vault and confirm custom sort order persisted across restart.
+    {
+        let mut rt2 = VaultRuntime::open(&dir).unwrap();
+        let reboot = rt2.db().unwrap().get_bootstrap(Some(&space1_id), None).unwrap();
+        let reboot_ids: Vec<String> = reboot.object_types.iter().map(|ot| ot.id.clone()).collect();
+        assert_eq!(reboot_ids, expected_ids);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

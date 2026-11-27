@@ -23,6 +23,7 @@ import {
   type HistoryDirection,
 } from "./utils/tabHistory";
 import { clearMentionTypeMetaCache } from "./components/BlockEditor";
+import { applyObjectTypeSortOrder } from "./utils/sidebarDnd";
 import type {
   AppRoute,
   FileDropTicketPayload,
@@ -297,6 +298,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   const initialRoutedRef = useRef(false);
   const dbSettingsReadyRef = useRef(false);
   const lastDbValuesRef = useRef<Record<string, string>>({});
+  const objectTypeReorderSeqRef = useRef(0);
 
   const persistDbSetting = useCallback((key: string, value: unknown) => {
     if (!dbSettingsReadyRef.current) return;
@@ -1400,6 +1402,51 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   );
   const handleOpenShortcuts = useCallback(() => setShortcutsOpen(true), []);
 
+  const currentSpaceId = bootstrap?.activeSpace.id ?? null;
+
+  const handleReorderObjectTypes = useCallback(
+    async (orderedTypeIds: string[]) => {
+      if (!currentSpaceId || orderedTypeIds.length === 0) return;
+      const spaceId = currentSpaceId;
+      objectTypeReorderSeqRef.current += 1;
+      const seq = objectTypeReorderSeqRef.current;
+
+      setBootstrap((prev) => {
+        if (!prev || prev.activeSpace.id !== spaceId) return prev;
+        const byId = new Map(prev.objectTypes.map((ot) => [ot.id, ot]));
+        const reordered: ObjectType[] = [];
+        const seen = new Set<string>();
+        for (const id of orderedTypeIds) {
+          const match = byId.get(id);
+          if (match && !seen.has(id)) {
+            seen.add(id);
+            reordered.push(match);
+          }
+        }
+        for (const ot of prev.objectTypes) {
+          if (!seen.has(ot.id)) reordered.push(ot);
+        }
+        return {
+          ...prev,
+          objectTypes: applyObjectTypeSortOrder(reordered),
+        };
+      });
+
+      try {
+        const persisted = await api.reorderObjectTypes(spaceId, orderedTypeIds);
+        if (objectTypeReorderSeqRef.current !== seq) return;
+        setBootstrap((prev) =>
+          prev && prev.activeSpace.id === spaceId ? { ...prev, objectTypes: persisted } : prev,
+        );
+      } catch (e) {
+        if (objectTypeReorderSeqRef.current !== seq) return;
+        pushToast(extractErrorMessage(e), "error");
+        void refreshBootstrap(spaceId);
+      }
+    },
+    [currentSpaceId, pushToast, refreshBootstrap],
+  );
+
   const handleTogglePinTag = useCallback(
     async (tag: Tag) => {
       const nextPinned = !tag.pinned;
@@ -1602,6 +1649,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               onOpenCommandPalette={handleOpenCommandPalette}
               onJumpToday={jumpToday}
               onOpenTypeStudio={handleOpenTypeStudio}
+              onReorderObjectTypes={handleReorderObjectTypes}
               onCreateTag={handleCreateTag}
               onTogglePinTag={handleTogglePinTag}
               onCreateCollection={handleCreateCollection}

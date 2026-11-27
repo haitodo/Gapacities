@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Calendar,
   Check,
@@ -39,7 +40,29 @@ import { StudioIcon } from "./Icon";
 import type { SettingsSection } from "./SettingsModal";
 import { getTagBadgeStyle, getTypeBadgeStyle } from "../utils/palette";
 import { isDarkTheme, type ThemeId } from "../utils/preferences";
+import {
+  computeSidebarDropTarget,
+  evaluateSidebarDragIntent,
+  reorderObjectTypesById,
+  type SidebarItemRect,
+} from "../utils/sidebarDnd";
 import { looksLikeUrl } from "../utils/url";
+
+interface TypeDragState {
+  typeId: string;
+  label: string;
+  icon: string;
+  color: string;
+  pointerX: number;
+  pointerY: number;
+  insertIndex: number;
+  indicatorY: number;
+  indicatorLeft: number;
+  indicatorWidth: number;
+  isNoOp: boolean;
+  isOutsideBounds: boolean;
+  isIndicatorVisible: boolean;
+}
 
 interface LeftSidebarProps {
   bootstrap: SpaceBootstrap;
@@ -60,6 +83,7 @@ interface LeftSidebarProps {
   onOpenCommandPalette: () => void;
   onJumpToday: () => void;
   onOpenTypeStudio: (typeId?: string) => void;
+  onReorderObjectTypes?: (orderedTypeIds: string[]) => void;
   onCreateTag: () => void;
   onTogglePinTag: (tag: Tag) => void;
   onCreateCollection: () => void;
@@ -89,6 +113,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
   onOpenCommandPalette,
   onJumpToday,
   onOpenTypeStudio,
+  onReorderObjectTypes,
   onCreateTag,
   onTogglePinTag,
   onCreateCollection,
@@ -107,7 +132,274 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
     null,
   );
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
+  const [typeDrag, setTypeDrag] = useState<TypeDragState | null>(null);
   const newSearchRef = useRef<HTMLInputElement | null>(null);
+  const sidebarScrollRef = useRef<HTMLDivElement | null>(null);
+  const typeListRef = useRef<HTMLDivElement | null>(null);
+  const objectTypesRef = useRef<ObjectType[]>(bootstrap.objectTypes);
+  const onReorderRef = useRef(onReorderObjectTypes);
+  const typePluralRef = useRef(typePlural);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const dragStateRef = useRef<TypeDragState | null>(null);
+  const suppressClickUntilRef = useRef<number>(0);
+  const suppressClickCleanupRef = useRef<(() => void) | null>(null);
+
+  objectTypesRef.current = bootstrap.objectTypes;
+  onReorderRef.current = onReorderObjectTypes;
+  typePluralRef.current = typePlural;
+
+  const armTrailingClickSuppression = useCallback(() => {
+    suppressClickUntilRef.current = performance.now() + 200;
+    suppressClickCleanupRef.current?.();
+    const swallowClick = (ce: MouseEvent) => {
+      ce.preventDefault();
+      ce.stopPropagation();
+      cleanupSwallow();
+    };
+    const onNextPointerDown = () => {
+      cleanupSwallow();
+    };
+    const timerId = window.setTimeout(() => cleanupSwallow(), 0);
+    const cleanupSwallow = () => {
+      window.clearTimeout(timerId);
+      suppressClickUntilRef.current = 0;
+      window.removeEventListener("click", swallowClick, true);
+      window.removeEventListener("pointerdown", onNextPointerDown, true);
+      if (suppressClickCleanupRef.current === cleanupSwallow) {
+        suppressClickCleanupRef.current = null;
+      }
+    };
+    suppressClickCleanupRef.current = cleanupSwallow;
+    window.addEventListener("click", swallowClick, true);
+    window.addEventListener("pointerdown", onNextPointerDown, true);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      suppressClickCleanupRef.current?.();
+      document.body.classList.remove("is-dragging-sidebar-types");
+    };
+  }, []);
+
+  // Cancel any in-flight drag when switching spaces or collapsing the Object Types section.
+  useEffect(() => {
+    if (!dragCleanupRef.current) return;
+    dragCleanupRef.current();
+    dragStateRef.current = null;
+    setTypeDrag(null);
+  }, [bootstrap.activeSpace.id, collapsedSections.types]);
+
+  const startTypePointerInteraction = useCallback(
+    (ot: ObjectType, e: React.PointerEvent<HTMLElement>) => {
+      if (!onReorderRef.current || objectTypesRef.current.length <= 1) return;
+      if (e.button !== 0 || !e.isPrimary) return;
+      if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+
+      dragCleanupRef.current?.();
+
+      const pointerId = e.pointerId;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const startTime = performance.now();
+      const dragLabel = typePluralRef.current(ot);
+      const scrollContainer = sidebarScrollRef.current;
+
+      let isDragging = false;
+      let disarmed = false;
+      let cancelledByEscape = false;
+      let lastClientX = startX;
+      let lastClientY = startY;
+      let autoScrollRaf: number | null = null;
+
+      const measureAndUpdateDrag = (clientX: number, clientY: number) => {
+        const listEl = typeListRef.current;
+        if (!listEl) return;
+        const rows = listEl.querySelectorAll<HTMLElement>(".sidebar-type-row[data-type-id]");
+        const rects: SidebarItemRect[] = [];
+        for (let i = 0; i < rows.length; i++) {
+          const id = rows[i].getAttribute("data-type-id");
+          if (!id) continue;
+          const r = rows[i].getBoundingClientRect();
+          rects.push({ id, top: r.top, bottom: r.bottom, left: r.left, right: r.right });
+        }
+        const scrollRect = scrollContainer?.getBoundingClientRect();
+        const bounds = scrollRect
+          ? {
+              top: scrollRect.top,
+              bottom: scrollRect.bottom,
+              left: scrollRect.left,
+              right: scrollRect.right,
+            }
+          : undefined;
+        const target = computeSidebarDropTarget(clientX, clientY, rects, ot.id, bounds);
+        if (!target) return;
+
+        const nextDrag: TypeDragState = {
+          typeId: ot.id,
+          label: dragLabel,
+          icon: ot.icon,
+          color: ot.color,
+          pointerX: clientX,
+          pointerY: clientY,
+          insertIndex: target.insertIndex,
+          indicatorY: target.indicatorY,
+          indicatorLeft: target.indicatorLeft,
+          indicatorWidth: target.indicatorWidth,
+          isNoOp: target.isNoOp,
+          isOutsideBounds: target.isOutsideBounds,
+          isIndicatorVisible: target.isIndicatorVisible,
+        };
+        dragStateRef.current = nextDrag;
+        setTypeDrag(nextDrag);
+      };
+
+      const runAutoScrollStep = () => {
+        autoScrollRaf = null;
+        if (!isDragging || cancelledByEscape) return;
+        if (scrollContainer) {
+          const rect = scrollContainer.getBoundingClientRect();
+          const edge = 36;
+          let deltaY = 0;
+          if (lastClientY < rect.top + edge) {
+            const ratio = Math.min(1, (rect.top + edge - lastClientY) / edge);
+            deltaY = -Math.max(2, Math.round(ratio * 10));
+          } else if (lastClientY > rect.bottom - edge) {
+            const ratio = Math.min(1, (lastClientY - (rect.bottom - edge)) / edge);
+            deltaY = Math.max(2, Math.round(ratio * 10));
+          }
+          if (deltaY !== 0) {
+            const before = scrollContainer.scrollTop;
+            scrollContainer.scrollTop += deltaY;
+            if (scrollContainer.scrollTop !== before) {
+              measureAndUpdateDrag(lastClientX, lastClientY);
+            }
+          }
+        }
+        autoScrollRaf = requestAnimationFrame(runAutoScrollStep);
+      };
+
+      const stopVisualDrag = () => {
+        if (autoScrollRaf !== null) {
+          cancelAnimationFrame(autoScrollRaf);
+          autoScrollRaf = null;
+        }
+        document.body.classList.remove("is-dragging-sidebar-types");
+        dragStateRef.current = null;
+        setTypeDrag(null);
+      };
+
+      const cleanupAll = () => {
+        if (autoScrollRaf !== null) {
+          cancelAnimationFrame(autoScrollRaf);
+          autoScrollRaf = null;
+        }
+        window.removeEventListener("pointermove", onPointerMove, true);
+        window.removeEventListener("pointerup", onPointerUp, true);
+        window.removeEventListener("pointercancel", onCancel, true);
+        window.removeEventListener("blur", onCancel);
+        window.removeEventListener("keydown", onKeyDown, true);
+        document.body.classList.remove("is-dragging-sidebar-types");
+        if (dragCleanupRef.current === cleanupAll) {
+          dragCleanupRef.current = null;
+        }
+      };
+
+      const activateDrag = (clientX: number, clientY: number) => {
+        isDragging = true;
+        setSpaceMenuOpen(false);
+        setNewMenuOpen(false);
+        setTypeMenu(null);
+        window.getSelection()?.removeAllRanges();
+        document.body.classList.add("is-dragging-sidebar-types");
+        measureAndUpdateDrag(clientX, clientY);
+        autoScrollRaf = requestAnimationFrame(runAutoScrollStep);
+      };
+
+      const onKeyDown = (ke: KeyboardEvent) => {
+        if (isDragging && ke.key === "Escape") {
+          ke.preventDefault();
+          ke.stopPropagation();
+          cancelledByEscape = true;
+          stopVisualDrag();
+          window.removeEventListener("pointermove", onPointerMove, true);
+          window.removeEventListener("keydown", onKeyDown, true);
+        }
+      };
+
+      const onPointerMove = (me: PointerEvent) => {
+        if (me.pointerId !== pointerId || disarmed || cancelledByEscape) return;
+        lastClientX = me.clientX;
+        lastClientY = me.clientY;
+
+        if (!isDragging) {
+          const decision = evaluateSidebarDragIntent({
+            dx: me.clientX - startX,
+            dy: me.clientY - startY,
+            elapsedMs: performance.now() - startTime,
+          });
+          if (decision === "cancel") {
+            disarmed = true;
+            cleanupAll();
+            return;
+          }
+          if (decision === "pending") return;
+          me.preventDefault();
+          activateDrag(me.clientX, me.clientY);
+          return;
+        }
+
+        me.preventDefault();
+        measureAndUpdateDrag(me.clientX, me.clientY);
+      };
+
+      const onPointerUp = (ue: PointerEvent) => {
+        if (ue.pointerId !== pointerId) return;
+        const finalDrag = dragStateRef.current;
+        cleanupAll();
+
+        if (cancelledByEscape) {
+          armTrailingClickSuppression();
+          return;
+        }
+
+        if (isDragging) {
+          armTrailingClickSuppression();
+          dragStateRef.current = null;
+          setTypeDrag(null);
+          if (finalDrag && !finalDrag.isNoOp && !finalDrag.isOutsideBounds) {
+            const currentList = objectTypesRef.current;
+            const nextList = reorderObjectTypesById(
+              currentList,
+              finalDrag.typeId,
+              finalDrag.insertIndex,
+            );
+            if (nextList !== currentList) {
+              onReorderRef.current?.(nextList.map((item) => item.id));
+            }
+          }
+        }
+      };
+
+      const onCancel = () => {
+        const wasActive = isDragging;
+        cleanupAll();
+        dragStateRef.current = null;
+        setTypeDrag(null);
+        if (wasActive) {
+          armTrailingClickSuppression();
+        }
+      };
+
+      dragCleanupRef.current = cleanupAll;
+      window.addEventListener("pointermove", onPointerMove, true);
+      window.addEventListener("pointerup", onPointerUp, true);
+      window.addEventListener("pointercancel", onCancel, true);
+      window.addEventListener("blur", onCancel);
+      window.addEventListener("keydown", onKeyDown, true);
+    },
+    [armTrailingClickSuppression],
+  );
 
   const toggleSection = (key: string) => {
     setCollapsedSections((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -435,7 +727,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
       </div>
 
       {/* Scrollable Navigation */}
-      <div className="sidebar-scroll">
+      <div ref={sidebarScrollRef} className="sidebar-scroll">
         {/* Core Capacities Navigation (Home, Calendar, Tasks, Graph, Queries, Tags) */}
         <div className="sidebar-section">
           <button
@@ -583,74 +875,132 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
               <Plus size={13} />
             </button>
           </div>
-          {!collapsedSections.types &&
-            bootstrap.objectTypes.map((ot) => {
-              const isDaily = ot.slug === "daily_note";
-              const isMenuOpen = typeMenu?.typeId === ot.id;
-              const localizedPlural = typePlural(ot);
-              const localizedSingular = typeName(ot);
-              return (
-                <div key={ot.id} className={`nav-row-wrap ${isMenuOpen ? "menu-open" : ""}`}>
-                  <button
-                    className={`nav-item ${
-                      currentRoute.kind === "object_type" && currentRoute.typeId === ot.id
-                        ? "active"
-                        : ""
+          {!collapsedSections.types && (
+            <div
+              ref={typeListRef}
+              className={`sidebar-type-list ${typeDrag ? "is-dragging" : ""}`}
+            >
+              {bootstrap.objectTypes.map((ot, idx) => {
+                const isDaily = ot.slug === "daily_note";
+                const isMenuOpen = typeMenu?.typeId === ot.id;
+                const isDraggingThis = typeDrag?.typeId === ot.id;
+                const localizedPlural = typePlural(ot);
+                const localizedSingular = typeName(ot);
+                const canReorder = Boolean(
+                  onReorderObjectTypes && bootstrap.objectTypes.length > 1,
+                );
+                return (
+                  <div
+                    key={ot.id}
+                    data-type-id={ot.id}
+                    className={`nav-row-wrap sidebar-type-row ${isMenuOpen ? "menu-open" : ""} ${
+                      isDraggingThis ? "is-dragging-source" : ""
                     }`}
-                    onClick={(e) => onNavigate({ kind: "object_type", typeId: ot.id }, clickOpts(e))}
                   >
-                    <span className="type-icon-pill" style={getTypeBadgeStyle(ot.color)}>
-                      <StudioIcon name={ot.icon} size={12.5} color={ot.color} />
-                    </span>
-                    <span className="nav-item-label">{localizedPlural}</span>
-                    <span className="nav-item-count hide-on-hover">{ot.objectCount}</span>
-                  </button>
-                  <div className="nav-row-actions">
                     <button
                       type="button"
-                      className={`nav-item-quick-btn ${isMenuOpen ? "active" : ""}`}
-                      title={t("sidebar.typeMenuTooltip", { name: localizedPlural })}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSpaceMenuOpen(false);
-                        setNewMenuOpen(false);
-                        if (isMenuOpen) {
-                          setTypeMenu(null);
-                          return;
-                        }
-                        const rect = e.currentTarget.getBoundingClientRect();
-                        setTypeMenu({
-                          typeId: ot.id,
-                          top: Math.min(rect.bottom + 4, window.innerHeight - 170),
-                          left: Math.min(rect.left - 8, window.innerWidth - 230),
-                        });
-                      }}
-                    >
-                      <MoreHorizontal size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      className="nav-item-quick-btn primary"
-                      title={
-                        isDaily
-                          ? t("sidebar.openTodayDailyNote")
-                          : ot.slug === "weblink"
-                            ? t("sidebar.openAddWeblinkDialog")
-                            : t("sidebar.createNewType", { name: localizedSingular })
+                      className={`nav-item ${
+                        currentRoute.kind === "object_type" && currentRoute.typeId === ot.id
+                          ? "active"
+                          : ""
+                      }`}
+                      onPointerDown={
+                        canReorder ? (e) => startTypePointerInteraction(ot, e) : undefined
+                      }
+                      onKeyDown={
+                        canReorder
+                          ? (e) => {
+                              if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+                                if (e.key === "ArrowUp" && idx > 0) {
+                                  e.preventDefault();
+                                  const next = reorderObjectTypesById(
+                                    bootstrap.objectTypes,
+                                    ot.id,
+                                    idx - 1,
+                                  );
+                                  if (next !== bootstrap.objectTypes) {
+                                    onReorderObjectTypes?.(next.map((item) => item.id));
+                                  }
+                                } else if (
+                                  e.key === "ArrowDown" &&
+                                  idx < bootstrap.objectTypes.length - 1
+                                ) {
+                                  e.preventDefault();
+                                  const next = reorderObjectTypesById(
+                                    bootstrap.objectTypes,
+                                    ot.id,
+                                    idx + 2,
+                                  );
+                                  if (next !== bootstrap.objectTypes) {
+                                    onReorderObjectTypes?.(next.map((item) => item.id));
+                                  }
+                                }
+                              }
+                            }
+                          : undefined
                       }
                       onClick={(e) => {
-                        e.stopPropagation();
-                        if (isDaily) onJumpToday();
-                        else if (ot.slug === "weblink") onOpenAddWeblink();
-                        else onQuickCreateType(ot);
+                        if (performance.now() < suppressClickUntilRef.current) {
+                          e.preventDefault();
+                          return;
+                        }
+                        onNavigate({ kind: "object_type", typeId: ot.id }, clickOpts(e));
                       }}
                     >
-                      <Plus size={13} />
+                      <span className="type-icon-pill" style={getTypeBadgeStyle(ot.color)}>
+                        <StudioIcon name={ot.icon} size={12.5} color={ot.color} />
+                      </span>
+                      <span className="nav-item-label">{localizedPlural}</span>
+                      <span className="nav-item-count hide-on-hover">{ot.objectCount}</span>
                     </button>
+                    <div className="nav-row-actions">
+                      <button
+                        type="button"
+                        className={`nav-item-quick-btn ${isMenuOpen ? "active" : ""}`}
+                        title={t("sidebar.typeMenuTooltip", { name: localizedPlural })}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSpaceMenuOpen(false);
+                          setNewMenuOpen(false);
+                          if (isMenuOpen) {
+                            setTypeMenu(null);
+                            return;
+                          }
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          setTypeMenu({
+                            typeId: ot.id,
+                            top: Math.min(rect.bottom + 4, window.innerHeight - 170),
+                            left: Math.min(rect.left - 8, window.innerWidth - 230),
+                          });
+                        }}
+                      >
+                        <MoreHorizontal size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="nav-item-quick-btn primary"
+                        title={
+                          isDaily
+                            ? t("sidebar.openTodayDailyNote")
+                            : ot.slug === "weblink"
+                              ? t("sidebar.openAddWeblinkDialog")
+                              : t("sidebar.createNewType", { name: localizedSingular })
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isDaily) onJumpToday();
+                          else if (ot.slug === "weblink") onOpenAddWeblink();
+                          else onQuickCreateType(ot);
+                        }}
+                      >
+                        <Plus size={13} />
+                      </button>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Collections */}
@@ -899,6 +1249,36 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
           </button>
         )}
       </div>
+
+      {/* Portal Overlay for Sidebar Object Type Drag-and-Drop (never clipped by sidebar scroll!) */}
+      {typeDrag &&
+        createPortal(
+          <>
+            {!typeDrag.isNoOp && !typeDrag.isOutsideBounds && typeDrag.isIndicatorVisible && (
+              <div
+                className="sidebar-drop-indicator"
+                style={{
+                  top: typeDrag.indicatorY,
+                  left: typeDrag.indicatorLeft,
+                  width: typeDrag.indicatorWidth,
+                }}
+              />
+            )}
+            <div
+              className={`sidebar-drag-ghost ${typeDrag.isOutsideBounds ? "is-outside" : ""}`}
+              style={{
+                left: Math.max(8, Math.min(window.innerWidth - 232, typeDrag.pointerX + 12)),
+                top: Math.max(8, Math.min(window.innerHeight - 38, typeDrag.pointerY - 15)),
+              }}
+            >
+              <span className="type-icon-pill" style={getTypeBadgeStyle(typeDrag.color)}>
+                <StudioIcon name={typeDrag.icon} size={12.5} color={typeDrag.color} />
+              </span>
+              <span className="sidebar-drag-ghost-label">{typeDrag.label}</span>
+            </div>
+          </>,
+          document.body,
+        )}
     </aside>
   );
 });

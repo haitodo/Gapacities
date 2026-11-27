@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
 use serde_json::Value;
@@ -6,6 +6,7 @@ use serde_json::Value;
 use crate::error::{AppError, AppResult};
 use crate::models::*;
 use crate::security;
+use crate::sync_primitives::{record_sync_change_conn, ChangeOp};
 
 use super::helpers::{map_object_type_row, new_id, now_iso, slugify};
 use super::search::delete_object_fts_conn;
@@ -515,5 +516,90 @@ impl Database {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn reorder_object_types(
+        &mut self,
+        space_id: &str,
+        ordered_type_ids: &[String],
+    ) -> AppResult<Vec<ObjectType>> {
+        let clean_space = security::validate_non_empty(space_id, 80, "spaceId")?;
+        if ordered_type_ids.is_empty() {
+            return Err(AppError::Validation(
+                "orderedTypeIds must not be empty".into(),
+            ));
+        }
+
+        let existing = self.list_object_types(&clean_space)?;
+        if existing.is_empty() {
+            return Err(AppError::NotFound("space".into()));
+        }
+
+        let existing_order: HashMap<&str, i64> = existing
+            .iter()
+            .map(|ot| (ot.id.as_str(), ot.sort_order))
+            .collect();
+
+        let mut seen: HashSet<&str> = HashSet::with_capacity(ordered_type_ids.len());
+        let mut final_ids: Vec<String> = Vec::with_capacity(existing.len());
+
+        for raw_id in ordered_type_ids {
+            let tid = raw_id.trim();
+            if tid.is_empty() {
+                return Err(AppError::Validation(
+                    "orderedTypeIds contains an empty ID".into(),
+                ));
+            }
+            if !existing_order.contains_key(tid) {
+                return Err(AppError::Validation(
+                    "orderedTypeIds contains an unknown or out-of-space object type".into(),
+                ));
+            }
+            if !seen.insert(tid) {
+                return Err(AppError::Validation(
+                    "orderedTypeIds contains duplicate IDs".into(),
+                ));
+            }
+            final_ids.push(tid.to_string());
+        }
+
+        // Preserve any concurrently added object types in this space at the end in their existing order.
+        for ot in &existing {
+            if !seen.contains(ot.id.as_str()) {
+                final_ids.push(ot.id.clone());
+            }
+        }
+
+        let now = now_iso();
+        let mut changed_entries: Vec<(&str, i64)> = Vec::new();
+        for (idx, tid) in final_ids.iter().enumerate() {
+            let next_order = idx as i64;
+            if existing_order.get(tid.as_str()).copied() != Some(next_order) {
+                changed_entries.push((tid.as_str(), next_order));
+            }
+        }
+
+        if !changed_entries.is_empty() {
+            let tx = self.conn.transaction()?;
+            for (tid, next_order) in changed_entries {
+                let hlc = self.hlc.tick();
+                tx.prepare_cached(
+                    "UPDATE object_types SET sort_order = ?1, hlc = ?2, updated_at = ?3
+                     WHERE id = ?4 AND space_id = ?5",
+                )?
+                .execute(params![next_order, &hlc, &now, tid, &clean_space])?;
+                record_sync_change_conn(
+                    &tx,
+                    "object_type",
+                    tid,
+                    Some(&clean_space),
+                    ChangeOp::Upsert,
+                    &hlc,
+                )?;
+            }
+            tx.commit()?;
+        }
+
+        self.list_object_types(&clean_space)
     }
 }

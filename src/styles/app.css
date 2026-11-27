@@ -380,6 +380,105 @@
   align-items: center;
 }
 
+.sidebar-type-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.sidebar-type-row {
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.sidebar-type-list.is-dragging .nav-row-actions {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+.sidebar-type-list.is-dragging .nav-item-count.hide-on-hover {
+  opacity: 0.75 !important;
+}
+
+.sidebar-type-list.is-dragging .nav-item:hover {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.sidebar-type-list.is-dragging .nav-item.active:hover {
+  background: var(--bg-el-subtle);
+  color: var(--text-primary);
+}
+
+.sidebar-type-row.is-dragging-source {
+  opacity: 0.34;
+}
+
+.sidebar-type-row.is-dragging-source .nav-item {
+  background: var(--bg-hover);
+}
+
+body.is-dragging-sidebar-types,
+body.is-dragging-sidebar-types * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
+.sidebar-drop-indicator {
+  position: fixed;
+  z-index: 88;
+  height: 2px;
+  border-radius: 99px;
+  background: var(--selection-border);
+  pointer-events: none;
+  transform: translateY(-50%);
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--selection-border) 22%, transparent);
+}
+
+.sidebar-drop-indicator::before {
+  content: "";
+  position: absolute;
+  left: -3px;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--selection-border);
+  transform: translateY(-50%);
+}
+
+.sidebar-drag-ghost {
+  position: fixed;
+  z-index: 95;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 224px;
+  height: 30px;
+  padding: 0 10px 0 7px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-front);
+  border: 1px solid var(--border-el);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  opacity: 0.96;
+  transition: opacity 110ms ease, transform 110ms ease;
+}
+
+.sidebar-drag-ghost.is-outside {
+  opacity: 0.55;
+  transform: scale(0.96);
+}
+
+.sidebar-drag-ghost-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .nav-item {
   width: 100%;
   display: flex;

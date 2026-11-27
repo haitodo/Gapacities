@@ -1692,6 +1692,18 @@ pub async fn delete_object_type(
     run_blocking(&state, move |rt| rt.db_mut()?.delete_object_type(&space_id, &type_id)).await
 }
 
+#[tauri::command]
+pub async fn reorder_object_types(
+    state: State<'_, AppState>,
+    space_id: String,
+    ordered_type_ids: Vec<String>,
+) -> AppResult<Vec<ObjectType>> {
+    run_blocking(&state, move |rt| {
+        rt.db_mut()?.reorder_object_types(&space_id, &ordered_type_ids)
+    })
+    .await
+}
+
 // ---------- Objects & Blocks ----------
 
 #[tauri::command]

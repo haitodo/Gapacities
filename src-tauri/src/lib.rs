@@ -394,6 +394,7 @@ pub fn run() {
             commands::update_space,
             commands::upsert_object_type,
             commands::delete_object_type,
+            commands::reorder_object_types,
             commands::list_objects,
             commands::get_object_detail,
             commands::create_object,
