@@ -397,6 +397,8 @@ pub fn run() {
             commands::get_space_dashboard,
             commands::create_space,
             commands::update_space,
+            commands::get_space_deletion_summary,
+            commands::delete_space,
             commands::upsert_object_type,
             commands::delete_object_type,
             commands::reorder_object_types,

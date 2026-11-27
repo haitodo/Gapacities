@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -38,6 +39,7 @@ import { translate, useI18n, type Language } from "../i18n";
 import type {
   BackupSnapshotInfo,
   DataViewMode,
+  DeleteSpaceResult,
   ObjectType,
   PageLayout,
   PropertyDefinition,
@@ -45,6 +47,7 @@ import type {
   SpaceBootstrap,
   VaultHealthReport,
 } from "../types/models";
+import { DeleteSpaceConfirmModal } from "./DeleteSpaceConfirmModal";
 import { AVAILABLE_ICONS, StudioIcon } from "./Icon";
 import { CAPACITIES_PALETTE, getTagBadgeStyle, getTypeBadgeStyle } from "../utils/palette";
 import {
@@ -94,6 +97,7 @@ interface SettingsModalProps {
   onTypeUiConfigChanged: () => void;
   onBootstrapRefresh: () => void;
   onSwitchSpace?: (spaceId: string) => void;
+  onSpaceDeleted?: (result: DeleteSpaceResult, deletedSpaceName: string) => void;
   onSecurityUpdated: (s: SecurityStatus) => void;
   onVaultRestored: () => void;
   onOpenTagsView?: () => void;
@@ -128,6 +132,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onTypeUiConfigChanged,
   onBootstrapRefresh,
   onSwitchSpace,
+  onSpaceDeleted,
   onSecurityUpdated,
   onVaultRestored,
   onOpenTagsView,
@@ -179,6 +184,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [spaceIcon, setSpaceIcon] = useState(bootstrap.activeSpace.icon);
   const [spaceColor, setSpaceColor] = useState(bootstrap.activeSpace.color);
   const [spaceIconPickerOpen, setSpaceIconPickerOpen] = useState(false);
+  const [deleteSpaceModalOpen, setDeleteSpaceModalOpen] = useState(false);
 
   // Object Type Editor state
   const editingType: ObjectType | undefined =
@@ -213,6 +219,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setSpaceDesc(bootstrap.activeSpace.description);
     setSpaceIcon(bootstrap.activeSpace.icon);
     setSpaceColor(bootstrap.activeSpace.color);
+    setDeleteSpaceModalOpen(false);
   }, [bootstrap.activeSpace]);
 
   // Sync Object Type editor form when selection changes
@@ -242,8 +249,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   }, [selectedTypeId, editingType?.id]);
 
-  // Escape closes Settings modal
+  // Escape closes Settings modal (unless nested delete confirmation modal is open)
   useEffect(() => {
+    if (deleteSpaceModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -252,7 +260,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, deleteSpaceModalOpen]);
 
   const refreshDiagnostics = useCallback(
     async (verifyHashes = false) => {
@@ -684,7 +692,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         {
           id: "space",
           label: t("settings.nav.space"),
-          keywords: "space name rename icon スペース",
+          keywords: "space name rename icon delete remove danger スペース 削除 危険",
           icon: <Sparkles size={14} />,
         },
         {
@@ -1372,104 +1380,140 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {/* ==================== SPACE SETTINGS ==================== */}
             {section === "space" && (
-              <form onSubmit={handleSaveSpace}>
-                <div className="settings-pane-header">
-                  <div className="settings-pane-icon" style={getTypeBadgeStyle(spaceColor)}>
-                    <StudioIcon name={spaceIcon} size={20} color={spaceColor} />
+              <div>
+                <form onSubmit={handleSaveSpace}>
+                  <div className="settings-pane-header">
+                    <div className="settings-pane-icon" style={getTypeBadgeStyle(spaceColor)}>
+                      <StudioIcon name={spaceIcon} size={20} color={spaceColor} />
+                    </div>
+                    <div>
+                      <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>{t("settings.space.title")}</h2>
+                      <p style={{ margin: "3px 0 0", fontSize: 13, color: "var(--text-muted)" }}>
+                        {t("settings.space.desc")}
+                      </p>
+                    </div>
                   </div>
-                  <div>
-                    <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>{t("settings.space.title")}</h2>
-                    <p style={{ margin: "3px 0 0", fontSize: 13, color: "var(--text-muted)" }}>
-                      {t("settings.space.desc")}
-                    </p>
-                  </div>
-                </div>
 
-                <div style={{ display: "flex", alignItems: "flex-end", gap: 10, marginBottom: 14, position: "relative" }}>
-                  <div>
-                    <label style={{ display: "block", fontSize: 12, color: "var(--text-muted)", marginBottom: 5 }}>
-                      {t("settings.space.icon")}
-                    </label>
-                    <button
-                      type="button"
-                      className="btn"
-                      style={{ width: 38, height: 34, padding: 0 }}
-                      onClick={() => setSpaceIconPickerOpen((v) => !v)}
-                    >
-                      <StudioIcon name={spaceIcon} size={17} color={spaceColor} />
-                    </button>
-                    {spaceIconPickerOpen && (
-                      <>
-                        <div className="popover-backdrop" onClick={() => setSpaceIconPickerOpen(false)} />
-                        <div className="floating-popover" style={{ top: 64, left: 0, width: 268 }}>
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: 4, padding: 4 }}>
-                            {AVAILABLE_ICONS.map((ic) => (
-                              <button
-                                key={ic}
-                                type="button"
-                                className={`icon-btn ${spaceIcon === ic ? "active" : ""}`}
-                                onClick={() => {
-                                  setSpaceIcon(ic);
-                                  setSpaceIconPickerOpen(false);
-                                }}
-                              >
-                                <StudioIcon name={ic} size={15} color={spaceColor} />
-                              </button>
-                            ))}
+                  <div style={{ display: "flex", alignItems: "flex-end", gap: 10, marginBottom: 14, position: "relative" }}>
+                    <div>
+                      <label style={{ display: "block", fontSize: 12, color: "var(--text-muted)", marginBottom: 5 }}>
+                        {t("settings.space.icon")}
+                      </label>
+                      <button
+                        type="button"
+                        className="btn"
+                        style={{ width: 38, height: 34, padding: 0 }}
+                        onClick={() => setSpaceIconPickerOpen((v) => !v)}
+                      >
+                        <StudioIcon name={spaceIcon} size={17} color={spaceColor} />
+                      </button>
+                      {spaceIconPickerOpen && (
+                        <>
+                          <div className="popover-backdrop" onClick={() => setSpaceIconPickerOpen(false)} />
+                          <div className="floating-popover" style={{ top: 64, left: 0, width: 268 }}>
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 4, padding: 4 }}>
+                              {AVAILABLE_ICONS.map((ic) => (
+                                <button
+                                  key={ic}
+                                  type="button"
+                                  className={`icon-btn ${spaceIcon === ic ? "active" : ""}`}
+                                  onClick={() => {
+                                    setSpaceIcon(ic);
+                                    setSpaceIconPickerOpen(false);
+                                  }}
+                                >
+                                  <StudioIcon name={ic} size={15} color={spaceColor} />
+                                </button>
+                              ))}
+                            </div>
                           </div>
-                        </div>
-                      </>
-                    )}
+                        </>
+                      )}
+                    </div>
+                    <div className="form-field" style={{ flex: 1, marginBottom: 0 }}>
+                      <label>{t("settings.space.name")}</label>
+                      <input
+                        className="form-input"
+                        value={spaceName}
+                        onChange={(e) => setSpaceName(e.target.value)}
+                        required
+                      />
+                    </div>
                   </div>
-                  <div className="form-field" style={{ flex: 1, marginBottom: 0 }}>
-                    <label>{t("settings.space.name")}</label>
+
+                  <div className="form-field">
+                    <label>{t("settings.space.description")}</label>
                     <input
                       className="form-input"
-                      value={spaceName}
-                      onChange={(e) => setSpaceName(e.target.value)}
-                      required
+                      value={spaceDesc}
+                      onChange={(e) => setSpaceDesc(e.target.value)}
+                      placeholder={t("settings.space.descriptionPlaceholder")}
                     />
                   </div>
-                </div>
 
-                <div className="form-field">
-                  <label>{t("settings.space.description")}</label>
-                  <input
-                    className="form-input"
-                    value={spaceDesc}
-                    onChange={(e) => setSpaceDesc(e.target.value)}
-                    placeholder={t("settings.space.descriptionPlaceholder")}
-                  />
-                </div>
+                  <div className="form-field">
+                    <label>{t("settings.space.color")}</label>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 7, paddingTop: 4 }}>
+                      {CAPACITIES_PALETTE.map((c) => (
+                        <button
+                          key={c.key}
+                          type="button"
+                          title={colorLabel(c.key, c.label)}
+                          onClick={() => setSpaceColor(c.hex)}
+                          style={{
+                            width: 22,
+                            height: 22,
+                            borderRadius: 6,
+                            background: c.hex,
+                            border: spaceColor.toLowerCase() === c.hex.toLowerCase() ? "2px solid var(--text-primary)" : "1px solid transparent",
+                            cursor: "pointer",
+                          }}
+                        />
+                      ))}
+                    </div>
+                  </div>
 
-                <div className="form-field">
-                  <label>{t("settings.space.color")}</label>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 7, paddingTop: 4 }}>
-                    {CAPACITIES_PALETTE.map((c) => (
+                  <div style={{ marginTop: 18 }}>
+                    <button type="submit" className="btn btn-primary" disabled={busy}>
+                      <Check size={14} /> {t("settings.space.saveBtn")}
+                    </button>
+                  </div>
+                </form>
+
+                {/* GitHub-style Danger Zone */}
+                <div className="danger-zone-section">
+                  <div className="danger-zone-heading">
+                    <AlertTriangle size={14} />
+                    <span>{t("settings.space.dangerTitle")}</span>
+                  </div>
+                  <div className="danger-zone-card">
+                    <div className="danger-zone-row">
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontWeight: 650, fontSize: 13.5, color: "var(--text-primary)" }}>
+                          {t("settings.space.deleteHeading")}
+                        </div>
+                        <div style={{ fontSize: 12.5, color: "var(--text-muted)", marginTop: 3, lineHeight: 1.5 }}>
+                          {t("settings.space.deleteDesc")}
+                        </div>
+                        {bootstrap.spaces.length <= 1 && (
+                          <div className="danger-zone-note">
+                            {t("settings.space.cannotDeleteLast")}
+                          </div>
+                        )}
+                      </div>
                       <button
-                        key={c.key}
                         type="button"
-                        title={colorLabel(c.key, c.label)}
-                        onClick={() => setSpaceColor(c.hex)}
-                        style={{
-                          width: 22,
-                          height: 22,
-                          borderRadius: 6,
-                          background: c.hex,
-                          border: spaceColor.toLowerCase() === c.hex.toLowerCase() ? "2px solid var(--text-primary)" : "1px solid transparent",
-                          cursor: "pointer",
-                        }}
-                      />
-                    ))}
+                        className="btn btn-danger btn-sm"
+                        style={{ flexShrink: 0 }}
+                        disabled={busy || bootstrap.spaces.length <= 1}
+                        onClick={() => setDeleteSpaceModalOpen(true)}
+                      >
+                        <Trash2 size={13} /> {t("settings.space.deleteBtn")}
+                      </button>
+                    </div>
                   </div>
                 </div>
-
-                <div style={{ marginTop: 18 }}>
-                  <button type="submit" className="btn btn-primary" disabled={busy}>
-                    <Check size={14} /> {t("settings.space.saveBtn")}
-                  </button>
-                </div>
-              </form>
+              </div>
             )}
 
             {/* ==================== OBJECT TYPES HUB & DETAIL STUDIO ==================== */}
@@ -3551,6 +3595,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
       </div>
+
+      {deleteSpaceModalOpen && (
+        <DeleteSpaceConfirmModal
+          space={bootstrap.activeSpace}
+          totalSpaces={bootstrap.spaces.length}
+          onClose={() => setDeleteSpaceModalOpen(false)}
+          onDeleted={(result, deletedName) => {
+            setDeleteSpaceModalOpen(false);
+            if (onSpaceDeleted) {
+              onSpaceDeleted(result, deletedName);
+            } else {
+              onSwitchSpace?.(result.nextSpaceId);
+              onClose();
+            }
+          }}
+          onToast={onToast}
+        />
+      )}
     </div>
   );
 };

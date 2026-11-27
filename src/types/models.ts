@@ -30,6 +30,29 @@ export interface Space {
   updatedAt: string;
 }
 
+export interface SpaceDeletionSummary {
+  spaceId: string;
+  spaceName: string;
+  totalSpaces: number;
+  canDelete: boolean;
+  objectCount: number;
+  trashCount: number;
+  customTypeCount: number;
+  tagCount: number;
+  collectionCount: number;
+  templateCount: number;
+  fileAssetCount: number;
+  blobDiskBytes: number;
+}
+
+export interface DeleteSpaceResult {
+  deletedSpaceId: string;
+  nextSpaceId: string;
+  removedObjects: number;
+  removedFileAssets: number;
+  reclaimedBlobs: number;
+}
+
 export interface PropertyDefinition {
   key: string;
   label: string;

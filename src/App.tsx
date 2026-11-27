@@ -41,6 +41,7 @@ import { clearMentionTypeMetaCache } from "./components/BlockEditor";
 import { applyObjectTypeSortOrder } from "./utils/sidebarDnd";
 import type {
   AppRoute,
+  DeleteSpaceResult,
   FileDropTicketPayload,
   ObjectDetail,
   ObjectType,
@@ -1496,6 +1497,78 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     },
     [clearSensitiveCaches, loadBootstrap, pushToast],
   );
+  const handleSpaceDeleted = useCallback(
+    async (result: DeleteSpaceResult, deletedSpaceName: string) => {
+      const seq = ++spaceSwitchSeqRef.current;
+      setSettingsState((s) => ({ ...s, open: false }));
+      clearSensitiveCaches();
+      workspaceSessionPersisterRef.current.reset();
+      setWeblinkEnrichProgress((prev) =>
+        prev && prev.spaceId === result.deletedSpaceId ? null : prev,
+      );
+      delete lastDbValuesRef.current.activeSpaceId;
+      try {
+        await enqueueObjectSave("app:activeSpaceId", async () => {
+          if (spaceSwitchSeqRef.current !== seq) return;
+          const boot = await api.getBootstrap(result.nextSpaceId);
+          if (spaceSwitchSeqRef.current !== seq) return;
+          const nextSpaceId = boot.activeSpace.id;
+          const homeTab: WorkspaceTab = {
+            id: makeTabId(),
+            title: translate(langLiveRef.current, "app.route.home"),
+            icon: "home",
+            color: "#9333EA",
+            history: [{ kind: "home" }],
+            historyIndex: 0,
+          };
+          setBootstrap(boot);
+          setActiveSpaceId(nextSpaceId);
+          setBootObjectDetail(null);
+          setActiveObjectDetail(null);
+          const remainingSidePanel = sidePanelItemsRef.current.filter(
+            (item) => item.kind === "inspector",
+          );
+          setSidePanelItems(remainingSidePanel);
+          if (remainingSidePanel.length === 0) {
+            setSidePanelOpen(false);
+          }
+          setTabs([homeTab]);
+          setActiveTabId(homeTab.id);
+
+          workspaceSessionPersisterRef.current.schedule(
+            buildWorkspaceSessionPayload(nextSpaceId, homeTab.id, sidebarOpenRef.current, [
+              homeTab,
+            ]),
+          );
+
+          const serialized = JSON.stringify(nextSpaceId);
+          lastDbValuesRef.current.activeSpaceId = serialized;
+          try {
+            await api.setAppSetting("activeSpaceId", nextSpaceId);
+          } catch {
+            if (lastDbValuesRef.current.activeSpaceId === serialized) {
+              delete lastDbValuesRef.current.activeSpaceId;
+            }
+          }
+        });
+        pushToast(
+          translate(langLiveRef.current, "settings.space.deletedToast", {
+            name: deletedSpaceName,
+          }),
+          "info",
+        );
+      } catch (e) {
+        if (spaceSwitchSeqRef.current !== seq) return;
+        if (extractErrorCode(e) === "VAULT_LOCKED") {
+          void loadBootstrap(null);
+          return;
+        }
+        pushToast(extractErrorMessage(e), "error");
+        void loadBootstrap(null);
+      }
+    },
+    [clearSensitiveCaches, loadBootstrap, pushToast],
+  );
   const handleOpenNewSpace = useCallback(() => setSimpleModal("space"), []);
   const handleOpenAddWeblink = useCallback(
     (initialUrl?: string) => setAddWeblinkState({ open: true, initialUrl }),
@@ -2239,6 +2312,9 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
           onSwitchSpace={(sid) => {
             void handleSwitchSpace(sid);
+          }}
+          onSpaceDeleted={(result, deletedName) => {
+            void handleSpaceDeleted(result, deletedName);
           }}
           onSecurityUpdated={(s) => {
             setSecurityStatus(s);

@@ -9,6 +9,7 @@ import type {
   CalendarDaySummary,
   CapacitiesImportOptions,
   Collection,
+  DeleteSpaceResult,
   ExpandTemplateBlocksResult,
   ExportFileOutcome,
   FileAssetSummary,
@@ -30,6 +31,7 @@ import type {
   Space,
   SpaceBootstrap,
   SpaceDashboard,
+  SpaceDeletionSummary,
   Tag,
   TextPreviewPayload,
   VaultHealthReport,
@@ -127,6 +129,10 @@ export const api = {
     invoke<Space>("create_space", { input }),
   updateSpace: (input: { id: string; name: string; icon: string; color: string; description: string }) =>
     invoke<Space>("update_space", { input }),
+  getSpaceDeletionSummary: (spaceId: string) =>
+    invoke<SpaceDeletionSummary>("get_space_deletion_summary", { spaceId }),
+  deleteSpace: (input: { spaceId: string; confirmName: string }) =>
+    invoke<DeleteSpaceResult>("delete_space", { input }),
 
   // Object Types
   upsertObjectType: (input: {

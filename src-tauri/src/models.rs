@@ -693,6 +693,40 @@ pub struct UpdateSpaceInput {
     pub description: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceDeletionSummary {
+    pub space_id: String,
+    pub space_name: String,
+    pub total_spaces: i64,
+    pub can_delete: bool,
+    pub object_count: i64,
+    pub trash_count: i64,
+    pub custom_type_count: i64,
+    pub tag_count: i64,
+    pub collection_count: i64,
+    pub template_count: i64,
+    pub file_asset_count: i64,
+    pub blob_disk_bytes: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteSpaceInput {
+    pub space_id: String,
+    pub confirm_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteSpaceResult {
+    pub deleted_space_id: String,
+    pub next_space_id: String,
+    pub removed_objects: i64,
+    pub removed_file_assets: i64,
+    pub reclaimed_blobs: usize,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpsertObjectTypeInput {

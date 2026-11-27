@@ -1,15 +1,18 @@
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::params;
-use serde_json::Value;
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
 
+use crate::blob_store;
 use crate::error::{AppError, AppResult};
 use crate::models::*;
 use crate::security;
-use crate::sync_primitives::{record_sync_change_conn, ChangeOp};
+use crate::sync_primitives::{
+    compact_unpaired_tombstones_conn, record_sync_change_conn, ChangeOp,
+};
 
 use super::helpers::{map_object_type_row, new_id, now_iso, slugify};
-use super::search::delete_object_fts_conn;
+use super::search::{delete_object_fts_by_rowid_conn, delete_object_fts_conn};
 use super::Database;
 
 const APP_SETTING_ACTIVE_SPACE_ID: &str = "activeSpaceId";
@@ -126,6 +129,387 @@ impl Database {
             description: desc,
             created_at,
             updated_at: now,
+        })
+    }
+
+    pub fn get_space_deletion_summary(&self, space_id: &str) -> AppResult<SpaceDeletionSummary> {
+        let clean_space = security::validate_non_empty(space_id, 80, "spaceId")?;
+        let space_name: String = self
+            .conn
+            .prepare_cached("SELECT name FROM spaces WHERE id = ?1")?
+            .query_row(params![&clean_space], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| AppError::NotFound("space".into()))?;
+
+        let (
+            total_spaces,
+            object_count,
+            trash_count,
+            custom_type_count,
+            tag_count,
+            collection_count,
+            template_count,
+            file_asset_count,
+            blob_disk_bytes,
+        ): (i64, i64, i64, i64, i64, i64, i64, i64, i64) = self
+            .conn
+            .prepare_cached(
+                "SELECT
+                    (SELECT COUNT(*) FROM spaces),
+                    (SELECT COUNT(*) FROM objects WHERE space_id = ?1 AND deleted_at IS NULL),
+                    (SELECT COUNT(*) FROM objects WHERE space_id = ?1 AND deleted_at IS NOT NULL),
+                    (SELECT COUNT(*) FROM object_types WHERE space_id = ?1 AND is_builtin = 0),
+                    (SELECT COUNT(*) FROM tags WHERE space_id = ?1),
+                    (SELECT COUNT(*) FROM collections WHERE space_id = ?1),
+                    (SELECT COUNT(*) FROM object_templates WHERE space_id = ?1),
+                    (SELECT COUNT(*) FROM file_assets WHERE space_id = ?1),
+                    COALESCE((SELECT SUM(disk_len) FROM blobs WHERE space_id = ?1 AND state = 'ready'), 0)",
+            )?
+            .query_row(params![&clean_space], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })?;
+
+        Ok(SpaceDeletionSummary {
+            space_id: clean_space,
+            space_name,
+            total_spaces,
+            can_delete: total_spaces > 1,
+            object_count,
+            trash_count,
+            custom_type_count,
+            tag_count,
+            collection_count,
+            template_count,
+            file_asset_count,
+            blob_disk_bytes: blob_disk_bytes.max(0),
+        })
+    }
+
+    /// Permanently delete a space and all of its objects, templates, taxonomy, and file metadata.
+    ///
+    /// Safety guarantees:
+    /// - Rejects deleting the last remaining space in the vault.
+    /// - Requires `confirm_name` to match the space's exact name (GitHub-style confirmation).
+    /// - Deletes dependent rows in FK-safe order (`ON DELETE RESTRICT` edges respected).
+    /// - Removes all FTS5 index entries belonging to the space and updates persisted `activeSpaceId`
+    ///   / `workspaceSession` settings when they pointed at the deleted space.
+    /// - Unlinks physical `.gblob` files ONLY when `snapshot_retained_blobs` was verified cleanly
+    ///   (`Some(...)`) and the blob is neither snapshot-pinned nor actively leased.
+    pub fn delete_space(
+        &mut self,
+        input: DeleteSpaceInput,
+        snapshot_retained_blobs: Option<&HashSet<String>>,
+        active_lease_blobs: &HashSet<String>,
+    ) -> AppResult<DeleteSpaceResult> {
+        let clean_space = security::validate_non_empty(&input.space_id, 80, "spaceId")?;
+        let space_name: String = self
+            .conn
+            .prepare_cached("SELECT name FROM spaces WHERE id = ?1")?
+            .query_row(params![&clean_space], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| AppError::NotFound("space".into()))?;
+
+        let total_spaces: i64 = self
+            .conn
+            .prepare_cached("SELECT COUNT(*) FROM spaces")?
+            .query_row([], |r| r.get(0))?;
+        if total_spaces <= 1 {
+            return Err(AppError::Validation(
+                "最後のスペースは削除できません。削除するには別のスペースを作成してください。".into(),
+            ));
+        }
+
+        if input.confirm_name != space_name {
+            return Err(AppError::Validation(
+                "確認用のスペース名が一致しません。正確なスペース名を入力してください。".into(),
+            ));
+        }
+
+        let next_space_id: String = self
+            .conn
+            .prepare_cached(
+                "SELECT id FROM spaces WHERE id != ?1 ORDER BY created_at ASC LIMIT 1",
+            )?
+            .query_row(params![&clean_space], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| AppError::Validation("切り替え先のスペースが見つかりません。".into()))?;
+
+        let object_rows: Vec<(i64, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT rowid, id FROM objects WHERE space_id = ?1")?;
+            let rows = stmt.query_map(params![&clean_space], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let block_ids: Vec<String> = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT b.id FROM blocks b JOIN objects o ON o.id = b.object_id WHERE o.space_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![&clean_space], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let type_ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT id FROM object_types WHERE space_id = ?1")?;
+            let rows = stmt.query_map(params![&clean_space], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let tag_ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT id FROM tags WHERE space_id = ?1")?;
+            let rows = stmt.query_map(params![&clean_space], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let collection_ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT id FROM collections WHERE space_id = ?1")?;
+            let rows = stmt.query_map(params![&clean_space], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let template_ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT id FROM object_templates WHERE space_id = ?1")?;
+            let rows = stmt.query_map(params![&clean_space], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let query_ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT id FROM saved_queries WHERE space_id = ?1")?;
+            let rows = stmt.query_map(params![&clean_space], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let asset_ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT id FROM file_assets WHERE space_id = ?1")?;
+            let rows = stmt.query_map(params![&clean_space], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let blob_ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT blob_id FROM blobs WHERE space_id = ?1")?;
+            let rows = stmt.query_map(params![&clean_space], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        let removed_objects = object_rows.len() as i64;
+        let removed_file_assets = asset_ids.len() as i64;
+        let hlc = self.hlc.tick();
+        let now = now_iso();
+
+        let tx = self.conn.transaction()?;
+        for (rowid, _) in &object_rows {
+            delete_object_fts_by_rowid_conn(&tx, *rowid)?;
+        }
+        // Defensively scrub any stray FTS5 entries scoped to this space
+        tx.prepare_cached("DELETE FROM objects_fts_trigram WHERE space_id = ?1")?
+            .execute(params![&clean_space])?;
+        tx.prepare_cached("DELETE FROM objects_fts_unicode WHERE space_id = ?1")?
+            .execute(params![&clean_space])?;
+        tx.prepare_cached("DELETE FROM objects_fts_unigram WHERE space_id = ?1")?
+            .execute(params![&clean_space])?;
+
+        // Respect all `ON DELETE RESTRICT` foreign-key edges in deterministic order:
+        // 1. Break object_types <-> object_templates reference cycle
+        tx.prepare_cached(
+            "UPDATE object_types SET default_template_id = NULL WHERE space_id = ?1",
+        )?
+        .execute(params![&clean_space])?;
+
+        // 2. Remove objects & templates first so their `*_asset_refs` rows cascade away
+        //    (unlocking `file_assets` and `object_types` RESTRICT constraints)
+        tx.prepare_cached("DELETE FROM objects WHERE space_id = ?1")?
+            .execute(params![&clean_space])?;
+        tx.prepare_cached("DELETE FROM object_templates WHERE space_id = ?1")?
+            .execute(params![&clean_space])?;
+
+        // 3. Drop GC queue entries for assets in this space, then remove file_assets & blobs
+        tx.prepare_cached(
+            "DELETE FROM gc_candidates WHERE asset_id IN (SELECT id FROM file_assets WHERE space_id = ?1)",
+        )?
+        .execute(params![&clean_space])?;
+        tx.prepare_cached("DELETE FROM file_assets WHERE space_id = ?1")?
+            .execute(params![&clean_space])?;
+        tx.prepare_cached("DELETE FROM blobs WHERE space_id = ?1")?
+            .execute(params![&clean_space])?;
+
+        // 4. Remove remaining space-scoped records and the space row itself
+        tx.prepare_cached("DELETE FROM collections WHERE space_id = ?1")?
+            .execute(params![&clean_space])?;
+        tx.prepare_cached("DELETE FROM tags WHERE space_id = ?1")?
+            .execute(params![&clean_space])?;
+        tx.prepare_cached("DELETE FROM saved_queries WHERE space_id = ?1")?
+            .execute(params![&clean_space])?;
+        tx.prepare_cached("DELETE FROM object_types WHERE space_id = ?1")?
+            .execute(params![&clean_space])?;
+        tx.prepare_cached("DELETE FROM spaces WHERE id = ?1")?
+            .execute(params![&clean_space])?;
+
+        // 5. Reconcile persisted `activeSpaceId` and `workspaceSession` app settings
+        let persisted_active: Option<String> = tx
+            .prepare_cached("SELECT value_json FROM app_settings WHERE key = ?1")?
+            .query_row(params![APP_SETTING_ACTIVE_SPACE_ID], |r| r.get(0))
+            .optional()?;
+        if persisted_active
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .as_deref()
+            == Some(clean_space.as_str())
+        {
+            let encoded = serde_json::to_string(&json!(&next_space_id))?;
+            tx.prepare_cached(
+                "INSERT INTO app_settings (key, value_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            )?
+            .execute(params![APP_SETTING_ACTIVE_SPACE_ID, encoded, &now])?;
+        }
+
+        let persisted_session: Option<String> = tx
+            .prepare_cached("SELECT value_json FROM app_settings WHERE key = ?1")?
+            .query_row(params![APP_SETTING_WORKSPACE_SESSION], |r| r.get(0))
+            .optional()?;
+        if persisted_session
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| {
+                v.get("spaceId")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+            })
+            .as_deref()
+            == Some(clean_space.as_str())
+        {
+            tx.prepare_cached("DELETE FROM app_settings WHERE key = ?1")?
+                .execute(params![APP_SETTING_WORKSPACE_SESSION])?;
+        }
+
+        // 6. Record sync tombstones
+        for bid in &block_ids {
+            record_sync_change_conn(&tx, "block", bid, Some(&clean_space), ChangeOp::Delete, &hlc)?;
+        }
+        for (_, oid) in &object_rows {
+            record_sync_change_conn(
+                &tx,
+                "object",
+                oid,
+                Some(&clean_space),
+                ChangeOp::Delete,
+                &hlc,
+            )?;
+        }
+        for tid in &template_ids {
+            record_sync_change_conn(
+                &tx,
+                "object_template",
+                tid,
+                Some(&clean_space),
+                ChangeOp::Delete,
+                &hlc,
+            )?;
+        }
+        for qid in &query_ids {
+            record_sync_change_conn(
+                &tx,
+                "saved_query",
+                qid,
+                Some(&clean_space),
+                ChangeOp::Delete,
+                &hlc,
+            )?;
+        }
+        for cid in &collection_ids {
+            record_sync_change_conn(
+                &tx,
+                "collection",
+                cid,
+                Some(&clean_space),
+                ChangeOp::Delete,
+                &hlc,
+            )?;
+        }
+        for tag_id in &tag_ids {
+            record_sync_change_conn(
+                &tx,
+                "tag",
+                tag_id,
+                Some(&clean_space),
+                ChangeOp::Delete,
+                &hlc,
+            )?;
+        }
+        for ot_id in &type_ids {
+            record_sync_change_conn(
+                &tx,
+                "object_type",
+                ot_id,
+                Some(&clean_space),
+                ChangeOp::Delete,
+                &hlc,
+            )?;
+        }
+        for aid in &asset_ids {
+            record_sync_change_conn(
+                &tx,
+                "file_asset",
+                aid,
+                Some(&clean_space),
+                ChangeOp::Delete,
+                &hlc,
+            )?;
+        }
+        for bid in &blob_ids {
+            record_sync_change_conn(&tx, "blob", bid, None, ChangeOp::Delete, &hlc)?;
+        }
+        record_sync_change_conn(
+            &tx,
+            "space",
+            &clean_space,
+            Some(&clean_space),
+            ChangeOp::Delete,
+            &hlc,
+        )?;
+        compact_unpaired_tombstones_conn(&tx, 5000)?;
+        tx.commit()?;
+
+        // 7. Reclaim physical `.gblob` files ONLY when snapshot retention was cleanly verified
+        //    and the blob is neither snapshot-pinned nor actively leased.
+        let mut reclaimed_blobs = 0usize;
+        if let Some(retained) = snapshot_retained_blobs {
+            for bid in &blob_ids {
+                if !retained.contains(bid) && !active_lease_blobs.contains(bid)
+                    && blob_store::remove_gblob_file(&self.vault_dir, bid).is_ok()
+                {
+                    reclaimed_blobs += 1;
+                }
+            }
+        }
+
+        Ok(DeleteSpaceResult {
+            deleted_space_id: clean_space,
+            next_space_id,
+            removed_objects,
+            removed_file_assets,
+            reclaimed_blobs,
         })
     }
 

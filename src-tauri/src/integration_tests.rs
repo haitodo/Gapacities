@@ -4799,3 +4799,474 @@ fn preview_object_draft_is_read_only_and_resolves_templates() {
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn delete_space_enforces_guards_cleans_data_fts_settings_and_respects_snapshots() {
+    let dir = temp_vault("delete_space_full");
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+    let vmk = rt.crypto.vmk().unwrap().clone();
+    let dek = rt.crypto.dek().copied();
+    let empty_leases: HashSet<String> = HashSet::new();
+
+    let boot1 = rt.db().unwrap().get_bootstrap(None, dek.as_ref()).unwrap();
+    let space1_id = boot1.active_space.id.clone();
+    let space1_name = boot1.active_space.name.clone();
+    let space1_page_type = boot1
+        .object_types
+        .iter()
+        .find(|ot| ot.slug == "page")
+        .unwrap()
+        .id
+        .clone();
+
+    // 1. Last remaining space MUST NOT be deletable even when confirm_name matches!
+    let sum1 = rt
+        .db()
+        .unwrap()
+        .get_space_deletion_summary(&space1_id)
+        .unwrap();
+    assert_eq!(sum1.total_spaces, 1);
+    assert!(!sum1.can_delete);
+    let last_err = rt.db_mut().unwrap().delete_space(
+        DeleteSpaceInput {
+            space_id: space1_id.clone(),
+            confirm_name: space1_name.clone(),
+        },
+        Some(&HashSet::new()),
+        &empty_leases,
+    );
+    assert!(
+        matches!(last_err, Err(AppError::Validation(_))),
+        "Deleting the last remaining space must be rejected"
+    );
+
+    // Seed an object & attachment in space1 that MUST survive deleting other spaces
+    let s1_asset = rt
+        .db_mut()
+        .unwrap()
+        .store_bytes_as_file_asset(
+            &space1_id,
+            false,
+            "keep-me.txt",
+            b"Space 1 survivor payload",
+            OriginZone::LocalUntrusted,
+        )
+        .unwrap();
+    let s1_blob_id: String = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row(
+            "SELECT blob_id FROM file_assets WHERE id = ?1",
+            [&s1_asset.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let s1_blob_path = blob_store::gblob_path(&dir, &s1_blob_id).unwrap();
+    let _s1_note = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id: space1_id.clone(),
+                type_id: space1_page_type,
+                title: "SpaceOneSurvivorAlpha".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: None,
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: Some(vec![BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "attachment".into(),
+                    content: "Keep this intact".into(),
+                    props: json!({ "assetId": s1_asset.id }),
+                }]),
+            },
+            dek.as_ref(),
+        )
+        .unwrap();
+
+    // 2. Create space2 with rich dependent records (custom type, template + default_template_id,
+    //    active object + attachment + revision, trashed object, tag, collection, saved query)
+    let space2 = rt
+        .db_mut()
+        .unwrap()
+        .create_space(CreateSpaceInput {
+            name: "Project Alpha".into(),
+            icon: "folder".into(),
+            color: "#10B981".into(),
+            description: "Temporary space to be deleted".into(),
+        })
+        .unwrap();
+    let s2_types = rt.db().unwrap().list_object_types(&space2.id).unwrap();
+    let s2_seeded_custom_count = s2_types.iter().filter(|ot| !ot.is_builtin).count() as i64;
+    let s2_page_type = s2_types.iter().find(|ot| ot.slug == "page").unwrap().id.clone();
+
+    let s2_custom_type = rt
+        .db_mut()
+        .unwrap()
+        .upsert_object_type(UpsertObjectTypeInput {
+            id: None,
+            space_id: space2.id.clone(),
+            name: "Project".into(),
+            plural_name: "Projects".into(),
+            description: String::new(),
+            icon: "layers".into(),
+            color: "#2563EB".into(),
+            layout: "standard".into(),
+            properties_schema: vec![],
+            ui_config: None,
+            default_template_id: None,
+        })
+        .unwrap();
+    let s2_tag = rt
+        .db_mut()
+        .unwrap()
+        .create_tag(CreateTagInput {
+            space_id: space2.id.clone(),
+            name: "alpha-tag".into(),
+            color: "#6366F1".into(),
+            description: String::new(),
+            pinned: None,
+        })
+        .unwrap();
+    let s2_col = rt
+        .db_mut()
+        .unwrap()
+        .create_collection(CreateCollectionInput {
+            space_id: space2.id.clone(),
+            type_id: Some(s2_custom_type.id.clone()),
+            name: "Alpha Collection".into(),
+            description: String::new(),
+            icon: "layers".into(),
+            color: "#0EA5E9".into(),
+        })
+        .unwrap();
+    let s2_asset = rt
+        .db_mut()
+        .unwrap()
+        .store_bytes_as_file_asset(
+            &space2.id,
+            false,
+            "doomed.txt",
+            b"Space 2 attachment payload to reclaim",
+            OriginZone::LocalUntrusted,
+        )
+        .unwrap();
+    let s2_blob_id: String = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row(
+            "SELECT blob_id FROM file_assets WHERE id = ?1",
+            [&s2_asset.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let s2_blob_path = blob_store::gblob_path(&dir, &s2_blob_id).unwrap();
+    assert!(s2_blob_path.is_file());
+
+    let s2_tpl = rt
+        .db_mut()
+        .unwrap()
+        .upsert_template(UpsertTemplateInput {
+            id: None,
+            space_id: space2.id.clone(),
+            type_id: s2_custom_type.id.clone(),
+            name: "Alpha Template".into(),
+            description: String::new(),
+            icon: "file-text".into(),
+            default_title: "Untitled Alpha".into(),
+            subtitle: String::new(),
+            cover_color: None,
+            cover_media_id: Some(Some(s2_asset.id.clone())),
+            wide_mode: Some(false),
+            properties: json!({}),
+            tag_ids: Some(vec![s2_tag.id.clone()]),
+            collection_ids: Some(vec![s2_col.id.clone()]),
+            blocks: vec![],
+            sort_order: None,
+            set_as_default: Some(true),
+        })
+        .unwrap();
+    rt.db_mut()
+        .unwrap()
+        .set_default_template(&space2.id, &s2_custom_type.id, Some(&s2_tpl.id))
+        .unwrap();
+
+    let s2_obj = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id: space2.id.clone(),
+                type_id: s2_custom_type.id.clone(),
+                title: "DoomedSpaceTwoObjectZeta".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: Some(s2_asset.id.clone()),
+                daily_date: None,
+                properties: None,
+                tag_ids: Some(vec![s2_tag.id.clone()]),
+                collection_ids: Some(vec![s2_col.id.clone()]),
+                initial_blocks: Some(vec![BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "attachment".into(),
+                    content: "SpaceTwoUniqueBodyToken".into(),
+                    props: json!({ "assetId": s2_asset.id }),
+                }]),
+            },
+            dek.as_ref(),
+        )
+        .unwrap();
+    // Create a second revision to populate `object_revisions` + `revision_asset_refs`
+    rt.db_mut()
+        .unwrap()
+        .save_object_blocks(
+            &s2_obj.object.id,
+            vec![BlockInput {
+                id: None,
+                sort_key: None,
+                block_type: "paragraph".into(),
+                content: "Updated body after revision".into(),
+                props: json!({}),
+            }],
+            None,
+            dek.as_ref(),
+        )
+        .unwrap();
+    // Create a trashed object too
+    let s2_trash = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id: space2.id.clone(),
+                type_id: s2_page_type,
+                title: "Trashed Item".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: None,
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: None,
+            },
+            dek.as_ref(),
+        )
+        .unwrap();
+    rt.db_mut()
+        .unwrap()
+        .soft_delete_object(&s2_trash.object.id)
+        .unwrap();
+
+    // Summary reflects exact counts
+    let sum2 = rt
+        .db()
+        .unwrap()
+        .get_space_deletion_summary(&space2.id)
+        .unwrap();
+    assert!(sum2.can_delete);
+    assert_eq!(sum2.total_spaces, 2);
+    assert_eq!(sum2.space_name, "Project Alpha");
+    assert_eq!(sum2.object_count, 1);
+    assert_eq!(sum2.trash_count, 1);
+    assert_eq!(sum2.custom_type_count, s2_seeded_custom_count + 1);
+    assert_eq!(sum2.tag_count, 1);
+    assert_eq!(sum2.collection_count, 1);
+    assert_eq!(sum2.template_count, 1);
+    assert_eq!(sum2.file_asset_count, 1);
+    assert!(sum2.blob_disk_bytes > 0);
+
+    // 3. Confirmation name MUST match strictly (case-sensitive, no extra whitespace)
+    for bad_confirm in ["", "project alpha", " Project Alpha ", "Project"] {
+        let err = rt.db_mut().unwrap().delete_space(
+            DeleteSpaceInput {
+                space_id: space2.id.clone(),
+                confirm_name: bad_confirm.into(),
+            },
+            Some(&HashSet::new()),
+            &empty_leases,
+        );
+        assert!(
+            matches!(err, Err(AppError::Validation(_))),
+            "Mismatched confirm_name '{bad_confirm}' must be rejected"
+        );
+    }
+
+    // Persist space2 as activeSpaceId + workspaceSession to verify cleanup on delete
+    rt.db()
+        .unwrap()
+        .set_app_setting("activeSpaceId", json!(space2.id))
+        .unwrap();
+    rt.db()
+        .unwrap()
+        .set_app_setting(
+            "workspaceSession",
+            json!({ "spaceId": space2.id, "activeTabId": "t1", "sidebarOpen": true, "tabs": [] }),
+        )
+        .unwrap();
+
+    // 4. Execute valid deletion of space2 (not pinned by any snapshot -> .gblob reclaimed immediately)
+    let retained_none =
+        backup::collect_snapshot_retained_blobs(&dir, rt.active_gen.as_deref(), &vmk).unwrap();
+    let del_res = rt
+        .db_mut()
+        .unwrap()
+        .delete_space(
+            DeleteSpaceInput {
+                space_id: space2.id.clone(),
+                confirm_name: "Project Alpha".into(),
+            },
+            Some(&retained_none),
+            &empty_leases,
+        )
+        .unwrap();
+    assert_eq!(del_res.deleted_space_id, space2.id);
+    assert_eq!(del_res.next_space_id, space1_id);
+    assert_eq!(del_res.removed_objects, 2);
+    assert_eq!(del_res.removed_file_assets, 1);
+    assert_eq!(del_res.reclaimed_blobs, 1);
+    assert!(!s2_blob_path.exists(), "Unpinned space2 .gblob must be deleted on disk");
+    assert!(s1_blob_path.is_file(), "Space1 .gblob must remain intact");
+
+    // Verify FTS5 tables have zero lingering rows for deleted space2
+    for fts_tbl in ["objects_fts_trigram", "objects_fts_unicode", "objects_fts_unigram"] {
+        let cnt: i64 = rt
+            .db()
+            .unwrap()
+            .conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {fts_tbl} WHERE space_id = ?1"),
+                [&space2.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 0, "{fts_tbl} must have 0 rows for deleted space");
+    }
+
+    // Verify persisted activeSpaceId switched to space1 and stale workspaceSession was cleared
+    let boot_after = rt.db().unwrap().get_bootstrap(None, dek.as_ref()).unwrap();
+    assert_eq!(boot_after.active_space.id, space1_id);
+    assert_eq!(boot_after.spaces.len(), 1);
+    assert_eq!(
+        boot_after
+            .app_settings
+            .get("activeSpaceId")
+            .and_then(|v| v.as_str()),
+        Some(space1_id.as_str())
+    );
+    assert!(!boot_after.app_settings.contains_key("workspaceSession"));
+
+    // Verify space1 search & vault health (PRAGMA integrity_check + foreign_key_check)
+    let s1_hits = rt
+        .db()
+        .unwrap()
+        .search_objects(&space1_id, "SpaceOneSurvivorAlpha", 10, dek.as_ref())
+        .unwrap();
+    assert_eq!(s1_hits.len(), 1);
+    let health = backup::verify_vault_health(rt.db().unwrap(), Some(&vmk)).unwrap();
+    assert!(health.integrity_ok);
+    assert!(health.foreign_keys_ok);
+
+    // 5. Snapshot retention guard: blobs pinned by an older local snapshot MUST survive space deletion
+    //    and be reclaimed only after inactive snapshots are purged!
+    let space3 = rt
+        .db_mut()
+        .unwrap()
+        .create_space(CreateSpaceInput {
+            name: "Snapshot Guard Space".into(),
+            icon: "shield".into(),
+            color: "#F59E0B".into(),
+            description: String::new(),
+        })
+        .unwrap();
+    let s3_asset = rt
+        .db_mut()
+        .unwrap()
+        .store_bytes_as_file_asset(
+            &space3.id,
+            false,
+            "snap-protected.txt",
+            b"Blob pinned by local snapshot across space deletion",
+            OriginZone::LocalUntrusted,
+        )
+        .unwrap();
+    let s3_blob_id: String = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row(
+            "SELECT blob_id FROM file_assets WHERE id = ?1",
+            [&s3_asset.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let s3_blob_path = blob_store::gblob_path(&dir, &s3_blob_id).unwrap();
+    assert!(s3_blob_path.is_file());
+
+    let subkeys = rt.current_subkeys().unwrap();
+    let _snap = backup::create_atomic_snapshot(
+        rt.db().unwrap(),
+        &vmk,
+        Some(&subkeys),
+        "before_space3_delete",
+    )
+    .unwrap();
+
+    let retained_with_snap =
+        backup::collect_snapshot_retained_blobs(&dir, rt.active_gen.as_deref(), &vmk).unwrap();
+    assert!(retained_with_snap.contains(&s3_blob_id));
+
+    let del_s3 = rt
+        .db_mut()
+        .unwrap()
+        .delete_space(
+            DeleteSpaceInput {
+                space_id: space3.id.clone(),
+                confirm_name: "Snapshot Guard Space".into(),
+            },
+            Some(&retained_with_snap),
+            &empty_leases,
+        )
+        .unwrap();
+    assert_eq!(
+        del_s3.reclaimed_blobs, 0,
+        "Snapshot-pinned blob must NOT be unlinked during space deletion"
+    );
+    assert!(
+        s3_blob_path.is_file(),
+        "Snapshot-pinned .gblob must remain on disk while snapshot exists"
+    );
+
+    // Purge inactive snapshots -> explicit orphan sweep reclaims space3's .gblob while keeping space1's!
+    backup::purge_all_inactive_snapshots(&dir, rt.active_gen.as_deref()).unwrap();
+    let retained_empty =
+        backup::collect_snapshot_retained_blobs(&dir, rt.active_gen.as_deref(), &vmk).unwrap();
+    let orphan_reclaimed = rt
+        .db()
+        .unwrap()
+        .reclaim_orphaned_gblob_files(&retained_empty, &empty_leases)
+        .unwrap();
+    assert_eq!(orphan_reclaimed, 1);
+    assert!(
+        !s3_blob_path.exists(),
+        "Deleted space's .gblob must be reclaimed once snapshots are purged"
+    );
+    assert!(
+        s1_blob_path.is_file(),
+        "Active space1 .gblob must remain untouched after orphan sweep"
+    );
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}

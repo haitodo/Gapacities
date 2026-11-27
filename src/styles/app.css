@@ -854,6 +854,17 @@ body.is-dragging-sidebar-types * {
   color: #ffffff;
 }
 
+.btn-danger-solid {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #ffffff;
+  box-shadow: var(--shadow-xs);
+}
+.btn-danger-solid:hover:not(:disabled) {
+  filter: brightness(0.92);
+  color: #ffffff;
+}
+
 .btn-sm {
   height: var(--el-h-sm);
   padding: 0 10px;
@@ -4325,6 +4336,177 @@ li.ProseMirror-selectednode:after {
 }
 .settings-row:last-child {
   border-bottom: none;
+}
+
+/* GitHub-style Danger Zone & Space Deletion Confirmation Modal */
+.danger-zone-section {
+  margin-top: 30px;
+  padding-top: 22px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.danger-zone-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--danger);
+  margin-bottom: 10px;
+}
+
+.danger-zone-card {
+  border: 1px solid color-mix(in srgb, var(--danger) 42%, var(--border-base));
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--danger-soft) 32%, var(--bg-front));
+  overflow: hidden;
+}
+
+.danger-zone-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 15px 16px;
+}
+
+.danger-zone-note {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--danger);
+  line-height: 1.45;
+}
+
+.delete-space-backdrop {
+  z-index: 120;
+  align-items: center;
+  padding-top: 0;
+}
+
+.delete-space-modal {
+  width: 490px;
+}
+
+.delete-space-modal-header {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.delete-space-step-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--bg-el-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.delete-space-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 18px;
+  background: var(--bg-el-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.delete-space-identity-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.delete-space-modal-body {
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.delete-space-summary-box {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-base);
+  background: var(--bg-base);
+}
+
+.delete-space-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.delete-space-stat-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 550;
+  background: var(--bg-el);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+}
+
+.delete-space-warning-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border-base));
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1.5;
+}
+
+.delete-space-target-name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.delete-space-target-chip {
+  display: inline-block;
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 650;
+  background: var(--bg-el);
+  border: 1px solid var(--border-base);
+  color: var(--text-primary);
+  word-break: break-all;
+}
+
+.delete-space-confirm-input.is-mismatch:focus {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--danger) 20%, transparent);
+}
+
+.delete-space-confirm-input.is-matched {
+  border-color: var(--success);
+}
+
+.delete-space-modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 /* Visual Theme Preview Cards (Exact Capacities "Abc" 4-Theme Selector!) */

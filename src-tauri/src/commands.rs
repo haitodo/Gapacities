@@ -251,24 +251,24 @@ impl Drop for IngestCounterGuard {
 }
 
 /// Tracks active background Weblink metadata enrichment jobs so users can cancel them
-/// and vault-lock / snapshot-restore events abort them immediately.
+/// and vault-lock / snapshot-restore / space-delete events abort them immediately.
 #[derive(Default)]
 pub struct WeblinkEnrichJobs {
-    inner: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    inner: Mutex<HashMap<String, (String, Arc<AtomicBool>)>>,
 }
 
 impl WeblinkEnrichJobs {
-    pub fn register(&self, job_id: &str) -> Arc<AtomicBool> {
+    pub fn register(&self, job_id: &str, space_id: &str) -> Arc<AtomicBool> {
         let flag = Arc::new(AtomicBool::new(false));
         if let Ok(mut g) = self.inner.lock() {
-            g.insert(job_id.to_string(), Arc::clone(&flag));
+            g.insert(job_id.to_string(), (space_id.to_string(), Arc::clone(&flag)));
         }
         flag
     }
 
     pub fn cancel(&self, job_id: &str) -> bool {
         if let Ok(g) = self.inner.lock()
-            && let Some(flag) = g.get(job_id)
+            && let Some((_, flag)) = g.get(job_id)
         {
             flag.store(true, Ordering::SeqCst);
             return true;
@@ -276,9 +276,22 @@ impl WeblinkEnrichJobs {
         false
     }
 
+    pub fn cancel_for_space(&self, space_id: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.retain(|_, (sid, flag)| {
+                if sid == space_id {
+                    flag.store(true, Ordering::SeqCst);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
     pub fn cancel_all(&self) {
         if let Ok(mut g) = self.inner.lock() {
-            for flag in g.values() {
+            for (_, flag) in g.values() {
                 flag.store(true, Ordering::SeqCst);
             }
             g.clear();
@@ -1734,6 +1747,39 @@ pub async fn update_space(
     run_blocking(&state, move |rt| rt.db_mut()?.update_space(input)).await
 }
 
+#[tauri::command]
+pub async fn get_space_deletion_summary(
+    state: State<'_, AppState>,
+    space_id: String,
+) -> AppResult<SpaceDeletionSummary> {
+    run_read_query(&state, move |db, _, _, _| {
+        db.get_space_deletion_summary(&space_id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_space(
+    state: State<'_, AppState>,
+    input: DeleteSpaceInput,
+) -> AppResult<DeleteSpaceResult> {
+    let leases = Arc::clone(&state.blob_leases);
+    let enrich_jobs = Arc::clone(&state.weblink_enrich_jobs);
+    run_blocking(&state, move |rt| {
+        let target_space_id = input.space_id.trim().to_string();
+        enrich_jobs.cancel_for_space(&target_space_id);
+        let vmk = rt.crypto.vmk().cloned();
+        let active_gen = rt.active_gen.clone();
+        let retained = vmk.as_ref().and_then(|v| {
+            backup::collect_snapshot_retained_blobs(&rt.vault_dir, active_gen.as_deref(), v).ok()
+        });
+        let active_leased = leases.active_set();
+        rt.db_mut()?
+            .delete_space(input, retained.as_ref(), &active_leased)
+    })
+    .await
+}
+
 // ---------- Object Types ----------
 
 #[tauri::command]
@@ -3091,7 +3137,7 @@ fn launch_weblink_enrichment_job(
 
     let total = targets.len();
     let job_id = crate::db::new_id();
-    let cancel_flag = state.weblink_enrich_jobs.register(&job_id);
+    let cancel_flag = state.weblink_enrich_jobs.register(&job_id, &space_id);
     let inner = Arc::clone(&state.inner);
     let sanitizer_pool = Arc::clone(&state.sanitizer_pool);
     let jobs_registry = Arc::clone(&state.weblink_enrich_jobs);
@@ -3523,6 +3569,9 @@ pub async fn purge_old_snapshots_and_gc(
                AND NOT EXISTS (SELECT 1 FROM template_asset_refs tr WHERE tr.asset_id = a.id);",
         )?;
         let _ = rt.db_mut()?.run_gc_sweep(&retained, &active_leased)?;
+        let _ = rt
+            .db()?
+            .reclaim_orphaned_gblob_files(&retained, &active_leased)?;
         let db = rt.db()?;
         backup::verify_vault_health(db, Some(&vmk))
     })

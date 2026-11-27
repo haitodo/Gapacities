@@ -1730,4 +1730,57 @@ impl Database {
 
         Ok(reclaimed)
     }
+
+    /// Explicit maintenance sweep for physical `.gblob` files on disk that are no longer tracked
+    /// in the active DB's `blobs` table (e.g. blobs from a deleted space that were previously pinned
+    /// by older local snapshots until those snapshots were purged).
+    /// Must only be invoked while holding exclusive vault write access and with verified
+    /// `snapshot_retained_blobs`.
+    pub fn reclaim_orphaned_gblob_files(
+        &self,
+        snapshot_retained_blobs: &HashSet<String>,
+        active_lease_blobs: &HashSet<String>,
+    ) -> AppResult<usize> {
+        let blobs_root = self.vault_dir.join(blob_store::BLOBS_DIR_NAME);
+        if !blobs_root.is_dir() {
+            return Ok(0);
+        }
+        let db_blobs: HashSet<String> = {
+            let mut stmt = self.conn.prepare_cached("SELECT blob_id FROM blobs")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<HashSet<_>>>()?
+        };
+
+        let mut reclaimed = 0usize;
+        for shard in std::fs::read_dir(&blobs_root)?.flatten() {
+            let shard_path = shard.path();
+            if !shard_path.is_dir() {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(&shard_path) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let Some(fname) = file.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let Some(bid) = fname.strip_suffix(".gblob") else {
+                    continue;
+                };
+                if crate::vault_crypto::parse_hex_id_128(bid).is_err() {
+                    continue;
+                }
+                if db_blobs.contains(bid)
+                    || snapshot_retained_blobs.contains(bid)
+                    || active_lease_blobs.contains(bid)
+                {
+                    continue;
+                }
+                if blob_store::remove_gblob_file(&self.vault_dir, bid).is_ok() {
+                    reclaimed += 1;
+                }
+            }
+        }
+        Ok(reclaimed)
+    }
 }
