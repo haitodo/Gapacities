@@ -83,6 +83,10 @@
   /* Selection & External Links */
   --selection-bg: #4494f742;
   --selection-border: oklch(0.6129 0.1750 259.87);
+  --focus-border: oklch(0.6200 0.0060 285.84);
+  --focus-ring: 0 0 0 2px oklch(0.2191 0.0058 285.84 / 0.065);
+  --cell-active-bg: oklch(0.9860 0.0020 67.00);
+  --cell-active-border: oklch(0.7161 0.0060 30.59);
   --external-link: oklch(0.5300 0.1820 262.97);
   --accent: oklch(0.5300 0.1820 262.97);
   --accent-hover: oklch(0.4732 0.1411 266.08);
@@ -174,6 +178,8 @@
   --border-base: oklch(0.8919 0.0017 67.10);
   --border-front: oklch(0.8774 0.0025 47.74);
   --border-subtle: oklch(0.9041 0.0017 67.09);
+  --cell-active-bg: oklch(0.9680 0.0018 67.02);
+  --cell-active-border: oklch(0.6900 0.0055 30.60);
 }
 
 /* ==================== DARK DIMMED (EXACT LIVE CAPACITIES DEFAULT DARK!) ==================== */
@@ -235,6 +241,10 @@
 
   --selection-bg: #5090dd3a;
   --selection-border: oklch(0.7137 0.1435 254.63);
+  --focus-border: oklch(0.5550 0.0050 285.90);
+  --focus-ring: 0 0 0 2px oklch(0.9163 0.0017 67.07 / 0.085);
+  --cell-active-bg: oklch(0.3020 0.0065 285.92);
+  --cell-active-border: oklch(0.5197 0.0041 39.02);
   --external-link: oklch(0.7535 0.1391 232.68);
   --accent: oklch(0.7137 0.1435 254.63);
   --accent-hover: oklch(0.8091 0.0957 251.83);
@@ -321,6 +331,8 @@
   --text-primary: oklch(0.9556 0.0016 67.03);
   --text-secondary: oklch(0.8256 0.0036 38.69);
   --text-muted: oklch(0.6441 0.0061 30.65);
+  --cell-active-bg: oklch(0.2460 0.0058 285.90);
+  --cell-active-border: oklch(0.4750 0.0045 285.95);
 }
 
 /* ==================== UI FONT PRESETS (MODERN / UD) ==================== */

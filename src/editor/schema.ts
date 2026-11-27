@@ -5,6 +5,7 @@ export type BlockWidthMode = "standard" | "wide" | "full";
 export type CalloutTone = "info" | "tip" | "warning" | "note";
 export type EmbedDisplayMode = "inline" | "small_card" | "wide_card" | "embed";
 export type TableColumnAlign = "left" | "center" | "right";
+export type TableFitMode = "auto" | "full";
 
 export const NON_TEXT_BLOCK_TYPES: ReadonlySet<BlockType> = new Set([
   "image",
@@ -92,6 +93,28 @@ export function normalizeTableRows(value: unknown, colCount: number): string[][]
     }
     return normalized;
   });
+}
+
+export const MIN_TABLE_COL_WIDTH = 80;
+export const MAX_TABLE_COL_WIDTH = 640;
+
+export function normalizeTableColWidths(value: unknown, colCount: number): number[] {
+  if (!Array.isArray(value) || value.length !== colCount || colCount <= 0) {
+    return [];
+  }
+  const out: number[] = [];
+  for (let i = 0; i < colCount; i++) {
+    const n = Number(value[i]);
+    if (!Number.isFinite(n) || n <= 0) {
+      return [];
+    }
+    out.push(Math.max(MIN_TABLE_COL_WIDTH, Math.min(MAX_TABLE_COL_WIDTH, Math.round(n))));
+  }
+  return out;
+}
+
+export function normalizeTableFitMode(value: unknown): TableFitMode {
+  return value === "full" ? "full" : "auto";
 }
 
 export function normalizeCalloutTone(value: unknown): CalloutTone {
@@ -618,6 +641,8 @@ const nodes: Record<string, NodeSpec> = {
       headers: { default: ["Column 1", "Column 2"] },
       alignments: { default: ["left", "left"] },
       rows: { default: [["", ""]] },
+      colWidths: { default: [] },
+      fitMode: { default: "auto" },
       indent: { default: 0 },
       width: { default: "standard" },
     },

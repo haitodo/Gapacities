@@ -12,7 +12,7 @@ import { createPortal } from "react-dom";
 import { gapCursor } from "prosemirror-gapcursor";
 import "prosemirror-gapcursor/style/gapcursor.css";
 import { history, redo, undo } from "prosemirror-history";
-import { Fragment, Slice } from "prosemirror-model";
+import { Fragment, Slice, type Node as PMNode } from "prosemirror-model";
 import { EditorState, TextSelection, type Transaction } from "prosemirror-state";
 import { EditorView } from "prosemirror-view";
 import "prosemirror-view/style/prosemirror.css";
@@ -146,9 +146,13 @@ import {
   normalizeEmbedDisplay,
   normalizeIndent,
   normalizeTableAlignments,
+  normalizeTableColWidths,
+  normalizeTableFitMode,
   normalizeTableHeaders,
   normalizeTableRows,
   sanitizeLinkHref,
+  type TableColumnAlign,
+  type TableFitMode,
 } from "../editor/schema";
 import {
   blocksDifferFromDoc,
@@ -599,6 +603,63 @@ const EmbeddedObjectCard: React.FC<{
   );
 });
 
+const TablePortalBridge: React.FC<{
+  node: PMNode;
+  getPos: () => number | undefined;
+  tags: Tag[];
+  readOnly: boolean;
+  onOpenObject: (objectId: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => void;
+  onCommitTable: (
+    getPos: () => number | undefined,
+    next: {
+      headers: string[];
+      alignments: TableColumnAlign[];
+      rows: string[][];
+      colWidths: number[];
+      fitMode: TableFitMode;
+    },
+  ) => void;
+  registerFlusher: (fn: () => void) => () => void;
+}> = React.memo(({ node, getPos, tags, readOnly, onOpenObject, onCommitTable, registerFlusher }) => {
+  const tableProps = useMemo(() => {
+    const headers = normalizeTableHeaders(node.attrs.headers);
+    const alignments = normalizeTableAlignments(node.attrs.alignments, headers.length);
+    const rows = normalizeTableRows(node.attrs.rows, headers.length);
+    const colWidths = normalizeTableColWidths(node.attrs.colWidths, headers.length);
+    const fitMode = normalizeTableFitMode(node.attrs.fitMode);
+    return { headers, alignments, rows, colWidths, fitMode };
+  }, [node]);
+
+  const handleChange = useCallback(
+    (next: {
+      headers: string[];
+      alignments: TableColumnAlign[];
+      rows: string[][];
+      colWidths: number[];
+      fitMode: TableFitMode;
+    }) => {
+      onCommitTable(getPos, next);
+    },
+    [getPos, onCommitTable],
+  );
+
+  return (
+    <TableBlockCard
+      headers={tableProps.headers}
+      alignments={tableProps.alignments}
+      rows={tableProps.rows}
+      colWidths={tableProps.colWidths}
+      fitMode={tableProps.fitMode}
+      tags={tags}
+      readOnly={readOnly}
+      onOpenObject={onOpenObject}
+      onChange={handleChange}
+      registerFlusher={registerFlusher}
+    />
+  );
+});
+TablePortalBridge.displayName = "TablePortalBridge";
+
 const MARKDOWN_PASTE_HINT_RE =
   /(^#{1,6}\s|^[-*+]\s|^\d+\.\s|^\[[ xX]\]\s|^>\s|^```|^\|.+\|$|\*\*[^*\n]+\*\*|~~[^~\n]+~~|==[^=\n]+==|`[^`\n]+`|@\[\[[^|\]]+\|[^\]]+\]\]|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/m;
 
@@ -734,6 +795,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     const saveTimerRef = useRef<number | null>(null);
     const inFlightSaveRef = useRef<Promise<void>>(Promise.resolve());
     const ownSavedRevisionsRef = useRef<Set<number>>(new Set());
+    const tableFlushersRef = useRef<Set<() => void>>(new Set());
     const editorInstanceKeyRef = useRef<string>(`blk_ed_${Math.random().toString(36).slice(2, 8)}`);
 
     // Live prop refs for stable ProseMirror callbacks
@@ -919,7 +981,51 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       [],
     );
 
+    const registerTableFlusher = useCallback((fn: () => void) => {
+      tableFlushersRef.current.add(fn);
+      return () => {
+        tableFlushersRef.current.delete(fn);
+      };
+    }, []);
+
+    const handleCommitTable = useCallback(
+      (
+        getPos: () => number | undefined,
+        next: {
+          headers: string[];
+          alignments: TableColumnAlign[];
+          rows: string[][];
+          colWidths: number[];
+          fitMode: TableFitMode;
+        },
+      ) => {
+        const view = viewRef.current;
+        const pos = getPos();
+        if (!view || pos === undefined) return;
+        const cur = view.state.doc.nodeAt(pos);
+        if (!cur || cur.type.name !== "table") return;
+        view.dispatch(
+          view.state.tr.setNodeMarkup(pos, undefined, {
+            ...cur.attrs,
+            headers: next.headers,
+            alignments: next.alignments,
+            rows: next.rows,
+            colWidths: next.colWidths,
+            fitMode: next.fitMode,
+          }),
+        );
+      },
+      [],
+    );
+
     const flushPending = useCallback(async (): Promise<void> => {
+      for (const flusher of tableFlushersRef.current) {
+        try {
+          flusher();
+        } catch {
+          // ignore unmounted table flusher
+        }
+      }
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -3377,34 +3483,17 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           ),
         );
       } else if (entry.kind === "table") {
-        const tblHeaders = normalizeTableHeaders(entry.node.attrs.headers);
-        const tblAligns = normalizeTableAlignments(entry.node.attrs.alignments, tblHeaders.length);
-        const tblRows = normalizeTableRows(entry.node.attrs.rows, tblHeaders.length);
         portalElements.push(
           createPortal(
-            <TableBlockCard
+            <TablePortalBridge
               key={entry.key}
-              headers={tblHeaders}
-              alignments={tblAligns}
-              rows={tblRows}
+              node={entry.node}
+              getPos={entry.getPos}
               tags={tags}
               readOnly={readOnly}
               onOpenObject={onOpenObject}
-              onChange={(next) => {
-                const view = viewRef.current;
-                const pos = entry.getPos();
-                if (!view || pos === undefined) return;
-                const cur = view.state.doc.nodeAt(pos);
-                if (!cur || cur.type.name !== "table") return;
-                view.dispatch(
-                  view.state.tr.setNodeMarkup(pos, undefined, {
-                    ...cur.attrs,
-                    headers: next.headers,
-                    alignments: next.alignments,
-                    rows: next.rows,
-                  }),
-                );
-              }}
+              onCommitTable={handleCommitTable}
+              registerFlusher={registerTableFlusher}
             />,
             entry.container,
             entry.key,

@@ -8,6 +8,8 @@ import {
   normalizeEmbedDisplay,
   normalizeIndent,
   normalizeTableAlignments,
+  normalizeTableColWidths,
+  normalizeTableFitMode,
   normalizeTableHeaders,
   normalizeTableRows,
   normalizeWidthMode,
@@ -465,8 +467,9 @@ export function parseMarkdownTableLines(lines: readonly string[]): {
   const colCount = Math.max(1, rawHeaders.length, delimCells.length);
   const headers: string[] = [];
   const alignments: TableColumnAlign[] = [];
+  const unescapeBr = (cell: string): string => cell.replace(/<br\s*\/?>/gi, "\n");
   for (let i = 0; i < colCount; i++) {
-    headers.push(rawHeaders[i] ?? "");
+    headers.push(unescapeBr(rawHeaders[i] ?? ""));
     const dc = (delimCells[i] ?? "").trim();
     if (dc.startsWith(":") && dc.endsWith(":")) alignments.push("center");
     else if (dc.endsWith(":")) alignments.push("right");
@@ -478,7 +481,7 @@ export function parseMarkdownTableLines(lines: readonly string[]): {
     const rawRow = splitMarkdownTableRow(lines[r]);
     const row: string[] = [];
     for (let c = 0; c < colCount; c++) {
-      row.push(rawRow[c] ?? "");
+      row.push(unescapeBr(rawRow[c] ?? ""));
     }
     rows.push(row);
   }
@@ -489,7 +492,7 @@ export function parseMarkdownTableLines(lines: readonly string[]): {
 }
 
 function escapeTableCell(cell: string): string {
-  const clean = String(cell ?? "").replace(/\r?\n/g, " ");
+  const clean = String(cell ?? "").replace(/\r?\n/g, "<br>");
   let out = "";
   let inCode = false;
   let bracketDepth = 0;
@@ -627,11 +630,15 @@ export function blockToPMNode(block: BlockLikeInput): PMNode {
         ? parsedFromMd.alignments
         : normalizeTableAlignments(props.alignments, headers.length);
       const rows = parsedFromMd ? parsedFromMd.rows : normalizeTableRows(props.rows, headers.length);
+      const colWidths = normalizeTableColWidths(props.colWidths, headers.length);
+      const fitMode = normalizeTableFitMode(props.fitMode);
       return schema.nodes.table.create({
         id,
         headers,
         alignments,
         rows,
+        colWidths,
+        fitMode,
         indent,
         width,
       });
@@ -724,9 +731,17 @@ export function pmNodeToLocalBlock(node: PMNode): LocalBlock {
       const headers = normalizeTableHeaders(node.attrs.headers);
       const alignments = normalizeTableAlignments(node.attrs.alignments, headers.length);
       const rows = normalizeTableRows(node.attrs.rows, headers.length);
+      const colWidths = normalizeTableColWidths(node.attrs.colWidths, headers.length);
+      const fitMode = normalizeTableFitMode(node.attrs.fitMode);
       props.headers = headers;
       props.alignments = alignments;
       props.rows = rows;
+      if (colWidths.length === headers.length) {
+        props.colWidths = colWidths;
+      }
+      if (fitMode !== "auto") {
+        props.fitMode = fitMode;
+      }
       return {
         id,
         blockType: "table",
