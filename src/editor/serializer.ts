@@ -450,9 +450,9 @@ function splitMarkdownTableRow(line: string): string[] {
 
 export function isMarkdownTableDelimiterLine(line: string): boolean {
   const t = line.trim();
-  if (!t.includes("|") && !t.includes("-")) return false;
+  if (!t.includes("|") || !t.includes("-")) return false;
   const cells = splitMarkdownTableRow(t);
-  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+  return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c));
 }
 
 export function parseMarkdownTableLines(lines: readonly string[]): {
@@ -984,15 +984,21 @@ export function parseMarkdownTextToBlockNodes(rawText: string, options?: InlineP
       continue;
     }
 
-    // GFM Markdown table
+    // GFM Markdown table (piped `| a | b |` or unpiped `a | b`)
     if (
-      line.trim().startsWith("|") &&
+      line.includes("|") &&
       i + 1 < lines.length &&
-      isMarkdownTableDelimiterLine(lines[i + 1])
+      isMarkdownTableDelimiterLine(lines[i + 1]) &&
+      splitMarkdownTableRow(line).length === splitMarkdownTableRow(lines[i + 1]).length
     ) {
+      const startedWithPipe = line.trim().startsWith("|");
       const tableLines: string[] = [line, lines[i + 1]];
       i += 2;
-      while (i < lines.length && lines[i].trim().startsWith("|")) {
+      while (
+        i < lines.length &&
+        lines[i].trim() !== "" &&
+        (startedWithPipe ? lines[i].trim().startsWith("|") : lines[i].includes("|"))
+      ) {
         tableLines.push(lines[i]);
         i += 1;
       }

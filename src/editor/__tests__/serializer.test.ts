@@ -301,6 +301,26 @@ describe("ProseMirror WYSIWYG serializer (lossless dual AST + Markdown projectio
     );
   });
 
+  it("parses Capacities short delimiter tables (`:--`, `:-`) and unpiped GFM tables", () => {
+    const shortMd = [
+      "| A | B | C |",
+      "| :-- | :-: | -: |",
+      "| 1 | 2 | 3 |",
+    ].join("\n");
+    const shortNodes = parseMarkdownTextToBlockNodes(shortMd);
+    expect(shortNodes).toHaveLength(1);
+    expect(shortNodes[0].type.name).toBe("table");
+    expect(shortNodes[0].attrs.alignments).toEqual(["left", "center", "right"]);
+
+    const unpipedMd = ["項目 | 値", "-- | --:", "Alpha | 42"].join("\n");
+    const unpipedNodes = parseMarkdownTextToBlockNodes(unpipedMd);
+    expect(unpipedNodes).toHaveLength(1);
+    expect(unpipedNodes[0].type.name).toBe("table");
+    expect(unpipedNodes[0].attrs.headers).toEqual(["項目", "値"]);
+    expect(unpipedNodes[0].attrs.alignments).toEqual(["left", "right"]);
+    expect(unpipedNodes[0].attrs.rows).toEqual([["Alpha", "42"]]);
+  });
+
   it("parses Capacities Markdown labeled URLs cleanly", () => {
     expect(parseLabeledUrl("[公式サイト](https://example.com/)")).toEqual({
       label: "公式サイト",

@@ -3768,10 +3768,10 @@ fn capacities_zip_streaming_import_preserves_types_embeds_tables_tags_and_timest
         )
         .unwrap();
 
-        // 8. Custom `VendorAccount` with `[[Done]]`, labeled URL, GFM table, and `####` h4
+        // 8. Custom `VendorAccount` with `[[Done]]`, labeled URL, GFM table using Capacities short `:--` delimiters & `<br>`, and `####` h4
         zw.start_file("Notes/VendorAccounts/ExampleVendor.md", opt).unwrap();
         zw.write_all(
-            "---\ntype: VendorAccount\ntitle: サンプルサービス\nstatus: '[[Done]]'\nurl: '[公式サイト](https://example.com/)'\n---\n\n# サンプルサービス\n\n#### 料金比較一覧\n\n| 項目 | 数値 | 備考 |\n| :--- | ---: | :---: |\n| 基本プラン | 100円 | [[Sample Book: Focused Reading|Sample Book - Notes]] |\n"
+            "---\ntype: VendorAccount\ntitle: サンプルサービス\nstatus: '[[Done]]'\nurl: '[公式サイト](https://example.com/)'\n---\n\n# サンプルサービス\n\n#### 料金比較一覧\n\n| 項目 | 数値 | 備考 |\n| :-- | -: | :-: |\n| 基本プラン | 100円<br>税込 | [[Sample Book: Focused Reading|Sample Book - Notes]] |\n"
                 .as_bytes(),
         )
         .unwrap();
@@ -3925,7 +3925,9 @@ fn capacities_zip_streaming_import_preserves_types_embeds_tables_tags_and_timest
     assert_eq!(custom_obj.object.properties["status"], "Done");
     assert_eq!(custom_obj.object.properties["url"], "[公式サイト](https://example.com/)");
     assert!(custom_obj.blocks.iter().any(|b| b.block_type == "heading4"));
-    assert!(custom_obj.blocks.iter().any(|b| b.block_type == "table"));
+    let tbl_blk = custom_obj.blocks.iter().find(|b| b.block_type == "table").unwrap();
+    assert_eq!(tbl_blk.props["alignments"], json!(["left", "right", "center"]));
+    assert_eq!(tbl_blk.props["rows"][0][1], "100円\n税込");
     let search_hits = rt
         .db()
         .unwrap()
@@ -4008,8 +4010,23 @@ fn local_capacities_zip_dry_run_into_temp_encrypted_vault_if_present() {
         assert!(health.integrity_ok, "PRAGMA integrity_check failed");
         assert!(health.foreign_keys_ok, "PRAGMA foreign_key_check failed");
 
+        let table_block_count: i64 = rt
+            .db()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM blocks WHERE block_type = 'table'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            table_block_count >= 8,
+            "Expected all Markdown tables (including short `:--` delimiters) to import as table blocks, got {table_block_count}"
+        );
+
         println!(
-            "[Capacities Dry-Run Aggregate Summary] objects={}, media={}, skipped={}, created_types={}, created_tags={}, resolved_links={}, blocks={}, file_assets={}",
+            "[Capacities Dry-Run Aggregate Summary] objects={}, media={}, skipped={}, created_types={}, created_tags={}, resolved_links={}, blocks={}, tables={}, file_assets={}",
             report.imported_objects,
             report.imported_media,
             report.skipped,
@@ -4017,6 +4034,7 @@ fn local_capacities_zip_dry_run_into_temp_encrypted_vault_if_present() {
             report.created_tags,
             report.resolved_links,
             health.total_blocks,
+            table_block_count,
             health.total_file_assets
         );
     }

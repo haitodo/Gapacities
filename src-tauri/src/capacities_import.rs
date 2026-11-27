@@ -2275,7 +2275,7 @@ fn normalize_code_language(raw: &str) -> String {
     }
 }
 
-fn split_gfm_table_row(line: &str) -> Vec<String> {
+pub(crate) fn split_gfm_table_row(line: &str) -> Vec<String> {
     let mut s = line.trim();
     if let Some(rest) = s.strip_prefix('|') {
         s = rest;
@@ -2320,7 +2320,7 @@ fn split_gfm_table_row(line: &str) -> Vec<String> {
     cells
 }
 
-fn parse_gfm_delimiter_alignments(line: &str, expected_cols: usize) -> Option<Vec<&'static str>> {
+pub(crate) fn parse_gfm_delimiter_alignments(line: &str, expected_cols: usize) -> Option<Vec<&'static str>> {
     let trimmed = line.trim();
     if !trimmed.contains('|') || !trimmed.contains('-') {
         return None;
@@ -2334,8 +2334,9 @@ fn parse_gfm_delimiter_alignments(line: &str, expected_cols: usize) -> Option<Ve
         let t = c.trim();
         let left_colon = t.starts_with(':');
         let right_colon = t.ends_with(':');
-        let core = t.trim_matches(':');
-        if core.len() < 3 || !core.bytes().all(|b| b == b'-') {
+        let core = t.strip_prefix(':').unwrap_or(t);
+        let core = core.strip_suffix(':').unwrap_or(core);
+        if core.is_empty() || !core.bytes().all(|b| b == b'-') {
             return None;
         }
         aligns.push(match (left_colon, right_colon) {
@@ -2347,8 +2348,32 @@ fn parse_gfm_delimiter_alignments(line: &str, expected_cols: usize) -> Option<Ve
     Some(aligns)
 }
 
+pub(crate) fn unescape_gfm_table_br(cell: &str) -> String {
+    let mut out = String::with_capacity(cell.len());
+    let mut rest = cell;
+    while let Some(pos) = rest.find('<') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        if let Some(gt) = after.find('>') {
+            let tag = after[..gt].trim();
+            if tag.eq_ignore_ascii_case("br")
+                || tag.eq_ignore_ascii_case("br/")
+                || tag.eq_ignore_ascii_case("br /")
+            {
+                out.push('\n');
+                rest = &after[gt + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 fn escape_gfm_table_cell(s: &str) -> String {
-    let clean = s.replace('\n', " ");
+    let clean = s.replace("\r\n", "\n").replace('\n', "<br>");
     let mut out = String::with_capacity(clean.len());
     let mut in_code = false;
     let mut bracket_depth = 0usize;
@@ -2373,7 +2398,7 @@ fn escape_gfm_table_cell(s: &str) -> String {
     out
 }
 
-fn format_gfm_table_markdown(headers: &[String], alignments: &[&str], rows: &[Vec<String>]) -> String {
+pub(crate) fn format_gfm_table_markdown(headers: &[String], alignments: &[&str], rows: &[Vec<String>]) -> String {
     let header_line = format!(
         "| {} |",
         headers
@@ -2608,8 +2633,9 @@ fn convert_note_body_to_blocks(
             continue;
         }
 
-        // 2. GFM Markdown table (`| col1 | col2 |` followed by `| --- | --- |`)
-        if ltrim.starts_with('|') && i + 1 < lines.len() {
+        // 2. GFM Markdown table (`| col1 | col2 |` or `col1 | col2` followed by `| :-- | :-- |` / `-- | --`)
+        if ltrim.contains('|') && i + 1 < lines.len() {
+            let started_with_pipe = ltrim.starts_with('|');
             let raw_headers = split_gfm_table_row(ltrim);
             if let Some(alignments) =
                 parse_gfm_delimiter_alignments(lines[i + 1].trim(), raw_headers.len())
@@ -2617,8 +2643,9 @@ fn convert_note_body_to_blocks(
                 let headers: Vec<String> = raw_headers
                     .into_iter()
                     .map(|c| {
+                        let unbr = unescape_gfm_table_br(&c);
                         rewrite_inline_links_and_tags(
-                            &c,
+                            &unbr,
                             &note.norm_path,
                             env,
                             discovered_inline_tags,
@@ -2629,15 +2656,24 @@ fn convert_note_body_to_blocks(
                 let mut rows: Vec<Vec<String>> = Vec::new();
                 while i < lines.len() {
                     let row_trim = lines[i].trim();
-                    if !row_trim.starts_with('|') {
+                    if row_trim.is_empty() {
+                        break;
+                    }
+                    let is_table_row = if started_with_pipe {
+                        row_trim.starts_with('|')
+                    } else {
+                        row_trim.contains('|') && !is_structural_line_start(row_trim)
+                    };
+                    if !is_table_row {
                         break;
                     }
                     let parsed_cells = split_gfm_table_row(row_trim);
                     let mut norm_row = Vec::with_capacity(headers.len());
                     for col_i in 0..headers.len() {
                         let cell_raw = parsed_cells.get(col_i).map(String::as_str).unwrap_or("");
+                        let unbr = unescape_gfm_table_br(cell_raw);
                         norm_row.push(rewrite_inline_links_and_tags(
-                            cell_raw,
+                            &unbr,
                             &note.norm_path,
                             env,
                             discovered_inline_tags,
@@ -2972,6 +3008,17 @@ fn convert_note_body_to_blocks(
             let nxt_indent = compute_cap_indent(nxt_spaces);
             let nxt_ltrim = nxt.trim_start();
             if nxt_indent != indent || is_structural_line_start(nxt_ltrim) {
+                break;
+            }
+            // Stop before an unpiped GFM table (`A | B` followed by `-- | --`)
+            if nxt_ltrim.contains('|')
+                && i + 1 < lines.len()
+                && parse_gfm_delimiter_alignments(
+                    lines[i + 1].trim(),
+                    split_gfm_table_row(nxt_ltrim).len(),
+                )
+                .is_some()
+            {
                 break;
             }
             // Stop before a standalone media embed or standalone compound card link
@@ -3953,5 +4000,24 @@ mod tests {
             serialize_pm_json_to_markdown(arr),
             "**注目ハッシュタグ**: #トピックA #トピックB"
         );
+    }
+
+    #[test]
+    fn parses_short_capacities_and_unpiped_gfm_table_delimiters() {
+        // Capacities frequently emits `:--` (2 dashes) for short columns, and GFM allows 1+ dashes
+        assert_eq!(
+            parse_gfm_delimiter_alignments("| :------------- | :--------- | :-- | :--- |", 4),
+            Some(vec!["left", "left", "left", "left"])
+        );
+        assert_eq!(
+            parse_gfm_delimiter_alignments("| :- | :-: | -: | - |", 4),
+            Some(vec!["left", "center", "right", "left"])
+        );
+        assert_eq!(
+            parse_gfm_delimiter_alignments("-- | :--: | --:", 3),
+            Some(vec!["left", "center", "right"])
+        );
+        assert_eq!(parse_gfm_delimiter_alignments("| ::-- | -- |", 2), None);
+        assert_eq!(unescape_gfm_table_br("行1<br>行2<BR />行3"), "行1\n行2\n行3");
     }
 }

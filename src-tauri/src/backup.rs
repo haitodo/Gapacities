@@ -2261,7 +2261,10 @@ fn import_single_markdown_file(
     let mut code_lang = String::new();
     let mut code_lines: Vec<String> = Vec::new();
 
-    for line in body.lines() {
+    let body_lines: Vec<&str> = body.lines().collect();
+    let mut line_idx = 0usize;
+    while line_idx < body_lines.len() {
+        let line = body_lines[line_idx];
         let trimmed = line.trim_end();
         if let Some(fence) = trimmed.strip_prefix("```") {
             if in_code {
@@ -2279,14 +2282,17 @@ fn import_single_markdown_file(
                 in_code = true;
                 code_lang = fence.trim().to_string();
             }
+            line_idx += 1;
             continue;
         }
         if in_code {
             code_lines.push(line.to_string());
+            line_idx += 1;
             continue;
         }
 
         if trimmed.is_empty() {
+            line_idx += 1;
             continue;
         }
         if trimmed == "---" || trimmed == "***" {
@@ -2297,12 +2303,74 @@ fn import_single_markdown_file(
                 content: String::new(),
                 props: json!({}),
             });
+            line_idx += 1;
             continue;
+        }
+
+        // GFM Markdown table (`| col1 | col2 |` or `col1 | col2` followed by delimiter row)
+        let ltrim_tbl = trimmed.trim_start();
+        if ltrim_tbl.contains('|') && line_idx + 1 < body_lines.len() {
+            let started_with_pipe = ltrim_tbl.starts_with('|');
+            let raw_headers = crate::capacities_import::split_gfm_table_row(ltrim_tbl);
+            if let Some(alignments) = crate::capacities_import::parse_gfm_delimiter_alignments(
+                body_lines[line_idx + 1].trim(),
+                raw_headers.len(),
+            ) {
+                let headers: Vec<String> = raw_headers
+                    .into_iter()
+                    .map(|c| crate::capacities_import::unescape_gfm_table_br(&c))
+                    .collect();
+                line_idx += 2;
+                let mut rows: Vec<Vec<String>> = Vec::new();
+                while line_idx < body_lines.len() {
+                    let row_trim = body_lines[line_idx].trim();
+                    if row_trim.is_empty() {
+                        break;
+                    }
+                    let is_row = if started_with_pipe {
+                        row_trim.starts_with('|')
+                    } else {
+                        row_trim.contains('|')
+                    };
+                    if !is_row {
+                        break;
+                    }
+                    let parsed_cells = crate::capacities_import::split_gfm_table_row(row_trim);
+                    let mut norm_row = Vec::with_capacity(headers.len());
+                    for col_i in 0..headers.len() {
+                        let cell_raw = parsed_cells.get(col_i).map(String::as_str).unwrap_or("");
+                        norm_row.push(crate::capacities_import::unescape_gfm_table_br(cell_raw));
+                    }
+                    rows.push(norm_row);
+                    line_idx += 1;
+                }
+                if rows.is_empty() {
+                    rows.push(vec![String::new(); headers.len()]);
+                }
+                let md_table = crate::capacities_import::format_gfm_table_markdown(
+                    &headers,
+                    &alignments,
+                    &rows,
+                );
+                blocks.push(BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "table".into(),
+                    content: md_table,
+                    props: json!({
+                        "headers": headers,
+                        "alignments": alignments,
+                        "rows": rows,
+                    }),
+                });
+                continue;
+            }
         }
 
         if let Some(h1) = trimmed.strip_prefix("# ") {
             if title.is_empty() {
                 title = h1.trim().to_string();
+                line_idx += 1;
                 continue;
             }
             blocks.push(BlockInput {
@@ -2312,6 +2380,7 @@ fn import_single_markdown_file(
                 content: h1.trim().to_string(),
                 props: json!({}),
             });
+            line_idx += 1;
             continue;
         }
         if let Some(h2) = trimmed.strip_prefix("## ") {
@@ -2322,6 +2391,7 @@ fn import_single_markdown_file(
                 content: h2.trim().to_string(),
                 props: json!({}),
             });
+            line_idx += 1;
             continue;
         }
         if let Some(h3) = trimmed.strip_prefix("### ") {
@@ -2332,6 +2402,18 @@ fn import_single_markdown_file(
                 content: h3.trim().to_string(),
                 props: json!({}),
             });
+            line_idx += 1;
+            continue;
+        }
+        if let Some(h4) = trimmed.strip_prefix("#### ") {
+            blocks.push(BlockInput {
+                id: None,
+                sort_key: None,
+                block_type: "heading4".into(),
+                content: h4.trim().to_string(),
+                props: json!({}),
+            });
+            line_idx += 1;
             continue;
         }
 
@@ -2353,12 +2435,13 @@ fn import_single_markdown_file(
                     content: String::new(),
                     props: json!({ "mediaId": new_aid, "assetId": new_aid, "caption": caption }),
                 });
+                line_idx += 1;
                 continue;
             }
         }
 
         let leading_spaces = line.chars().take_while(|c| *c == ' ').count();
-        let indent = (leading_spaces / 2).min(3);
+        let indent = (leading_spaces / 2).min(4);
         let ltrim = trimmed.trim_start();
 
         if let Some(rest) = ltrim
@@ -2438,6 +2521,7 @@ fn import_single_markdown_file(
                 props: json!({}),
             });
         }
+        line_idx += 1;
     }
 
     if in_code && !code_lines.is_empty() {
