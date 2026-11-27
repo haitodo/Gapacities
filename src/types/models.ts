@@ -460,6 +460,7 @@ export interface SpaceDashboard {
   activeToday: boolean;
   todayDailyNoteId: string | null;
   todayDailyHasContent: boolean;
+  availableYears: number[];
   activityDays: DashboardActivityDay[];
   typeWeeklyCounts: TypeWeeklyCount[];
   recentCreated: ObjectSummary[];

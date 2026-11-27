@@ -407,13 +407,18 @@ describe("dates & url & error utilities", () => {
       startupView: "pinned",
       heatmapColor: "emerald",
       heatmapMode: "invalid",
+      heatmapRangeMode: "year",
       recentTab: "updated",
       recentViewMode: "list",
     });
     expect(home.startupView).toBe("pinned");
     expect(home.heatmapColor).toBe("emerald");
     expect(home.heatmapMode).toBe("all");
+    expect(home.heatmapRangeMode).toBe("year");
     expect(home.recentTab).toBe("updated");
     expect(home.recentViewMode).toBe("list");
+
+    const homeFallback = parseHomePreferences({ heatmapRangeMode: "bad" });
+    expect(homeFallback.heatmapRangeMode).toBe("rolling");
   });
 });

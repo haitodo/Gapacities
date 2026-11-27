@@ -500,6 +500,7 @@ pub struct SpaceDashboard {
     pub active_today: bool,
     pub today_daily_note_id: Option<String>,
     pub today_daily_has_content: bool,
+    pub available_years: Vec<i32>,
     pub activity_days: Vec<DashboardActivityDay>,
     pub type_weekly_counts: Vec<TypeWeeklyCount>,
     pub recent_created: Vec<ObjectSummary>,

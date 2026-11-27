@@ -1843,6 +1843,50 @@ fn space_dashboard_computes_activity_streaks_on_this_day_and_rediscover() {
     assert!(dash_after.today_daily_has_content);
     assert_eq!(dash_after.current_streak, 3);
     assert!(dash_after.longest_streak >= 3);
+    assert_eq!(dash_after.available_years, vec![2026, 2025]);
+    assert!(dash_after.activity_days.iter().any(|d| d.date == "2025-11-24"));
+
+    // Multi-year history beyond 377 days must be preserved for year switching without inflating last-year count
+    let prev_last_year_days = dash_after.active_days_last_year;
+    let n_2024 = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id: space_id.clone(),
+                type_id: page_type.clone(),
+                title: "Historical 2024 note".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: None,
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: None,
+            },
+            dek.as_ref(),
+        )
+        .unwrap();
+    {
+        let db = rt.db_mut().unwrap();
+        db.conn
+            .execute(
+                "UPDATE objects SET created_day = '2024-03-15', created_at = '2024-03-15T05:00:00Z', updated_at = '2024-03-15T05:00:00Z'
+                 WHERE id = ?1",
+                rusqlite::params![&n_2024.object.id],
+            )
+            .unwrap();
+    }
+    let dash_multi = rt
+        .db()
+        .unwrap()
+        .get_space_dashboard(&space_id, Some("2026-11-24"), dek.as_ref())
+        .unwrap();
+    assert_eq!(dash_multi.available_years, vec![2026, 2025, 2024]);
+    assert!(dash_multi.activity_days.iter().any(|d| d.date == "2024-03-15" && d.created_count == 1));
+    assert_eq!(dash_multi.active_days_last_year, prev_last_year_days);
 
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);

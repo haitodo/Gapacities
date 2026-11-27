@@ -3,11 +3,14 @@ import type { Language } from "../i18n";
 import { addDaysYmd, parseYmd } from "./dates";
 import type { HeatmapMode } from "./preferences";
 
+export type HeatmapPeriod = "rolling" | number;
+
 export interface HeatmapCell {
   date: string;
   value: number;
   level: 0 | 1 | 2 | 3 | 4;
   isFuture: boolean;
+  isOutside: boolean;
   isToday: boolean;
   createdCount: number;
   updatedCount: number;
@@ -23,10 +26,21 @@ export interface HeatmapMonthLabel {
 
 export interface HeatmapGridData {
   weeks: HeatmapCell[][];
+  weekCount: number;
+  period: HeatmapPeriod;
   monthLabels: HeatmapMonthLabel[];
   maxValue: number;
+  scaleMax: number;
   activeDayCount: number;
   totalValue: number;
+  remainingDaysInYear: number | null;
+  hasFutureCells: boolean;
+}
+
+export interface PeriodActiveDayCounts {
+  rolling: number;
+  byYear: Map<number, number>;
+  years: number[];
 }
 
 export interface TypeDistributionSegment {
@@ -34,6 +48,12 @@ export interface TypeDistributionSegment {
   count: number;
   pct: number;
 }
+
+const MIN_SCALE_BASELINE: Record<HeatmapMode, number> = {
+  all: 8,
+  created: 4,
+  updated: 4,
+};
 
 export function getHeatmapValue(
   day: DashboardActivityDay | undefined,
@@ -43,6 +63,30 @@ export function getHeatmapValue(
   if (mode === "created") return day.createdCount;
   if (mode === "updated") return day.updatedCount;
   return day.totalScore;
+}
+
+/**
+ * Computes a stabilized intensity scale maximum across the full activity history:
+ * max(modeBaseline, 95th percentile of non-zero daily values up to today).
+ * Prevents early-January 1-edit days from saturating level 4 and prevents
+ * single bulk-import outlier days from washing out normal activity across years.
+ */
+export function computeStableScaleMax(
+  activityDays: DashboardActivityDay[],
+  todayYmd: string,
+  mode: HeatmapMode,
+): number {
+  const values: number[] = [];
+  for (const d of activityDays) {
+    if (d.date > todayYmd) continue;
+    const v = getHeatmapValue(d, mode);
+    if (v > 0) values.push(v);
+  }
+  const minBaseline = MIN_SCALE_BASELINE[mode];
+  if (values.length === 0) return minBaseline;
+  values.sort((a, b) => a - b);
+  const p95Index = Math.min(values.length - 1, Math.floor((values.length - 1) * 0.95));
+  return Math.max(minBaseline, values[p95Index]);
 }
 
 export function computeIntensityLevel(
@@ -80,16 +124,88 @@ export function formatShortMonthLabel(monthIndex: number, lang: Language): strin
   return MONTHS_EN[monthIndex] ?? "";
 }
 
+function formatYearBoundaryJanLabel(year: number, lang: Language): string {
+  if (lang === "ja") {
+    return `${year}/1月`;
+  }
+  return `Jan '${String(year).slice(-2)}`;
+}
+
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function diffDaysYmd(startYmd: string, endYmd: string): number {
+  const [sy, sm, sd] = startYmd.split("-").map(Number);
+  const [ey, em, ed] = endYmd.split("-").map(Number);
+  const a = Date.UTC(sy, (sm || 1) - 1, sd || 1);
+  const b = Date.UTC(ey, (em || 1) - 1, ed || 1);
+  return Math.round((b - a) / 86_400_000);
+}
+
+function getRollingGridStartYmd(todayYmd: string, weekCount: number): string {
+  const todayDate = parseYmd(todayYmd);
+  const endOffset = 6 - todayDate.getDay(); // align last row to Saturday (row 6)
+  const gridEndYmd = addDaysYmd(todayYmd, endOffset);
+  return addDaysYmd(gridEndYmd, -(weekCount * 7 - 1));
+}
+
 /**
- * Builds a GitHub / Morrow style 53-week × 7-day Sunday-aligned heatmap grid
- * ending on the week containing `todayYmd`.
+ * Computes active-day counts per available period for the period selector dropdown,
+ * staying strictly aligned with the current `mode` and rolling grid window.
+ */
+export function computePeriodActiveDayCounts(
+  activityDays: DashboardActivityDay[],
+  availableYears: number[] | undefined,
+  todayYmd: string,
+  mode: HeatmapMode,
+  rollingWeekCount = 53,
+): PeriodActiveDayCounts {
+  const todayYear = parseYmd(todayYmd).getFullYear();
+  const yearSet = new Set<number>([todayYear]);
+  for (const y of availableYears ?? []) {
+    if (Number.isInteger(y) && y <= todayYear) {
+      yearSet.add(y);
+    }
+  }
+
+  const rollingStartYmd = getRollingGridStartYmd(todayYmd, rollingWeekCount);
+  let rolling = 0;
+  const byYear = new Map<number, number>();
+
+  for (const d of activityDays) {
+    if (d.date > todayYmd) continue;
+    const y = Number(d.date.slice(0, 4));
+    if (Number.isInteger(y) && y <= todayYear) {
+      yearSet.add(y);
+    }
+    const val = getHeatmapValue(d, mode);
+    if (val <= 0) continue;
+    if (d.date >= rollingStartYmd) {
+      rolling += 1;
+    }
+    if (Number.isInteger(y) && y <= todayYear) {
+      byYear.set(y, (byYear.get(y) ?? 0) + 1);
+    }
+  }
+
+  const years = Array.from(yearSet).sort((a, b) => b - a);
+  return { rolling, byYear, years };
+}
+
+/**
+ * Builds a GitHub-style Sunday-aligned heatmap grid for either:
+ * - `"rolling"`: last `rollingWeekCount` (default 53) weeks ending on the week containing `todayYmd`
+ * - `year` (e.g. `2026`): full calendar year Jan 1 – Dec 31 (53 or 54 weeks), marking future days
+ *   within the current year as non-interactive `isFuture` ghost cells and out-of-year padding as `isOutside`.
  */
 export function buildHeatmapGrid(
   activityDays: DashboardActivityDay[],
   todayYmd: string,
   mode: HeatmapMode,
   lang: Language,
-  weekCount = 53,
+  period: HeatmapPeriod = "rolling",
+  rollingWeekCount = 53,
 ): HeatmapGridData {
   const byDate = new Map<string, DashboardActivityDay>();
   for (const d of activityDays) {
@@ -97,15 +213,42 @@ export function buildHeatmapGrid(
   }
 
   const todayDate = parseYmd(todayYmd);
-  const endOffset = 6 - todayDate.getDay(); // align last row to Saturday (row 6)
-  const gridEndYmd = addDaysYmd(todayYmd, endOffset);
-  const gridStartYmd = addDaysYmd(gridEndYmd, -(weekCount * 7 - 1));
+  const todayYear = todayDate.getFullYear();
+  const scaleMax = computeStableScaleMax(activityDays, todayYmd, mode);
 
-  // Pass 1: collect raw values and compute window max (excluding future dates)
+  const isCalendarYear = typeof period === "number";
+  let weekCount: number;
+  let gridStartYmd: string;
+  let rangeStartYmd: string;
+  let rangeEndYmd: string;
+  let remainingDaysInYear: number | null = null;
+
+  if (isCalendarYear) {
+    const year = period;
+    const jan1 = `${year}-01-01`;
+    const dec31 = `${year}-12-31`;
+    const jan1Dow = parseYmd(jan1).getDay();
+    const daysInYear = isLeapYear(year) ? 366 : 365;
+    weekCount = Math.ceil((jan1Dow + daysInYear) / 7);
+    gridStartYmd = addDaysYmd(jan1, -jan1Dow);
+    rangeStartYmd = jan1;
+    rangeEndYmd = dec31;
+    if (year === todayYear) {
+      remainingDaysInYear = Math.max(0, diffDaysYmd(todayYmd, dec31));
+    }
+  } else {
+    weekCount = rollingWeekCount;
+    gridStartYmd = getRollingGridStartYmd(todayYmd, weekCount);
+    rangeStartYmd = gridStartYmd;
+    rangeEndYmd = todayYmd;
+  }
+
+  // Pass 1: collect raw values and compute window statistics (excluding outside & future dates)
   const rawWeeks: Array<
     Array<{
       date: string;
       isFuture: boolean;
+      isOutside: boolean;
       isToday: boolean;
       day: DashboardActivityDay | undefined;
       value: number;
@@ -115,35 +258,47 @@ export function buildHeatmapGrid(
   let maxValue = 0;
   let activeDayCount = 0;
   let totalValue = 0;
+  let hasFutureCells = false;
 
   let cursor = gridStartYmd;
   for (let w = 0; w < weekCount; w++) {
     const col = [];
     for (let r = 0; r < 7; r++) {
-      const isFuture = cursor > todayYmd;
-      const isToday = cursor === todayYmd;
-      const day = isFuture ? undefined : byDate.get(cursor);
-      const value = isFuture ? 0 : getHeatmapValue(day, mode);
-      if (!isFuture) {
+      const isOutside = isCalendarYear
+        ? cursor < rangeStartYmd || cursor > rangeEndYmd
+        : cursor > todayYmd;
+      const isFuture = isCalendarYear
+        ? !isOutside && cursor > todayYmd
+        : cursor > todayYmd;
+      const isToday = !isOutside && cursor === todayYmd;
+      const isInteractive = !isOutside && !isFuture;
+      if (isCalendarYear && isFuture) {
+        hasFutureCells = true;
+      }
+
+      const day = isInteractive ? byDate.get(cursor) : undefined;
+      const value = isInteractive ? getHeatmapValue(day, mode) : 0;
+      if (isInteractive) {
         if (value > maxValue) maxValue = value;
         if (value > 0) {
           activeDayCount += 1;
           totalValue += value;
         }
       }
-      col.push({ date: cursor, isFuture, isToday, day, value });
+      col.push({ date: cursor, isFuture, isOutside, isToday, day, value });
       cursor = addDaysYmd(cursor, 1);
     }
     rawWeeks.push(col);
   }
 
-  // Pass 2: quantize into 0..4 levels
+  // Pass 2: quantize into 0..4 levels using the stabilized all-history scale
   const weeks: HeatmapCell[][] = rawWeeks.map((col) =>
     col.map((c) => ({
       date: c.date,
       value: c.value,
-      level: c.isFuture ? 0 : computeIntensityLevel(c.value, maxValue),
+      level: c.isOutside || c.isFuture ? 0 : computeIntensityLevel(c.value, scaleMax),
       isFuture: c.isFuture,
+      isOutside: c.isOutside,
       isToday: c.isToday,
       createdCount: c.day?.createdCount ?? 0,
       updatedCount: c.day?.updatedCount ?? 0,
@@ -159,28 +314,40 @@ export function buildHeatmapGrid(
   for (let w = 0; w < weekCount; w++) {
     if (w >= weekCount - 1) continue;
     const col = weeks[w];
-    let targetMonth: number | null = null;
+    let label: string | null = null;
 
-    if (w === 0) {
+    if (isCalendarYear) {
+      for (const cell of col) {
+        if (cell.isOutside) continue;
+        const d = parseYmd(cell.date);
+        if (d.getDate() === 1) {
+          label = formatShortMonthLabel(d.getMonth(), lang);
+          break;
+        }
+      }
+    } else if (w === 0) {
       const firstDay = parseYmd(col[0].date);
       if (firstDay.getDate() <= 7) {
-        targetMonth = firstDay.getMonth();
+        label = formatShortMonthLabel(firstDay.getMonth(), lang);
       }
     } else {
       for (const cell of col) {
-        if (cell.isFuture) continue;
+        if (cell.isOutside || cell.isFuture) continue;
         const d = parseYmd(cell.date);
         if (d.getDate() === 1) {
-          targetMonth = d.getMonth();
+          label =
+            d.getMonth() === 0
+              ? formatYearBoundaryJanLabel(d.getFullYear(), lang)
+              : formatShortMonthLabel(d.getMonth(), lang);
           break;
         }
       }
     }
 
-    if (targetMonth !== null && w - lastLabelCol >= 3) {
+    if (label !== null && w - lastLabelCol >= 3) {
       monthLabels.push({
         colIndex: w,
-        label: formatShortMonthLabel(targetMonth, lang),
+        label,
       });
       lastLabelCol = w;
     }
@@ -188,10 +355,15 @@ export function buildHeatmapGrid(
 
   return {
     weeks,
+    weekCount,
+    period,
     monthLabels,
     maxValue,
+    scaleMax,
     activeDayCount,
     totalValue,
+    remainingDaysInYear,
+    hasFutureCells,
   };
 }
 

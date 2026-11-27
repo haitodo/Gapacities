@@ -6,6 +6,7 @@ export type FontPreset = "sans" | "serif" | "mono";
 export type UiFontPreset = "modern" | "ud";
 export type StartupView = "home" | "today" | "pinned";
 export type HeatmapMode = "all" | "created" | "updated";
+export type HeatmapRangeMode = "rolling" | "year";
 export type HomeRecentTab = "created" | "updated" | "pinned";
 export type HomeRecentViewMode = "grid" | "list";
 export type HeatmapColorId =
@@ -43,6 +44,7 @@ export interface HomePreferences {
   startupView: StartupView;
   heatmapColor: HeatmapColorId;
   heatmapMode: HeatmapMode;
+  heatmapRangeMode: HeatmapRangeMode;
   recentTab: HomeRecentTab;
   recentViewMode: HomeRecentViewMode;
 }
@@ -51,6 +53,7 @@ export const DEFAULT_HOME_PREFS: HomePreferences = {
   startupView: "home",
   heatmapColor: "purple",
   heatmapMode: "all",
+  heatmapRangeMode: "rolling",
   recentTab: "created",
   recentViewMode: "grid",
 };
@@ -224,6 +227,10 @@ export function parseHomePreferences(raw: unknown): HomePreferences {
       parsed.heatmapMode === "updated"
         ? parsed.heatmapMode
         : DEFAULT_HOME_PREFS.heatmapMode,
+    heatmapRangeMode:
+      parsed.heatmapRangeMode === "rolling" || parsed.heatmapRangeMode === "year"
+        ? parsed.heatmapRangeMode
+        : DEFAULT_HOME_PREFS.heatmapRangeMode,
     recentTab:
       parsed.recentTab === "created" ||
       parsed.recentTab === "updated" ||

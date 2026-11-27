@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{Datelike, NaiveDate};
 use rusqlite::{params, OptionalExtension};
@@ -459,10 +459,6 @@ impl Database {
             .map_err(|_| AppError::Validation("Invalid date format".into()))?;
         let today_ce = today_date.num_days_from_ce();
 
-        let fetch_start_str = NaiveDate::from_num_days_from_ce_opt(today_ce - 377)
-            .unwrap_or(today_date)
-            .format("%Y-%m-%d")
-            .to_string();
         let year_start_str = NaiveDate::from_num_days_from_ce_opt(today_ce - 364)
             .unwrap_or(today_date)
             .format("%Y-%m-%d")
@@ -636,15 +632,24 @@ impl Database {
             .filter(|d| d.as_str() >= year_start_str.as_str() && d.as_str() <= today_str.as_str())
             .count() as i64;
 
+        let current_year = today_date.year();
+        let mut years_set: BTreeSet<i32> = BTreeSet::new();
+        years_set.insert(current_year);
+
         let mut activity_days: Vec<DashboardActivityDay> = day_map
             .into_values()
-            .filter(|d| {
-                d.date >= fetch_start_str
-                    && d.date <= today_str
-                    && (d.total_score > 0 || d.has_daily_note)
+            .filter(|d| d.date <= today_str && (d.total_score > 0 || d.has_daily_note))
+            .inspect(|d| {
+                if let Some(y_str) = d.date.get(0..4)
+                    && let Ok(y) = y_str.parse::<i32>()
+                    && y <= current_year
+                {
+                    years_set.insert(y);
+                }
             })
             .collect();
         activity_days.sort_by(|a, b| a.date.cmp(&b.date));
+        let available_years: Vec<i32> = years_set.into_iter().rev().collect();
 
         // 4. Recent Created, Recent Updated, and Pinned Objects
         let recent_created = self.list_objects(
@@ -852,6 +857,7 @@ impl Database {
             active_today,
             today_daily_note_id,
             today_daily_has_content,
+            available_years,
             activity_days,
             type_weekly_counts,
             recent_created,

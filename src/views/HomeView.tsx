@@ -12,6 +12,7 @@ import {
   Check,
   CheckCircle2,
   CheckSquare,
+  ChevronDown,
   ChevronRight,
   Compass,
   Flame,
@@ -41,10 +42,12 @@ import { StudioIcon } from "../components/Icon";
 import { formatShortDate, getLocalTodayYmd, parseYmd } from "../utils/dates";
 import {
   buildHeatmapGrid,
+  computePeriodActiveDayCounts,
   computeTypeDistribution,
   getHeatmapClickSubTab,
   getTimeOfDayGreetingKey,
   type HeatmapCell,
+  type HeatmapPeriod,
 } from "../utils/homeMetrics";
 import {
   getTagBadgeStyle,
@@ -55,6 +58,7 @@ import {
   HEATMAP_COLOR_OPTIONS,
   type HeatmapColorId,
   type HeatmapMode,
+  type HeatmapRangeMode,
   type HomePreferences,
   type HomeRecentTab,
 } from "../utils/preferences";
@@ -92,22 +96,46 @@ interface PreparedHeatmapCell {
 }
 
 interface ActivityHeatmapSectionProps {
+  spaceId: string;
   activityDays: SpaceDashboard["activityDays"] | undefined;
+  availableYears: SpaceDashboard["availableYears"] | undefined;
   todayYmd: string;
   heatmapMode: HeatmapMode;
+  heatmapRangeMode: HeatmapRangeMode;
   heatmapColor: HeatmapColorId;
   onChangeHomePrefs: (patch: Partial<HomePreferences>) => void;
   onNavigate: (route: AppRoute, opts?: { newTab?: boolean }) => void;
 }
 
 const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo(
-  ({ activityDays, todayYmd, heatmapMode, heatmapColor, onChangeHomePrefs, onNavigate }) => {
+  ({
+    spaceId,
+    activityDays,
+    availableYears,
+    todayYmd,
+    heatmapMode,
+    heatmapRangeMode,
+    heatmapColor,
+    onChangeHomePrefs,
+    onNavigate,
+  }) => {
     const { lang, locale, t, colorLabel, weekdays } = useI18n();
     const [colorPickerOpen, setColorPickerOpen] = useState(false);
+    const [periodMenuOpen, setPeriodMenuOpen] = useState(false);
+    const [viewedPastYear, setViewedPastYear] = useState<number | null>(null);
     const [hoveredTooltip, setHoveredTooltip] = useState<HoveredTooltipState | null>(null);
     const colorPickerRef = useRef<HTMLDivElement | null>(null);
+    const periodMenuRef = useRef<HTMLDivElement | null>(null);
     const heatmapBodyRef = useRef<HTMLDivElement | null>(null);
     const tooltipRef = useRef<HTMLDivElement | null>(null);
+
+    const currentYear = useMemo(() => parseYmd(todayYmd).getFullYear(), [todayYmd]);
+
+    useEffect(() => {
+      setViewedPastYear(null);
+      setPeriodMenuOpen(false);
+      setHoveredTooltip(null);
+    }, [spaceId]);
 
     useLayoutEffect(() => {
       const tipEl = tooltipRef.current;
@@ -125,14 +153,21 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
     }, [hoveredTooltip]);
 
     useEffect(() => {
-      if (!colorPickerOpen) return;
+      if (!colorPickerOpen && !periodMenuOpen) return;
       const onPointerDown = (e: MouseEvent) => {
-        if (colorPickerRef.current && !colorPickerRef.current.contains(e.target as Node)) {
+        const target = e.target as Node;
+        if (colorPickerOpen && colorPickerRef.current && !colorPickerRef.current.contains(target)) {
           setColorPickerOpen(false);
+        }
+        if (periodMenuOpen && periodMenuRef.current && !periodMenuRef.current.contains(target)) {
+          setPeriodMenuOpen(false);
         }
       };
       const onKeyDown = (e: KeyboardEvent) => {
-        if (e.key === "Escape") setColorPickerOpen(false);
+        if (e.key === "Escape") {
+          setColorPickerOpen(false);
+          setPeriodMenuOpen(false);
+        }
       };
       window.addEventListener("mousedown", onPointerDown);
       window.addEventListener("keydown", onKeyDown);
@@ -140,21 +175,53 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
         window.removeEventListener("mousedown", onPointerDown);
         window.removeEventListener("keydown", onKeyDown);
       };
-    }, [colorPickerOpen]);
+    }, [colorPickerOpen, periodMenuOpen]);
 
-    const heatmap = useMemo(
-      () => buildHeatmapGrid(activityDays ?? [], todayYmd, heatmapMode, lang, 53),
-      [activityDays, todayYmd, heatmapMode, lang],
+    const periodCounts = useMemo(
+      () => computePeriodActiveDayCounts(activityDays ?? [], availableYears, todayYmd, heatmapMode),
+      [activityDays, availableYears, todayYmd, heatmapMode],
     );
 
-    // Precompute formatted dates and breakdown labels once per data/language change instead of 371× per hover!
+    const activePeriod: HeatmapPeriod =
+      viewedPastYear !== null && periodCounts.years.includes(viewedPastYear)
+        ? viewedPastYear
+        : heatmapRangeMode === "year"
+          ? currentYear
+          : "rolling";
+
+    const handleSelectPeriod = (next: HeatmapPeriod) => {
+      setHoveredTooltip(null);
+      setPeriodMenuOpen(false);
+      if (next === "rolling") {
+        setViewedPastYear(null);
+        if (heatmapRangeMode !== "rolling") {
+          onChangeHomePrefs({ heatmapRangeMode: "rolling" });
+        }
+        return;
+      }
+      if (next === currentYear) {
+        setViewedPastYear(null);
+        if (heatmapRangeMode !== "year") {
+          onChangeHomePrefs({ heatmapRangeMode: "year" });
+        }
+        return;
+      }
+      setViewedPastYear(next);
+    };
+
+    const heatmap = useMemo(
+      () => buildHeatmapGrid(activityDays ?? [], todayYmd, heatmapMode, lang, activePeriod),
+      [activityDays, todayYmd, heatmapMode, lang, activePeriod],
+    );
+
+    // Precompute formatted dates and breakdown labels once per data/language/period change instead of 371× per hover!
     const preparedCells = useMemo<PreparedHeatmapCell[]>(() => {
       const out: PreparedHeatmapCell[] = [];
       for (let colIdx = 0; colIdx < heatmap.weeks.length; colIdx++) {
         const week = heatmap.weeks[colIdx];
         for (let rowIdx = 0; rowIdx < week.length; rowIdx++) {
           const cell = week[rowIdx];
-          if (cell.isFuture) {
+          if (cell.isOutside || cell.isFuture) {
             out.push({ cell, colIdx, rowIdx, dateLabel: "", breakdown: "", ariaLabel: "" });
             continue;
           }
@@ -216,20 +283,54 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
     const activeHeatmapColorOpt =
       HEATMAP_COLOR_OPTIONS.find((c) => c.id === heatmapColor) ?? HEATMAP_COLOR_OPTIONS[0];
 
-    const heatmapSummaryText =
-      heatmapMode === "created"
-        ? t("home.heatmap.summaryCreated", {
-            days: heatmap.activeDayCount.toLocaleString(locale),
-            total: heatmap.totalValue.toLocaleString(locale),
+    const periodButtonLabel =
+      activePeriod === "rolling"
+        ? t("home.heatmap.periodRolling")
+        : t("home.heatmap.periodYear", { year: activePeriod });
+
+    const remainingSuffix =
+      heatmap.remainingDaysInYear !== null && heatmap.remainingDaysInYear > 0
+        ? t("home.heatmap.remainingDaysSuffix", {
+            days: heatmap.remainingDaysInYear.toLocaleString(locale),
           })
-        : heatmapMode === "updated"
-          ? t("home.heatmap.summaryUpdated", {
+        : "";
+
+    const heatmapSummaryText =
+      activePeriod === "rolling"
+        ? heatmapMode === "created"
+          ? t("home.heatmap.summaryCreated", {
               days: heatmap.activeDayCount.toLocaleString(locale),
               total: heatmap.totalValue.toLocaleString(locale),
             })
-          : t("home.heatmap.summaryAll", {
-              days: heatmap.activeDayCount.toLocaleString(locale),
-            });
+          : heatmapMode === "updated"
+            ? t("home.heatmap.summaryUpdated", {
+                days: heatmap.activeDayCount.toLocaleString(locale),
+                total: heatmap.totalValue.toLocaleString(locale),
+              })
+            : t("home.heatmap.summaryAll", {
+                days: heatmap.activeDayCount.toLocaleString(locale),
+              })
+        : (heatmapMode === "created"
+            ? t("home.heatmap.summaryYearCreated", {
+                year: activePeriod,
+                days: heatmap.activeDayCount.toLocaleString(locale),
+                total: heatmap.totalValue.toLocaleString(locale),
+              })
+            : heatmapMode === "updated"
+              ? t("home.heatmap.summaryYearUpdated", {
+                  year: activePeriod,
+                  days: heatmap.activeDayCount.toLocaleString(locale),
+                  total: heatmap.totalValue.toLocaleString(locale),
+                })
+              : t("home.heatmap.summaryYearAll", {
+                  year: activePeriod,
+                  days: heatmap.activeDayCount.toLocaleString(locale),
+                })) + remainingSuffix;
+
+    const colStyle = useMemo(
+      () => ({ "--hm-cols": String(heatmap.weekCount) }) as React.CSSProperties,
+      [heatmap.weekCount],
+    );
 
     return (
       <section className="home-heatmap-card" aria-label={t("home.heatmap.title")}>
@@ -243,6 +344,92 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
           </div>
 
           <div className="home-heatmap-controls">
+            <div className="home-hm-period-wrap" ref={periodMenuRef}>
+              <button
+                type="button"
+                className={`btn btn-sm home-hm-period-btn ${periodMenuOpen ? "active" : ""}`}
+                onClick={() => {
+                  setColorPickerOpen(false);
+                  setPeriodMenuOpen((v) => !v);
+                }}
+                title={t("home.heatmap.periodPickerTooltip")}
+                aria-expanded={periodMenuOpen}
+                aria-haspopup="listbox"
+              >
+                <CalendarDays size={13} className="home-hm-period-icon" />
+                <span>{periodButtonLabel}</span>
+                <ChevronDown size={12} className="home-hm-period-chevron" />
+              </button>
+
+              {periodMenuOpen && (
+                <div
+                  className="home-hm-period-popover"
+                  role="listbox"
+                  aria-label={t("home.heatmap.periodPickerTitle")}
+                >
+                  <div className="home-hm-color-pop-title">
+                    {t("home.heatmap.periodPickerTitle")}
+                  </div>
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={activePeriod === "rolling"}
+                    className={`home-hm-period-item ${activePeriod === "rolling" ? "selected" : ""}`}
+                    onClick={() => handleSelectPeriod("rolling")}
+                  >
+                    <span className="home-hm-period-item-main">
+                      <span className="home-hm-period-check">
+                        {activePeriod === "rolling" && <Check size={12} strokeWidth={2.5} />}
+                      </span>
+                      <span>{t("home.heatmap.periodRolling")}</span>
+                    </span>
+                    <span className="home-hm-period-days">
+                      {t("home.heatmap.periodActiveDays", {
+                        days: periodCounts.rolling.toLocaleString(locale),
+                      })}
+                    </span>
+                  </button>
+
+                  <div className="home-hm-period-divider" role="separator" />
+
+                  <div className="home-hm-period-years">
+                    {periodCounts.years.map((year) => {
+                      const selected = activePeriod === year;
+                      const yearDays = periodCounts.byYear.get(year) ?? 0;
+                      const isCurrent = year === currentYear;
+                      return (
+                        <button
+                          key={year}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          className={`home-hm-period-item ${selected ? "selected" : ""}`}
+                          onClick={() => handleSelectPeriod(year)}
+                        >
+                          <span className="home-hm-period-item-main">
+                            <span className="home-hm-period-check">
+                              {selected && <Check size={12} strokeWidth={2.5} />}
+                            </span>
+                            <span>{t("home.heatmap.periodYear", { year })}</span>
+                            {isCurrent && (
+                              <span className="home-hm-period-current-tag">
+                                {t("home.heatmap.periodCurrentBadge")}
+                              </span>
+                            )}
+                          </span>
+                          <span className="home-hm-period-days">
+                            {t("home.heatmap.periodActiveDays", {
+                              days: yearDays.toLocaleString(locale),
+                            })}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div className="segmented home-heatmap-mode-seg" role="tablist">
               {(
                 [
@@ -268,7 +455,10 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
               <button
                 type="button"
                 className={`btn btn-sm home-hm-color-btn ${colorPickerOpen ? "active" : ""}`}
-                onClick={() => setColorPickerOpen((v) => !v)}
+                onClick={() => {
+                  setPeriodMenuOpen(false);
+                  setColorPickerOpen((v) => !v);
+                }}
                 title={t("home.heatmap.colorPickerTooltip")}
                 aria-expanded={colorPickerOpen}
               >
@@ -339,7 +529,7 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
             <div className="home-heatmap-matrix-wrap">
               <div className="home-heatmap-months-row" aria-hidden="true">
                 <div className="home-heatmap-weekday-spacer" />
-                <div className="home-heatmap-months-track">
+                <div className="home-heatmap-months-track" style={colStyle}>
                   {heatmap.monthLabels.map((m) => (
                     <span
                       key={`${m.colIndex}_${m.label}`}
@@ -363,12 +553,23 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
                   <span />
                 </div>
 
-                <div className="home-heatmap-grid" role="grid" aria-label={heatmapSummaryText}>
+                <div
+                  className="home-heatmap-grid"
+                  style={colStyle}
+                  role="grid"
+                  aria-label={heatmapSummaryText}
+                >
                   {preparedCells.map((item) =>
-                    item.cell.isFuture ? (
+                    item.cell.isOutside ? (
                       <span
                         key={item.cell.date}
-                        className="hm-cell is-future"
+                        className="hm-cell is-outside"
+                        aria-hidden="true"
+                      />
+                    ) : item.cell.isFuture ? (
+                      <span
+                        key={item.cell.date}
+                        className="hm-cell is-future-in-year"
                         aria-hidden="true"
                       />
                     ) : (
@@ -404,6 +605,12 @@ const ActivityHeatmapSection: React.FC<ActivityHeatmapSectionProps> = React.memo
               <span key={lvl} className={`hm-legend-swatch hm-level-${lvl}`} />
             ))}
             <span>{t("home.heatmap.more")}</span>
+            {heatmap.hasFutureCells && (
+              <span className="hm-legend-future-wrap">
+                <span className="hm-legend-swatch is-future-in-year" />
+                <span>{t("home.heatmap.future")}</span>
+              </span>
+            )}
           </div>
         </div>
       </section>
@@ -706,11 +913,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </button>
         </section>
 
-        {/* ==================== 53-WEEK ACTIVITY HEATMAP (MEMOIZED HERO) ==================== */}
+        {/* ==================== ACTIVITY HEATMAP (MEMOIZED HERO) ==================== */}
         <ActivityHeatmapSection
+          spaceId={spaceId}
           activityDays={dashboard?.activityDays}
+          availableYears={dashboard?.availableYears}
           todayYmd={todayYmd}
           heatmapMode={homePrefs.heatmapMode}
+          heatmapRangeMode={homePrefs.heatmapRangeMode}
           heatmapColor={homePrefs.heatmapColor}
           onChangeHomePrefs={onChangeHomePrefs}
           onNavigate={onNavigate}
