@@ -5270,3 +5270,140 @@ fn delete_space_enforces_guards_cleans_data_fts_settings_and_respects_snapshots(
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dashboard_tracks_type_last_activities_and_object_type_created_at() {
+    let dir = temp_vault("dashboard_type_activity");
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+    let dek = rt.crypto.dek().copied();
+
+    let boot = rt.db().unwrap().get_bootstrap(None, dek.as_ref()).unwrap();
+    let space_id = boot.active_space.id.clone();
+    assert!(
+        boot.object_types.iter().all(|ot| !ot.created_at.is_empty()),
+        "Every listed ObjectType must expose a non-empty created_at timestamp"
+    );
+
+    let custom_type = rt
+        .db_mut()
+        .unwrap()
+        .upsert_object_type(UpsertObjectTypeInput {
+            id: None,
+            space_id: space_id.clone(),
+            name: "Recipe".into(),
+            plural_name: "Recipes".into(),
+            description: String::new(),
+            icon: "book-open".into(),
+            color: "#10B981".into(),
+            layout: "standard".into(),
+            properties_schema: vec![],
+            ui_config: None,
+            default_template_id: None,
+        })
+        .unwrap();
+    assert!(!custom_type.created_at.is_empty());
+
+    let o1 = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id: space_id.clone(),
+                type_id: custom_type.id.clone(),
+                title: "Older created, newer updated".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: None,
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: None,
+            },
+            dek.as_ref(),
+        )
+        .unwrap();
+    let o2 = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id: space_id.clone(),
+                type_id: custom_type.id.clone(),
+                title: "Newer created".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: None,
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: None,
+            },
+            dek.as_ref(),
+        )
+        .unwrap();
+    let o3_deleted = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id: space_id.clone(),
+                type_id: custom_type.id.clone(),
+                title: "Trashed object should be ignored".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: None,
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: None,
+            },
+            dek.as_ref(),
+        )
+        .unwrap();
+
+    // Set deterministic timestamps and soft-delete o3_deleted
+    {
+        let db = rt.db().unwrap();
+        db.conn
+            .execute(
+                "UPDATE objects SET created_at = '2026-11-10T08:00:00Z', updated_at = '2026-11-26T15:30:00Z' WHERE id = ?1",
+                [&o1.object.id],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE objects SET created_at = '2026-11-25T12:00:00Z', updated_at = '2026-11-25T12:00:00Z' WHERE id = ?1",
+                [&o2.object.id],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "UPDATE objects SET created_at = '2026-11-27T18:00:00Z', updated_at = '2026-11-27T18:00:00Z', deleted_at = '2026-11-27T18:05:00Z' WHERE id = ?1",
+                [&o3_deleted.object.id],
+            )
+            .unwrap();
+    }
+
+    let dashboard = rt
+        .db()
+        .unwrap()
+        .get_space_dashboard(&space_id, Some("2026-11-27"), dek.as_ref())
+        .unwrap();
+
+    let rec = dashboard
+        .type_last_activities
+        .iter()
+        .find(|item| item.type_id == custom_type.id)
+        .expect("custom type must appear in type_last_activities");
+    assert_eq!(rec.last_created_at.as_deref(), Some("2026-11-25T12:00:00Z"));
+    assert_eq!(rec.last_updated_at.as_deref(), Some("2026-11-26T15:30:00Z"));
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}

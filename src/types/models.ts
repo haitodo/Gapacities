@@ -77,6 +77,7 @@ export interface ObjectType {
   uiConfig: Record<string, unknown>;
   defaultTemplateId?: string | null;
   objectCount: number;
+  createdAt?: string;
 }
 
 export interface Block {
@@ -465,6 +466,12 @@ export interface TypeWeeklyCount {
   createdThisWeek: number;
 }
 
+export interface TypeLastActivity {
+  typeId: string;
+  lastCreatedAt: string | null;
+  lastUpdatedAt: string | null;
+}
+
 export interface OnThisDayItem {
   labelKind: "years_ago" | "one_month_ago";
   yearsAgo: number;
@@ -491,6 +498,7 @@ export interface SpaceDashboard {
   availableYears: number[];
   activityDays: DashboardActivityDay[];
   typeWeeklyCounts: TypeWeeklyCount[];
+  typeLastActivities?: TypeLastActivity[];
   recentCreated: ObjectSummary[];
   recentUpdated: ObjectSummary[];
   pinnedObjects: ObjectSummary[];

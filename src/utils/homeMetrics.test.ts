@@ -1,16 +1,31 @@
 import { describe, expect, it } from "vitest";
-import type { DashboardActivityDay, ObjectType } from "../types/models";
+import type {
+  DashboardActivityDay,
+  ObjectSummary,
+  ObjectType,
+  TypeLastActivity,
+} from "../types/models";
 import {
+  HOME_TYPES_COLLAPSED_ROWS,
+  buildFallbackTypeActivities,
   buildHeatmapGrid,
+  computeHomeTypesRowLimit,
   computeIntensityLevel,
   computePeriodActiveDayCounts,
   computeStableScaleMax,
   computeTypeDistribution,
+  computeTypeGridColumnCount,
   getHeatmapClickSubTab,
   getHeatmapValue,
   getTimeOfDayGreetingKey,
+  parseGridTrackCount,
+  sortObjectTypesForHome,
 } from "./homeMetrics";
-import { DEFAULT_HOME_PREFS, HEATMAP_COLOR_OPTIONS } from "./preferences";
+import {
+  DEFAULT_HOME_PREFS,
+  HEATMAP_COLOR_OPTIONS,
+  parseHomePreferences,
+} from "./preferences";
 
 function mkDay(
   date: string,
@@ -280,6 +295,166 @@ describe("homeMetrics", () => {
     expect(DEFAULT_HOME_PREFS.heatmapColor).toBe("purple");
     expect(DEFAULT_HOME_PREFS.heatmapRangeMode).toBe("rolling");
     expect(DEFAULT_HOME_PREFS.startupView).toBe("home");
+    expect(DEFAULT_HOME_PREFS.typesSortMode).toBe("recent");
     expect(HEATMAP_COLOR_OPTIONS[0].id).toBe("purple");
+
+    expect(parseHomePreferences({ typesSortMode: "count" }).typesSortMode).toBe("count");
+    expect(parseHomePreferences({ typesSortMode: "custom" }).typesSortMode).toBe("custom");
+    expect(parseHomePreferences({ typesSortMode: "invalid" }).typesSortMode).toBe("recent");
+  });
+
+  it("computes responsive grid columns and 2-row collapsed limits accurately", () => {
+    expect(parseGridTrackCount("197.6px 197.6px 197.6px 197.6px 197.6px")).toBe(5);
+    expect(parseGridTrackCount("210px 210px 210px")).toBe(3);
+    expect(parseGridTrackCount("repeat(auto-fill, minmax(195px, 1fr))")).toBe(0);
+    expect(parseGridTrackCount("none")).toBe(0);
+    expect(parseGridTrackCount("")).toBe(0);
+
+    // 1028px container -> 5 columns (5*195 + 4*10 = 1015 <= 1028) -> 10 cards for 2 rows
+    expect(computeTypeGridColumnCount(1028, 195, 10)).toBe(5);
+    expect(computeHomeTypesRowLimit(5, HOME_TYPES_COLLAPSED_ROWS)).toBe(10);
+    // 820px container -> 4 columns (4*195 + 3*10 = 810 <= 820) -> 8 cards for 2 rows
+    expect(computeTypeGridColumnCount(820, 195, 10)).toBe(4);
+    expect(computeHomeTypesRowLimit(4)).toBe(8);
+    // 610px container -> 3 columns (3*195 + 2*10 = 605 <= 610) -> 6 cards for 2 rows
+    expect(computeTypeGridColumnCount(610, 195, 10)).toBe(3);
+    expect(computeHomeTypesRowLimit(3)).toBe(6);
+    // Narrow width still yields at least 1 column
+    expect(computeTypeGridColumnCount(120, 150, 10)).toBe(1);
+    expect(computeHomeTypesRowLimit(0)).toBe(2);
+  });
+
+  it("sorts home object types by recent activity, count, or sidebar custom order", () => {
+    const mkType = (
+      id: string,
+      opts: Partial<Pick<ObjectType, "objectCount" | "sortOrder" | "isBuiltin" | "createdAt">>,
+    ): ObjectType => ({
+      id,
+      spaceId: "sp1",
+      slug: id,
+      name: id,
+      pluralName: `${id}s`,
+      description: "",
+      icon: "file-text",
+      color: "#9333EA",
+      layout: "standard",
+      isBuiltin: opts.isBuiltin ?? true,
+      sortOrder: opts.sortOrder ?? 0,
+      propertiesSchema: [],
+      uiConfig: {},
+      objectCount: opts.objectCount ?? 0,
+      createdAt: opts.createdAt,
+    });
+
+    const types: ObjectType[] = [
+      mkType("page", { objectCount: 25, sortOrder: 1, isBuiltin: true, createdAt: "2026-01-01T00:00:00Z" }),
+      mkType("book", { objectCount: 8, sortOrder: 2, isBuiltin: true, createdAt: "2026-01-01T00:00:00Z" }),
+      mkType("empty_builtin", { objectCount: 0, sortOrder: 3, isBuiltin: true, createdAt: "2026-01-01T00:00:00Z" }),
+      mkType("imported_custom", { objectCount: 12, sortOrder: 4, isBuiltin: false, createdAt: "2026-11-27T09:00:00Z" }),
+      mkType("fresh_empty_custom", { objectCount: 0, sortOrder: 5, isBuiltin: false, createdAt: "2026-11-27T10:00:00Z" }),
+    ];
+
+    const activities: TypeLastActivity[] = [
+      {
+        typeId: "page",
+        lastCreatedAt: "2026-11-20T10:00:00Z",
+        lastUpdatedAt: "2026-11-26T12:00:00Z",
+      },
+      {
+        typeId: "book",
+        lastCreatedAt: "2026-11-27T08:00:00Z",
+        lastUpdatedAt: "2026-11-27T08:00:00Z",
+      },
+      // Imported custom type has older objects despite recent type creation timestamp
+      {
+        typeId: "imported_custom",
+        lastCreatedAt: "2025-05-01T00:00:00Z",
+        lastUpdatedAt: "2025-06-01T00:00:00Z",
+      },
+    ];
+
+    // Recent: newly created empty custom (11-27T10) -> book (11-27T08) -> page (11-26T12) -> imported_custom (2025-06) -> empty_builtin (none)
+    expect(sortObjectTypesForHome(types, "recent", activities).map((t) => t.id)).toEqual([
+      "fresh_empty_custom",
+      "book",
+      "page",
+      "imported_custom",
+      "empty_builtin",
+    ]);
+
+    // Count: descending objectCount, tie-break by sortOrder
+    expect(sortObjectTypesForHome(types, "count", activities).map((t) => t.id)).toEqual([
+      "page",
+      "imported_custom",
+      "book",
+      "empty_builtin",
+      "fresh_empty_custom",
+    ]);
+
+    // Custom: preserves sidebar sortOrder
+    expect(sortObjectTypesForHome(types, "custom", activities).map((t) => t.id)).toEqual([
+      "page",
+      "book",
+      "empty_builtin",
+      "imported_custom",
+      "fresh_empty_custom",
+    ]);
+  });
+
+  it("derives fallback type activities from bootstrap recentObjects cleanly", () => {
+    const mkSummary = (
+      id: string,
+      typeId: string,
+      createdAt: string,
+      updatedAt: string,
+    ): ObjectSummary => ({
+      id,
+      spaceId: "sp1",
+      typeId,
+      typeSlug: typeId,
+      typeName: typeId,
+      typeIcon: "file-text",
+      typeColor: "#2563EB",
+      title: id,
+      subtitle: "",
+      icon: null,
+      coverColor: null,
+      coverMediaId: null,
+      wideMode: false,
+      dailyDate: null,
+      properties: {},
+      excerpt: "",
+      pinned: false,
+      isConfidential: false,
+      isDeleted: false,
+      deletedAt: null,
+      wordCount: 0,
+      backlinkCount: 0,
+      revision: 1,
+      createdDay: createdAt.slice(0, 10),
+      tagIds: [],
+      collectionIds: [],
+      createdAt,
+      updatedAt,
+    });
+
+    const fallback = buildFallbackTypeActivities([
+      mkSummary("o1", "t1", "2026-11-20T01:00:00Z", "2026-11-25T05:00:00Z"),
+      mkSummary("o2", "t1", "2026-11-22T01:00:00Z", "2026-11-24T05:00:00Z"),
+      mkSummary("o3", "t2", "2026-11-26T01:00:00Z", "2026-11-26T01:00:00Z"),
+    ]);
+
+    const t1 = fallback.find((r) => r.typeId === "t1");
+    const t2 = fallback.find((r) => r.typeId === "t2");
+    expect(t1).toEqual({
+      typeId: "t1",
+      lastCreatedAt: "2026-11-22T01:00:00Z",
+      lastUpdatedAt: "2026-11-25T05:00:00Z",
+    });
+    expect(t2).toEqual({
+      typeId: "t2",
+      lastCreatedAt: "2026-11-26T01:00:00Z",
+      lastUpdatedAt: "2026-11-26T01:00:00Z",
+    });
   });
 });

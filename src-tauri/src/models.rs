@@ -55,6 +55,8 @@ pub struct ObjectType {
     #[serde(default)]
     pub default_template_id: Option<String>,
     pub object_count: i64,
+    #[serde(default)]
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,6 +500,14 @@ pub struct TypeWeeklyCount {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TypeLastActivity {
+    pub type_id: String,
+    pub last_created_at: Option<String>,
+    pub last_updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OnThisDayItem {
     pub label_kind: String, // "years_ago" | "one_month_ago"
     pub years_ago: i64,
@@ -526,6 +536,7 @@ pub struct SpaceDashboard {
     pub available_years: Vec<i32>,
     pub activity_days: Vec<DashboardActivityDay>,
     pub type_weekly_counts: Vec<TypeWeeklyCount>,
+    pub type_last_activities: Vec<TypeLastActivity>,
     pub recent_created: Vec<ObjectSummary>,
     pub recent_updated: Vec<ObjectSummary>,
     pub pinned_objects: Vec<ObjectSummary>,

@@ -281,6 +281,7 @@ pub(super) fn map_object_type_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<O
         ui_config,
         default_template_id: row.get(13)?,
         object_count: row.get(14)?,
+        created_at: row.get(15)?,
     })
 }
 

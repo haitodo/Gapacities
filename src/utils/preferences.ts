@@ -9,6 +9,7 @@ export type HeatmapMode = "all" | "created" | "updated";
 export type HeatmapRangeMode = "rolling" | "year";
 export type HomeRecentTab = "created" | "updated" | "pinned";
 export type HomeRecentViewMode = "grid" | "list";
+export type HomeTypeSortMode = "recent" | "count" | "custom";
 export type HeatmapColorId =
   | "purple"
   | "violet"
@@ -47,6 +48,7 @@ export interface HomePreferences {
   heatmapRangeMode: HeatmapRangeMode;
   recentTab: HomeRecentTab;
   recentViewMode: HomeRecentViewMode;
+  typesSortMode: HomeTypeSortMode;
 }
 
 export const DEFAULT_HOME_PREFS: HomePreferences = {
@@ -56,6 +58,7 @@ export const DEFAULT_HOME_PREFS: HomePreferences = {
   heatmapRangeMode: "rolling",
   recentTab: "created",
   recentViewMode: "grid",
+  typesSortMode: "recent",
 };
 
 export const UI_FONT_STACKS: Record<UiFontPreset, string> = {
@@ -241,6 +244,12 @@ export function parseHomePreferences(raw: unknown): HomePreferences {
       parsed.recentViewMode === "grid" || parsed.recentViewMode === "list"
         ? parsed.recentViewMode
         : DEFAULT_HOME_PREFS.recentViewMode,
+    typesSortMode:
+      parsed.typesSortMode === "recent" ||
+      parsed.typesSortMode === "count" ||
+      parsed.typesSortMode === "custom"
+        ? parsed.typesSortMode
+        : DEFAULT_HOME_PREFS.typesSortMode,
   };
 }
 

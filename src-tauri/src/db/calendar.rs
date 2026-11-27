@@ -537,13 +537,15 @@ impl Database {
         let mut created_last_week: i64 = 0;
         let mut created_this_month: i64 = 0;
         let mut type_week_map: HashMap<String, i64> = HashMap::new();
+        let mut type_activity_map: HashMap<String, (Option<String>, Option<String>)> =
+            HashMap::new();
         let mut today_daily_note_id: Option<String> = None;
         let mut today_daily_has_content = false;
         let mut rediscover_candidates: Vec<String> = Vec::new();
 
         {
             let mut stmt = self.conn.prepare_cached(
-                "SELECT id, type_id, created_day, updated_at, revision, daily_date, word_count
+                "SELECT id, type_id, created_day, created_at, updated_at, revision, daily_date, word_count
                  FROM objects
                  WHERE space_id = ?1 AND deleted_at IS NULL
                  ORDER BY id ASC",
@@ -554,14 +556,27 @@ impl Database {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, i64>(6)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, i64>(7)?,
                 ))
             })? {
-                let (oid, type_id, created_day, updated_at, revision, daily_date, wc) = r?;
+                let (oid, type_id, created_day, created_at, updated_at, revision, daily_date, wc) = r?;
                 total_objects += 1;
                 total_words += wc;
+
+                {
+                    let (max_created, max_updated) = type_activity_map
+                        .entry(type_id.clone())
+                        .or_insert((None, None));
+                    if max_created.as_deref().is_none_or(|cur| created_at.as_str() > cur) {
+                        *max_created = Some(created_at);
+                    }
+                    if max_updated.as_deref().is_none_or(|cur| updated_at.as_str() > cur) {
+                        *max_updated = Some(updated_at.clone());
+                    }
+                }
 
                 if created_day >= this_week_start && created_day <= today_str {
                     created_this_week += 1;
@@ -611,6 +626,15 @@ impl Database {
             .map(|(type_id, created_this_week)| TypeWeeklyCount {
                 type_id,
                 created_this_week,
+            })
+            .collect();
+
+        let type_last_activities: Vec<TypeLastActivity> = type_activity_map
+            .into_iter()
+            .map(|(type_id, (last_created_at, last_updated_at))| TypeLastActivity {
+                type_id,
+                last_created_at,
+                last_updated_at,
             })
             .collect();
 
@@ -860,6 +884,7 @@ impl Database {
             available_years,
             activity_days,
             type_weekly_counts,
+            type_last_activities,
             recent_created,
             recent_updated,
             pinned_objects,

@@ -6304,6 +6304,27 @@ li.ProseMirror-selectednode:after {
   font-variant-numeric: tabular-nums;
 }
 
+.home-types-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.home-types-sort-seg button {
+  font-size: 12px;
+  padding: 0 9px;
+}
+
+.home-types-toggle-btn {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.home-types-toggle-btn:hover {
+  color: var(--text-primary);
+}
+
 /* Type Composition Bar */
 .home-type-bar {
   display: flex;

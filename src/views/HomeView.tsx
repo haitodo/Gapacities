@@ -14,6 +14,7 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Compass,
   Flame,
   History,
@@ -41,11 +42,17 @@ import type {
 import { StudioIcon } from "../components/Icon";
 import { formatShortDate, getLocalTodayYmd, parseYmd } from "../utils/dates";
 import {
+  HOME_TYPES_COLLAPSED_ROWS,
+  buildFallbackTypeActivities,
   buildHeatmapGrid,
+  computeHomeTypesRowLimit,
   computePeriodActiveDayCounts,
   computeTypeDistribution,
+  computeTypeGridColumnCount,
   getHeatmapClickSubTab,
   getTimeOfDayGreetingKey,
+  parseGridTrackCount,
+  sortObjectTypesForHome,
   type HeatmapCell,
   type HeatmapPeriod,
 } from "../utils/homeMetrics";
@@ -646,10 +653,40 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [dashboard, setDashboard] = useState<SpaceDashboard | null>(null);
   const [loading, setLoading] = useState(true);
   const [togglingTaskIds, setTogglingTaskIds] = useState<Set<string>>(() => new Set());
+  const [typesExpanded, setTypesExpanded] = useState(false);
+  const [typeGridCols, setTypeGridCols] = useState(4);
   const loadedSpaceIdRef = useRef<string | null>(null);
   const dashboardSeqRef = useRef(0);
+  const typeGridRef = useRef<HTMLDivElement | null>(null);
 
   const spaceId = bootstrap.activeSpace.id;
+
+  useEffect(() => {
+    setTypesExpanded(false);
+  }, [spaceId]);
+
+  useLayoutEffect(() => {
+    const el = typeGridRef.current;
+    if (!el) return;
+    const measure = () => {
+      const cs = window.getComputedStyle(el);
+      const trackCount = parseGridTrackCount(cs.gridTemplateColumns);
+      if (trackCount > 0) {
+        setTypeGridCols((prev) => (prev === trackCount ? prev : trackCount));
+        return;
+      }
+      const width = el.clientWidth;
+      const gap = Number.parseFloat(cs.columnGap || cs.gap || "10") || 10;
+      const minCard = width <= 620 ? 150 : 195;
+      const fallback = computeTypeGridColumnCount(width, minCard, gap);
+      setTypeGridCols((prev) => (prev === fallback ? prev : fallback));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const fetchDashboard = useCallback(
     async (silent = false) => {
@@ -695,6 +732,34 @@ export const HomeView: React.FC<HomeViewProps> = ({
     () => computeTypeDistribution(bootstrap.objectTypes),
     [bootstrap.objectTypes],
   );
+
+  const effectiveTypeActivities = useMemo(
+    () =>
+      dashboard?.typeLastActivities ??
+      buildFallbackTypeActivities(bootstrap.recentObjects),
+    [dashboard?.typeLastActivities, bootstrap.recentObjects],
+  );
+
+  const sortedObjectTypes = useMemo(
+    () =>
+      sortObjectTypesForHome(
+        bootstrap.objectTypes,
+        homePrefs.typesSortMode,
+        effectiveTypeActivities,
+      ),
+    [bootstrap.objectTypes, homePrefs.typesSortMode, effectiveTypeActivities],
+  );
+
+  const maxCollapsedTypes = computeHomeTypesRowLimit(
+    typeGridCols,
+    HOME_TYPES_COLLAPSED_ROWS,
+  );
+  const hasHiddenTypes = sortedObjectTypes.length > maxCollapsedTypes;
+  const hiddenTypesCount = Math.max(0, sortedObjectTypes.length - maxCollapsedTypes);
+  const visibleObjectTypes =
+    typesExpanded || !hasHiddenTypes
+      ? sortedObjectTypes
+      : sortedObjectTypes.slice(0, maxCollapsedTypes);
 
   const tagsById = useMemo(() => {
     const m = new Map(bootstrap.tags.map((tg) => [tg.id, tg]));
@@ -933,14 +998,70 @@ export const HomeView: React.FC<HomeViewProps> = ({
               <h2>{t("home.types.title")}</h2>
               <span className="home-section-count">{bootstrap.objectTypes.length}</span>
             </div>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={onOpenTypeStudio}
-            >
-              <Plus size={13} />
-              <span>{t("home.types.addType")}</span>
-            </button>
+            <div className="home-types-tools">
+              <div
+                className="segmented home-types-sort-seg"
+                role="tablist"
+                aria-label={t("home.types.sortAria")}
+              >
+                {(
+                  [
+                    {
+                      id: "recent",
+                      label: t("home.types.sortRecent"),
+                      tooltip: t("home.types.sortRecentTooltip"),
+                    },
+                    {
+                      id: "count",
+                      label: t("home.types.sortCount"),
+                      tooltip: t("home.types.sortCountTooltip"),
+                    },
+                    {
+                      id: "custom",
+                      label: t("home.types.sortCustom"),
+                      tooltip: t("home.types.sortCustomTooltip"),
+                    },
+                  ] as const
+                ).map((mode) => (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={homePrefs.typesSortMode === mode.id}
+                    className={`seg-btn ${homePrefs.typesSortMode === mode.id ? "active" : ""}`}
+                    title={mode.tooltip}
+                    onClick={() => onChangeHomePrefs({ typesSortMode: mode.id })}
+                  >
+                    {mode.label}
+                  </button>
+                ))}
+              </div>
+              {hasHiddenTypes && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost home-types-toggle-btn"
+                  aria-expanded={typesExpanded}
+                  onClick={() => setTypesExpanded((v) => !v)}
+                >
+                  <span>
+                    {typesExpanded
+                      ? t("home.types.showLess")
+                      : t("home.types.showAll", {
+                          count: hiddenTypesCount.toLocaleString(locale),
+                        })}
+                  </span>
+                  {typesExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={onOpenTypeStudio}
+              >
+                <Plus size={13} />
+                <span>{t("home.types.addType")}</span>
+              </button>
+            </div>
           </div>
 
           {/* Slim Type Composition Bar (Knowledge Balance Overview) */}
@@ -975,8 +1096,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
           )}
 
-          <div className="home-type-grid">
-            {bootstrap.objectTypes.map((ot) => {
+          <div className="home-type-grid" ref={typeGridRef}>
+            {visibleObjectTypes.map((ot) => {
               const weekCount = typeWeeklyMap.get(ot.id) ?? 0;
               return (
                 <div

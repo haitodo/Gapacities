@@ -648,7 +648,7 @@ impl Database {
             "SELECT ot.id, ot.space_id, ot.slug, ot.name, ot.plural_name, ot.description,
                     ot.icon, ot.color, ot.layout, ot.is_builtin, ot.sort_order,
                     ot.properties_schema, ot.ui_config_json, ot.default_template_id,
-                    COALESCE(oc.cnt, 0) AS cnt
+                    COALESCE(oc.cnt, 0) AS cnt, ot.created_at
              FROM object_types ot
              LEFT JOIN (
                  SELECT type_id, COUNT(*) AS cnt
@@ -830,7 +830,8 @@ impl Database {
             "SELECT ot.id, ot.space_id, ot.slug, ot.name, ot.plural_name, ot.description,
                     ot.icon, ot.color, ot.layout, ot.is_builtin, ot.sort_order,
                     ot.properties_schema, ot.ui_config_json, ot.default_template_id,
-                    (SELECT COUNT(*) FROM objects o WHERE o.space_id = ot.space_id AND o.type_id = ot.id AND o.deleted_at IS NULL) AS cnt
+                    (SELECT COUNT(*) FROM objects o WHERE o.space_id = ot.space_id AND o.type_id = ot.id AND o.deleted_at IS NULL) AS cnt,
+                    ot.created_at
              FROM object_types ot
              WHERE ot.id = ?1 AND ot.space_id = ?2",
         )?;

@@ -1,7 +1,12 @@
-import type { DashboardActivityDay, ObjectType } from "../types/models";
+import type {
+  DashboardActivityDay,
+  ObjectSummary,
+  ObjectType,
+  TypeLastActivity,
+} from "../types/models";
 import type { Language } from "../i18n";
 import { addDaysYmd, parseYmd } from "./dates";
-import type { HeatmapMode } from "./preferences";
+import type { HeatmapMode, HomeTypeSortMode } from "./preferences";
 
 export type HeatmapPeriod = "rolling" | number;
 
@@ -407,4 +412,130 @@ export function computeTypeDistribution(
       pct: (objectType.objectCount / total) * 100,
     })),
   };
+}
+
+export const HOME_TYPES_COLLAPSED_ROWS = 2;
+
+export function parseGridTrackCount(gridTemplateColumns: string | null | undefined): number {
+  if (!gridTemplateColumns) return 0;
+  const trimmed = gridTemplateColumns.trim();
+  if (!trimmed || trimmed === "none") return 0;
+  // Ignore raw unresolved CSS functions such as `repeat(...)` (e.g. jsdom / pre-layout)
+  if (trimmed.includes("(")) return 0;
+  return trimmed.split(/\s+/).filter(Boolean).length;
+}
+
+export function computeTypeGridColumnCount(
+  containerWidth: number,
+  minCardWidth = 195,
+  gap = 10,
+): number {
+  if (!Number.isFinite(containerWidth) || containerWidth <= 0) return 4;
+  return Math.max(1, Math.floor((containerWidth + gap) / (minCardWidth + gap)));
+}
+
+export function computeHomeTypesRowLimit(
+  columnCount: number,
+  maxRows = HOME_TYPES_COLLAPSED_ROWS,
+): number {
+  const safeCols = Math.max(1, Math.floor(columnCount));
+  const safeRows = Math.max(1, Math.floor(maxRows));
+  return safeCols * safeRows;
+}
+
+function parseIsoMillis(iso?: string | null): number | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function buildFallbackTypeActivities(recentObjects: ObjectSummary[]): TypeLastActivity[] {
+  const byType = new Map<string, { lastCreatedAt: string | null; lastUpdatedAt: string | null }>();
+  for (const obj of recentObjects) {
+    const cur = byType.get(obj.typeId) ?? { lastCreatedAt: null, lastUpdatedAt: null };
+    const createdMs = parseIsoMillis(obj.createdAt);
+    const curCreatedMs = parseIsoMillis(cur.lastCreatedAt);
+    if (createdMs !== null && (curCreatedMs === null || createdMs > curCreatedMs)) {
+      cur.lastCreatedAt = obj.createdAt;
+    }
+    const updatedMs = parseIsoMillis(obj.updatedAt);
+    const curUpdatedMs = parseIsoMillis(cur.lastUpdatedAt);
+    if (updatedMs !== null && (curUpdatedMs === null || updatedMs > curUpdatedMs)) {
+      cur.lastUpdatedAt = obj.updatedAt;
+    }
+    byType.set(obj.typeId, cur);
+  }
+  const out: TypeLastActivity[] = [];
+  for (const [typeId, v] of byType.entries()) {
+    out.push({ typeId, lastCreatedAt: v.lastCreatedAt, lastUpdatedAt: v.lastUpdatedAt });
+  }
+  return out;
+}
+
+function getTypeRecencyMs(
+  ot: ObjectType,
+  activity: TypeLastActivity | undefined,
+): number | null {
+  if (ot.objectCount > 0) {
+    const createdMs = parseIsoMillis(activity?.lastCreatedAt);
+    const updatedMs = parseIsoMillis(activity?.lastUpdatedAt);
+    if (createdMs !== null && updatedMs !== null) {
+      return Math.max(createdMs, updatedMs);
+    }
+    return createdMs ?? updatedMs;
+  }
+  // Newly created empty custom types stay surfaced so users can add their first item right away,
+  // while unused built-in types stay grouped after active types in sidebar order.
+  if (!ot.isBuiltin) {
+    return parseIsoMillis(ot.createdAt);
+  }
+  return null;
+}
+
+export function sortObjectTypesForHome(
+  objectTypes: ObjectType[],
+  sortMode: HomeTypeSortMode,
+  typeLastActivities?: TypeLastActivity[],
+): ObjectType[] {
+  if (objectTypes.length <= 1) return objectTypes.slice();
+
+  if (sortMode === "custom") {
+    return objectTypes.slice().sort((a, b) => a.sortOrder - b.sortOrder);
+  }
+
+  if (sortMode === "count") {
+    return objectTypes
+      .slice()
+      .sort((a, b) => b.objectCount - a.objectCount || a.sortOrder - b.sortOrder);
+  }
+
+  const activityMap = new Map<string, TypeLastActivity>();
+  for (const row of typeLastActivities ?? []) {
+    activityMap.set(row.typeId, row);
+  }
+
+  const scored = objectTypes.map((ot, idx) => ({
+    ot,
+    idx,
+    recencyMs: getTypeRecencyMs(ot, activityMap.get(ot.id)),
+  }));
+
+  scored.sort((a, b) => {
+    if (a.recencyMs !== null && b.recencyMs !== null) {
+      if (b.recencyMs !== a.recencyMs) return b.recencyMs - a.recencyMs;
+    } else if (a.recencyMs !== null) {
+      return -1;
+    } else if (b.recencyMs !== null) {
+      return 1;
+    }
+    if (b.ot.objectCount !== a.ot.objectCount) {
+      return b.ot.objectCount - a.ot.objectCount;
+    }
+    if (a.ot.sortOrder !== b.ot.sortOrder) {
+      return a.ot.sortOrder - b.ot.sortOrder;
+    }
+    return a.idx - b.idx;
+  });
+
+  return scored.map((entry) => entry.ot);
 }
