@@ -168,6 +168,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [capNewSpaceName, setCapNewSpaceName] = useState("Capacities");
   const [capSkipBoilerplate, setCapSkipBoilerplate] = useState(true);
   const [capMergeWeblinkThumbs, setCapMergeWeblinkThumbs] = useState(true);
+  const [capFetchWeblinkMetadata, setCapFetchWeblinkMetadata] = useState(true);
   const [capImportSource, setCapImportSource] = useState<"zip" | "folder" | null>(null);
   const capImporting = capImportSource !== null;
   const [weblinkAutoFetch, setWeblinkAutoFetch] = useState(() => isWeblinkAutoFetchEnabled());
@@ -600,6 +601,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         sourceKind,
         skipBoilerplateAndEmptyLogs: capSkipBoilerplate,
         mergeWeblinkPreviewImages: capMergeWeblinkThumbs,
+        fetchWeblinkMetadata: capFetchWeblinkMetadata,
       });
       if (!report) return;
       if (
@@ -618,13 +620,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               skipped: report.skipped,
             })
           : "";
+      const enrichSuffix =
+        report.weblinkEnrichQueued && report.weblinkEnrichQueued > 0
+          ? t("settings.capacities.toast.weblinkEnrichSuffix", {
+              count: report.weblinkEnrichQueued,
+            })
+          : "";
       onToast(
         t("settings.capacities.toast.imported", {
           objects: report.importedObjects,
           media: report.importedMedia,
           types: report.createdTypes ?? 0,
           links: report.resolvedLinks ?? 0,
-        }) + skippedSuffix,
+        }) +
+          skippedSuffix +
+          enrichSuffix,
         "success",
       );
     } catch (err) {
@@ -3478,6 +3488,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           onChange={(e) => setCapMergeWeblinkThumbs(e.target.checked)}
                         />
                         <span>{t("settings.capacities.optMergeWeblinkThumbs")}</span>
+                      </label>
+                      <label style={{ display: "inline-flex", alignItems: "flex-start", gap: 7, cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          style={{ marginTop: 3 }}
+                          checked={capFetchWeblinkMetadata}
+                          onChange={(e) => setCapFetchWeblinkMetadata(e.target.checked)}
+                        />
+                        <span>
+                          <span>{t("settings.capacities.optFetchWeblinkMetadata")}</span>
+                          <span style={{ display: "block", fontSize: 11.5, color: "var(--text-muted)", marginTop: 1 }}>
+                            {t("settings.capacities.optFetchWeblinkMetadataHint")}
+                          </span>
+                        </span>
                       </label>
                     </div>
                   </div>

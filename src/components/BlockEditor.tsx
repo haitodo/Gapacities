@@ -416,6 +416,14 @@ const EmbeddedObjectCard: React.FC<{
     };
   }, [refObjectId]);
 
+  useEffect(() => {
+    return subscribeObjectUpdated((updated) => {
+      if (updated.object.id === refObjectId) {
+        setDetail(updated);
+      }
+    });
+  }, [refObjectId]);
+
   if (loadFailed) {
     return (
       <div className="embed-ref-inline" style={{ opacity: 0.7 }}>

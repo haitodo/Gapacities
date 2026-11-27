@@ -359,6 +359,12 @@ pub struct ImportBundleReport {
     pub resolved_links: usize,
     #[serde(default)]
     pub target_space_id: Option<String>,
+    #[serde(default)]
+    pub imported_weblink_ids: Vec<String>,
+    #[serde(default)]
+    pub weblink_enrich_job_id: Option<String>,
+    #[serde(default)]
+    pub weblink_enrich_queued: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -376,6 +382,30 @@ pub struct CapacitiesImportOptions {
     pub skip_boilerplate_and_empty_logs: bool,
     #[serde(default = "default_true")]
     pub merge_weblink_preview_images: bool,
+    #[serde(default)]
+    pub fetch_weblink_metadata: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeblinkEnrichStartResult {
+    pub job_id: Option<String>,
+    pub queued: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeblinkEnrichProgressEvent {
+    pub job_id: String,
+    pub space_id: String,
+    pub total: usize,
+    pub completed: usize,
+    pub enriched: usize,
+    pub failed: usize,
+    pub done: bool,
+    pub cancelled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_object: Option<ObjectDetail>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

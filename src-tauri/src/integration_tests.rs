@@ -3800,6 +3800,7 @@ fn capacities_zip_streaming_import_preserves_types_embeds_tables_tags_and_timest
             source_kind: "zip".into(),
             skip_boilerplate_and_empty_logs: true,
             merge_weblink_preview_images: true,
+            fetch_weblink_metadata: false,
         },
         None,
     )
@@ -3940,6 +3941,208 @@ fn capacities_zip_streaming_import_preserves_types_embeds_tables_tags_and_timest
 }
 
 #[test]
+fn capacities_imported_weblinks_enrich_metadata_preserving_existing_fields_and_timestamps() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let guard = TempVaultGuard(temp_vault("cap_weblink_enrich"));
+    let dir = guard.0.clone();
+    let png_ogp_existing = make_tiny_png(240, 120, 40);
+    let png_ogp_fetched = make_tiny_png(40, 160, 240);
+
+    let mut zip_buf: Vec<u8> = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_buf));
+        let opt = SimpleFileOptions::default();
+
+        // Weblink A: missing title (`Untitled`), missing description, missing previewImage, missing favicon
+        zw.start_file("Notes/Weblinks/Untitled.md", opt).unwrap();
+        zw.write_all(
+            b"---\ntype: Weblink\ntitle: Untitled\ndescription: null\npreviewImage: null\nurl: 'https://example.com/guide'\ndomain: example.com\ncreatedAt: '2025-05-01T10:00:00.000Z'\nlastUpdated: '2025-05-02T12:00:00.000Z'\n---\n\n# Untitled\n\nPersonal memo body.\n",
+        )
+        .unwrap();
+
+        // OGP preview image object for Weblink B
+        zw.start_file("Notes/Images/Untitled (99).md", opt).unwrap();
+        zw.write_all(
+            b"---\ntype: Image\ntitle: Untitled\n---\n\n# Untitled\n\nMedia: ![Image](./Media/Untitled%20(99).png)\n",
+        )
+        .unwrap();
+        zw.start_file("Notes/Images/Media/Untitled (99).png", opt)
+            .unwrap();
+        zw.write_all(&png_ogp_existing).unwrap();
+
+        // Weblink B: already has custom title, description, and previewImage cover (only lacks favicon & polished site_name)
+        zw.start_file("Notes/Weblinks/Custom Rust Title.md", opt)
+            .unwrap();
+        zw.write_all(
+            b"---\ntype: Weblink\ntitle: Custom Rust Title\ndescription: User summary\npreviewImage: '[Untitled](../Images/Untitled%20(99).md)'\nurl: 'https://blog.rust-lang.org/'\ndomain: blog.rust-lang.org\ncreatedAt: '2025-08-10T14:22:33.000Z'\nlastUpdated: '2025-08-11T09:00:00.000Z'\n---\n\n# Custom Rust Title\n",
+        )
+        .unwrap();
+
+        zw.finish().unwrap();
+    }
+
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+    let report = crate::capacities_import::import_capacities_zip_reader(
+        rt.db_mut().unwrap(),
+        "Capacities (2026-04-05 12-00-00).zip",
+        Cursor::new(&zip_buf),
+        &CapacitiesImportOptions {
+            space_id: None,
+            create_new_space: true,
+            new_space_name: Some("Weblink Enrich Test".into()),
+            source_kind: "zip".into(),
+            skip_boilerplate_and_empty_logs: true,
+            merge_weblink_preview_images: true,
+            fetch_weblink_metadata: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(report.imported_weblink_ids.len(), 2);
+    let target_sid = report.target_space_id.clone().unwrap();
+
+    let targets = rt
+        .db()
+        .unwrap()
+        .collect_weblink_enrichment_targets(&target_sid, Some(&report.imported_weblink_ids), None)
+        .unwrap();
+    assert_eq!(targets.len(), 2);
+
+    let target_a = targets
+        .iter()
+        .find(|t| t.url == "https://example.com/guide")
+        .unwrap();
+    assert!(target_a.needs.needs_title);
+    assert!(target_a.needs.needs_subtitle);
+    assert!(target_a.needs.needs_cover);
+    assert!(target_a.needs.needs_favicon);
+
+    let target_b = targets
+        .iter()
+        .find(|t| t.url == "https://blog.rust-lang.org/")
+        .unwrap();
+    assert!(!target_b.needs.needs_title);
+    assert!(!target_b.needs.needs_subtitle);
+    assert!(!target_b.needs.needs_cover);
+    assert!(target_b.needs.needs_favicon);
+
+    let before_b = rt
+        .db()
+        .unwrap()
+        .get_object_detail(&target_b.object_id, None)
+        .unwrap();
+    let original_cover_b = before_b.object.cover_media_id.clone().unwrap();
+
+    // Enrich Weblink A: fills title, subtitle, cover thumbnail, favicon, site_name, author while preserving timestamps
+    let meta_a = WeblinkMetadata {
+        url: "https://example.com/guide".into(),
+        canonical_url: "https://example.com/guide".into(),
+        title: "PKM Complete Handbook".into(),
+        description: "Comprehensive guide to object-based note-taking.".into(),
+        site_name: "Example Handbook".into(),
+        author: Some("Jane Author".into()),
+        image_url: Some("https://example.com/og.png".into()),
+        favicon_url: Some("https://example.com/favicon.png".into()),
+        thumbnail_mime: Some("image/png".into()),
+        thumbnail_base64: None,
+        thumbnail_filename: Some("weblink_cover.png".into()),
+        favicon_data_url: Some("data:image/png;base64,iVBORw0KGgo=".into()),
+        fetched: true,
+        error_hint: None,
+    };
+    let enriched_a = rt
+        .db_mut()
+        .unwrap()
+        .apply_weblink_enrichment(&target_a.object_id, &meta_a, Some(&png_ogp_fetched), None)
+        .unwrap()
+        .expect("Weblink A must be enriched");
+    assert_eq!(enriched_a.object.title, "PKM Complete Handbook");
+    assert_eq!(
+        enriched_a.object.subtitle,
+        "Comprehensive guide to object-based note-taking."
+    );
+    assert!(enriched_a.object.cover_media_id.is_some());
+    assert!(enriched_a.asset_refs.contains_key("cover"));
+    assert_eq!(
+        enriched_a.object.properties["faviconDataUrl"],
+        "data:image/png;base64,iVBORw0KGgo="
+    );
+    assert_eq!(enriched_a.object.properties["source"], "Example Handbook");
+    assert_eq!(enriched_a.object.properties["author"], "Jane Author");
+    assert_eq!(enriched_a.object.created_at, "2025-05-01T10:00:00Z");
+    assert_eq!(enriched_a.object.updated_at, "2025-05-02T12:00:00Z");
+    assert_eq!(enriched_a.object.revision, 2);
+
+    // Newly fetched title & subtitle must be searchable via FTS5
+    let hits = rt
+        .db()
+        .unwrap()
+        .search_objects(&target_sid, "Handbook", 10, None)
+        .unwrap();
+    assert!(hits.iter().any(|h| h.object_id == target_a.object_id));
+
+    // Enrich Weblink B: preserves custom title, user summary, and original Capacities cover; adds favicon & site_name
+    let meta_b = WeblinkMetadata {
+        url: "https://blog.rust-lang.org/".into(),
+        canonical_url: "https://blog.rust-lang.org/".into(),
+        title: "Rust Blog Official".into(),
+        description: "Official announcements from the Rust team.".into(),
+        site_name: "Rust Blog".into(),
+        author: None,
+        image_url: Some("https://blog.rust-lang.org/og.png".into()),
+        favicon_url: Some("https://blog.rust-lang.org/favicon.ico".into()),
+        thumbnail_mime: Some("image/png".into()),
+        thumbnail_base64: None,
+        thumbnail_filename: Some("weblink_cover.png".into()),
+        favicon_data_url: Some("data:image/x-icon;base64,AAABAAE=".into()),
+        fetched: true,
+        error_hint: None,
+    };
+    let enriched_b = rt
+        .db_mut()
+        .unwrap()
+        .apply_weblink_enrichment(&target_b.object_id, &meta_b, Some(&png_ogp_fetched), None)
+        .unwrap()
+        .expect("Weblink B must receive favicon & source");
+    assert_eq!(enriched_b.object.title, "Custom Rust Title");
+    assert_eq!(enriched_b.object.subtitle, "User summary");
+    assert_eq!(
+        enriched_b.object.cover_media_id.as_deref(),
+        Some(original_cover_b.as_str())
+    );
+    assert_eq!(
+        enriched_b.object.properties["faviconDataUrl"],
+        "data:image/x-icon;base64,AAABAAE="
+    );
+    assert_eq!(enriched_b.object.properties["source"], "Rust Blog");
+    assert_eq!(enriched_b.object.created_at, "2025-08-10T14:22:33Z");
+    assert_eq!(enriched_b.object.updated_at, "2025-08-11T09:00:00Z");
+
+    // Re-collecting enrichment targets for the space must now be empty (100% idempotent!)
+    let remaining = rt
+        .db()
+        .unwrap()
+        .collect_weblink_enrichment_targets(&target_sid, None, None)
+        .unwrap();
+    assert!(
+        remaining.is_empty(),
+        "Expected 0 remaining weblink enrichment targets, got {}",
+        remaining.len()
+    );
+
+    // Full DB integrity + foreign key check
+    let vmk = rt.crypto.vmk().cloned();
+    let health = backup::verify_vault_health(rt.db().unwrap(), vmk.as_ref()).unwrap();
+    assert!(health.integrity_ok && health.foreign_keys_ok);
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn local_capacities_zip_dry_run_into_temp_encrypted_vault_if_present() {
     let real_zip = if let Some(env_path) = std::env::var_os("GAPACITIES_TEST_CAPACITIES_ZIP") {
         std::path::PathBuf::from(env_path)
@@ -3978,6 +4181,7 @@ fn local_capacities_zip_dry_run_into_temp_encrypted_vault_if_present() {
                 source_kind: "zip".into(),
                 skip_boilerplate_and_empty_logs: true,
                 merge_weblink_preview_images: true,
+                fetch_weblink_metadata: false,
             },
             None,
         )

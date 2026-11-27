@@ -32,6 +32,7 @@ import type {
   Tag,
   TextPreviewPayload,
   VaultHealthReport,
+  WeblinkEnrichStartResult,
   WeblinkMetadata,
   WorkspaceBootPayload,
 } from "../types/models";
@@ -449,6 +450,13 @@ export const api = {
 
   // Weblink Metadata & Safe External URL
   fetchUrlMetadata: (url: string) => invoke<WeblinkMetadata>("fetch_url_metadata", { url }),
+  enrichSpaceWeblinks: (spaceId: string, objectIds?: string[] | null) =>
+    invoke<WeblinkEnrichStartResult>("enrich_space_weblinks", {
+      spaceId,
+      objectIds: objectIds ?? null,
+    }),
+  cancelWeblinkEnrichment: (jobId: string) =>
+    invoke<boolean>("cancel_weblink_enrichment", { jobId }),
   openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 
   // Data Safety & Backups

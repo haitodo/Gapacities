@@ -1338,10 +1338,22 @@ export const en = {
   "settings.capacities.optionsLabel": "Migration options",
   "settings.capacities.optSkipBoilerplate": "Skip Capacities starter sample pages & empty auto-generated logs",
   "settings.capacities.optMergeWeblinkThumbs": "Attach Untitled Weblink OGP thumbnails directly to Weblink covers",
+  "settings.capacities.optFetchWeblinkMetadata": "Automatically fetch Weblink title, summary, thumbnail & site icon from URL",
+  "settings.capacities.optFetchWeblinkMetadataHint": "Fills missing metadata & favicons in the background after import (uses external HTTP with SSRF protection; uncheck for 100% offline import).",
   "settings.capacities.importZipBtn": "Import Capacities .zip",
   "settings.capacities.importFolderBtn": "Import Capacities Folder",
   "settings.capacities.importingBtn": "Importing Capacities archive...",
   "settings.capacities.toast.imported": "Imported {objects} objects, {media} media files, {types} new types, and {links} links from Capacities",
+  "settings.capacities.toast.weblinkEnrichSuffix": " (auto-fetching metadata for {count} Weblinks in background)",
+  "weblink.enrich.progress": "Auto-fetching Weblink cards ({completed} / {total})",
+  "weblink.enrich.cancelling": "Stopping Weblink metadata fetch...",
+  "weblink.enrich.cancelBtn": "Stop",
+  "weblink.enrich.toast.done": "Auto-fetched metadata for {enriched} of {total} Weblinks",
+  "weblink.enrich.toast.cancelled": "Stopped Weblink auto-fetch ({enriched} updated / {completed} of {total} checked)",
+  "weblink.enrich.toast.noneFetched": "Could not retrieve additional metadata for {total} Weblinks",
+  "db.weblink.batchEnrich": "Auto-fetch missing Weblink metadata",
+  "db.weblink.batchEnrichStarted": "Auto-fetching missing metadata for {count} Weblinks in background...",
+  "db.weblink.batchEnrichNone": "All Weblinks already have titles, summaries, thumbnails, and site icons",
 } as const;
 
 export type TranslationKey = keyof typeof en;

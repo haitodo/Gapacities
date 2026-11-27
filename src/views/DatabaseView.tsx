@@ -23,6 +23,7 @@ import {
   Pin,
   PinOff,
   Plus,
+  RefreshCw,
   Rows3,
   Search,
   Settings2,
@@ -1264,6 +1265,27 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                   >
                     <Settings2 size={13.5} />
                     <span>{t("sidebar.objectTypeSettings")}</span>
+                  </button>
+                )}
+                {objectType?.slug === "weblink" && (
+                  <button
+                    className="popover-item"
+                    onClick={async () => {
+                      setOpenMenu(null);
+                      try {
+                        const res = await api.enrichSpaceWeblinks(bootstrap.activeSpace.id);
+                        if (res.queued === 0) {
+                          onToast(t("db.weblink.batchEnrichNone"), "info");
+                        } else {
+                          onToast(t("db.weblink.batchEnrichStarted", { count: res.queued }), "info");
+                        }
+                      } catch (err) {
+                        onToast(extractErrorMessage(err, lang), "error");
+                      }
+                    }}
+                  >
+                    <RefreshCw size={13.5} />
+                    <span>{t("db.weblink.batchEnrich")}</span>
                   </button>
                 )}
                 <div className="popover-sep" />

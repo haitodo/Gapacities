@@ -28,7 +28,7 @@ use url::Url;
 
 use crate::commands::{
     AppState, BlobLeaseTracker, DropTicketStore, PendingExportStore, ReadPool, RuntimeInitState,
-    VaultRuntime,
+    VaultRuntime, WeblinkEnrichJobs,
 };
 use crate::error::AppError;
 use crate::image_sanitizer::ScopedSanitizerPool;
@@ -94,6 +94,8 @@ pub fn run() {
             let pending_exports: Arc<PendingExportStore> = Arc::new(PendingExportStore::default());
             let blob_leases: Arc<BlobLeaseTracker> = Arc::new(BlobLeaseTracker::default());
             let active_ingest_count: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
+            let weblink_enrich_jobs: Arc<WeblinkEnrichJobs> =
+                Arc::new(WeblinkEnrichJobs::default());
             let init_gate: Arc<(Mutex<RuntimeInitState>, Condvar)> =
                 Arc::new((Mutex::new(RuntimeInitState::Initializing), Condvar::new()));
             let (tx_present, rx_present) = mpsc::channel();
@@ -108,6 +110,7 @@ pub fn run() {
                 pending_exports: Arc::clone(&pending_exports),
                 blob_leases: Arc::clone(&blob_leases),
                 active_ingest_count: Arc::clone(&active_ingest_count),
+                weblink_enrich_jobs: Arc::clone(&weblink_enrich_jobs),
                 init_gate: Arc::clone(&init_gate),
                 first_presentation: Mutex::new(Some(tx_present)),
                 window_state: Arc::clone(&window_state_ctrl),
@@ -307,6 +310,7 @@ pub fn run() {
             let wd_san = Arc::clone(&sanitizer_pool);
             let wd_tickets = Arc::clone(&drop_tickets);
             let wd_exports = Arc::clone(&pending_exports);
+            let wd_enrich = Arc::clone(&weblink_enrich_jobs);
             let wd_gate = Arc::clone(&init_gate);
             let wd_app = app.handle().clone();
             std::thread::spawn(move || {
@@ -326,6 +330,7 @@ pub fn run() {
                             wd_san.kill_all();
                             wd_tickets.clear();
                             wd_exports.clear();
+                            wd_enrich.cancel_all();
                             true
                         } else {
                             false
@@ -449,6 +454,8 @@ pub fn run() {
             commands::search_reusable_file_assets,
             commands::promote_asset_to_file_object,
             commands::fetch_url_metadata,
+            commands::enrich_space_weblinks,
+            commands::cancel_weblink_enrichment,
             commands::open_external_url,
             commands::get_vault_health,
             commands::create_snapshot,

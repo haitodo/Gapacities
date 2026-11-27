@@ -354,6 +354,9 @@ export interface ImportBundleReport {
   createdTags?: number;
   resolvedLinks?: number;
   targetSpaceId?: string | null;
+  importedWeblinkIds?: string[];
+  weblinkEnrichJobId?: string | null;
+  weblinkEnrichQueued?: number;
 }
 
 export interface CapacitiesImportOptions {
@@ -363,6 +366,24 @@ export interface CapacitiesImportOptions {
   sourceKind?: "zip" | "folder";
   skipBoilerplateAndEmptyLogs?: boolean;
   mergeWeblinkPreviewImages?: boolean;
+  fetchWeblinkMetadata?: boolean;
+}
+
+export interface WeblinkEnrichStartResult {
+  jobId: string | null;
+  queued: number;
+}
+
+export interface WeblinkEnrichProgressEvent {
+  jobId: string;
+  spaceId: string;
+  total: number;
+  completed: number;
+  enriched: number;
+  failed: number;
+  done: boolean;
+  cancelled: boolean;
+  updatedObject?: ObjectDetail | null;
 }
 
 export interface GraphNode {

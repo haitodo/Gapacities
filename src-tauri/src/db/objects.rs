@@ -713,6 +713,280 @@ impl Database {
         self.get_object_detail(&input.id, dek)
     }
 
+    /// Collect non-deleted Weblink objects in `space_id` (optionally restricted to `only_object_ids`)
+    /// that have a valid HTTP(S) URL and are missing title, description, cover thumbnail, favicon, or source.
+    pub fn collect_weblink_enrichment_targets(
+        &self,
+        space_id: &str,
+        only_object_ids: Option<&[String]>,
+        dek: Option<&[u8; 32]>,
+    ) -> AppResult<Vec<crate::weblink::WeblinkEnrichTarget>> {
+        let candidate_ids: Vec<String> = if let Some(ids) = only_object_ids {
+            let mut seen = HashSet::with_capacity(ids.len());
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                if !id.is_empty() && seen.insert(id.clone()) {
+                    out.push(id.clone());
+                }
+            }
+            out
+        } else {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT o.id
+                 FROM objects o
+                 JOIN object_types ot ON ot.id = o.type_id
+                 WHERE o.space_id = ?1 AND o.deleted_at IS NULL AND ot.slug = 'weblink'
+                 ORDER BY o.created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![space_id], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+
+        let mut targets = Vec::new();
+        for oid in candidate_ids {
+            let Ok(summary) = self.get_object_summary_unmasked(&oid, dek) else {
+                continue;
+            };
+            if summary.is_deleted
+                || summary.space_id != space_id
+                || summary.type_slug != "weblink"
+            {
+                continue;
+            }
+            let Some(raw_url) = summary
+                .properties
+                .get("url")
+                .and_then(|v| v.as_str())
+                .and_then(crate::weblink::extract_raw_http_url)
+            else {
+                continue;
+            };
+            let needs = crate::weblink::assess_weblink_enrich_needs(
+                &summary.title,
+                &summary.subtitle,
+                summary.cover_media_id.as_deref(),
+                &summary.properties,
+                &raw_url,
+            );
+            if !needs.any() {
+                continue;
+            }
+            targets.push(crate::weblink::WeblinkEnrichTarget {
+                object_id: summary.id,
+                space_id: summary.space_id,
+                is_confidential: summary.is_confidential,
+                url: raw_url,
+                needs,
+            });
+        }
+        Ok(targets)
+    }
+
+    /// Merge auto-fetched webpage metadata (title, description, sanitized cover thumbnail, favicon,
+    /// site name, author) into an existing Weblink object without overwriting user edits or
+    /// disturbing original `created_at` / `updated_at` timestamps.
+    pub fn apply_weblink_enrichment(
+        &mut self,
+        object_id: &str,
+        meta: &WeblinkMetadata,
+        clean_cover_png: Option<&[u8]>,
+        dek: Option<&[u8; 32]>,
+    ) -> AppResult<Option<ObjectDetail>> {
+        let existing = match self.get_object_summary_unmasked(object_id, dek) {
+            Ok(s) => s,
+            Err(AppError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if existing.is_deleted || existing.type_slug != "weblink" {
+            return Ok(None);
+        }
+        if existing.is_confidential && dek.is_none() {
+            return Err(AppError::VaultLocked);
+        }
+        let Some(raw_url) = existing
+            .properties
+            .get("url")
+            .and_then(|v| v.as_str())
+            .and_then(crate::weblink::extract_raw_http_url)
+        else {
+            return Ok(None);
+        };
+
+        let existing_has_cover = existing
+            .cover_media_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
+        // Persist sanitized cover thumbnail ONLY if live object still lacks a cover image
+        let stored_cover_id = if meta.fetched
+            && !existing_has_cover
+            && let Some(png_bytes) = clean_cover_png
+            && !png_bytes.is_empty()
+        {
+            match self.store_image_asset_with_protection(
+                &existing.space_id,
+                existing.is_confidential,
+                "weblink_cover.png",
+                png_bytes,
+                crate::win_fs::OriginZone::Internet,
+            ) {
+                Ok(asset) if asset.preview_kind == "image" => Some(asset.id),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let patch = crate::weblink::compute_weblink_enrichment_patch(
+            &existing.title,
+            &existing.subtitle,
+            existing.cover_media_id.as_deref(),
+            &existing.properties,
+            &raw_url,
+            meta,
+            stored_cover_id,
+        );
+        if patch.is_empty() {
+            return Ok(None);
+        }
+
+        let hlc = self.hlc.tick();
+        let raw_phlcs: String = self
+            .conn
+            .prepare_cached("SELECT prop_hlcs_json FROM objects WHERE id = ?1")?
+            .query_row(params![object_id], |r| r.get(0))
+            .unwrap_or_else(|_| "{}".into());
+        let mut prop_hlcs: BTreeMap<String, String> =
+            serde_json::from_str(&raw_phlcs).unwrap_or_default();
+
+        let next_title = match patch.title {
+            Some(t) => {
+                security::validate_text_len(&t, 240, "title")?;
+                t
+            }
+            None => existing.title.clone(),
+        };
+        let next_subtitle = match patch.subtitle {
+            Some(s) => {
+                security::validate_text_len(&s, 500, "subtitle")?;
+                s
+            }
+            None => existing.subtitle.clone(),
+        };
+        let next_cover_media_id = patch
+            .cover_media_id
+            .or_else(|| existing.cover_media_id.clone());
+
+        let next_props_val = match patch.properties {
+            Some(v) => {
+                let old_obj = existing.properties.as_object();
+                let new_obj = v.as_object();
+                if let Some(nm) = new_obj {
+                    for (k, nv) in nm {
+                        if old_obj.and_then(|om| om.get(k)) != Some(nv) {
+                            prop_hlcs.insert(k.clone(), hlc.clone());
+                        }
+                    }
+                }
+                v
+            }
+            None => existing.properties.clone(),
+        };
+        let properties_plain = serde_json::to_string(&next_props_val)?;
+        let prop_hlcs_str = serde_json::to_string(&prop_hlcs)?;
+
+        let fts_needs_rebuild = !existing.is_confidential
+            && (next_title != existing.title || next_subtitle != existing.subtitle);
+
+        let stored_title = encrypt_field_if_conf(
+            existing.is_confidential,
+            dek,
+            object_id,
+            "title",
+            &next_title,
+        )?;
+        let stored_subtitle = encrypt_field_if_conf(
+            existing.is_confidential,
+            dek,
+            object_id,
+            "subtitle",
+            &next_subtitle,
+        )?;
+        let stored_props = encrypt_field_if_conf(
+            existing.is_confidential,
+            dek,
+            object_id,
+            "properties",
+            &properties_plain,
+        )?;
+
+        let current_blocks = self.load_blocks(object_id, dek)?;
+        let block_props_strs: Vec<String> = current_blocks
+            .iter()
+            .map(|b| serde_json::to_string(&b.props).unwrap_or_default())
+            .collect();
+        let block_refs: Vec<PreparedBlockRef<'_>> = current_blocks
+            .iter()
+            .zip(block_props_strs.iter())
+            .map(|(b, ps)| PreparedBlockRef {
+                id: b.id.as_str(),
+                block_type: b.block_type.as_str(),
+                plain_props: ps.as_str(),
+            })
+            .collect();
+        let desired_slots = extract_object_asset_slots(
+            next_cover_media_id.as_deref(),
+            &next_props_val,
+            &block_refs,
+        );
+
+        let tx = self.conn.transaction()?;
+        sync_object_asset_refs_conn(
+            &tx,
+            &existing.space_id,
+            object_id,
+            existing.is_confidential,
+            &desired_slots,
+            &hlc,
+        )?;
+        tx.prepare_cached(
+            "UPDATE objects
+             SET title = ?1, subtitle = ?2, cover_media_id = ?3,
+                 properties_json = ?4, prop_hlcs_json = ?5,
+                 revision = revision + 1, hlc = ?6
+             WHERE id = ?7",
+        )?
+        .execute(params![
+            stored_title,
+            stored_subtitle,
+            next_cover_media_id,
+            stored_props,
+            prop_hlcs_str,
+            &hlc,
+            object_id,
+        ])?;
+
+        if fts_needs_rebuild {
+            rebuild_object_fts_conn(&tx, object_id, dek)?;
+        }
+        record_sync_change_conn(
+            &tx,
+            "object",
+            object_id,
+            Some(&existing.space_id),
+            ChangeOp::Upsert,
+            &hlc,
+        )?;
+        tx.commit()?;
+
+        Ok(Some(self.get_object_detail(object_id, dek)?))
+    }
+
     pub fn duplicate_object(
         &mut self,
         object_id: &str,

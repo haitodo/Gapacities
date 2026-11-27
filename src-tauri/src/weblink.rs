@@ -658,8 +658,284 @@ async fn download_favicon(url_str: &str) -> Option<String> {
     .ok()?
 }
 
+/// Controls optional binary asset downloads during `fetch_url_metadata_with_options`.
+#[derive(Debug, Clone, Copy)]
+pub struct FetchMetadataOptions {
+    pub fetch_thumbnail: bool,
+    pub fetch_favicon: bool,
+}
+
+impl Default for FetchMetadataOptions {
+    fn default() -> Self {
+        Self {
+            fetch_thumbnail: true,
+            fetch_favicon: true,
+        }
+    }
+}
+
+/// Unwrap a raw URL property value that may be either a bare HTTP(S) URL or a Markdown
+/// labeled link (`[Label](https://...)`, as occasionally exported by Capacities).
+pub fn extract_raw_http_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('[')
+        && s.ends_with(')')
+        && let Some(close_bracket) = s.find("](")
+    {
+        let inner = s[close_bracket + 2..s.len() - 1].trim();
+        if normalize_http_url(inner).is_ok() {
+            return Some(inner.to_string());
+        }
+    }
+    if normalize_http_url(s).is_ok() {
+        return Some(s.to_string());
+    }
+    None
+}
+
+/// Returns true when a Weblink's current title is missing or a generic placeholder
+/// (`Untitled`, `Untitled (2)`, `無題`, the raw URL, or bare domain) so auto-fetched page
+/// titles can fill it without overwriting meaningful user-defined titles.
+pub fn is_placeholder_weblink_title(title: &str, raw_url: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower == "untitled" || t == "無題" {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("untitled") {
+        let r = rest.trim();
+        if r.starts_with('(') && r.ends_with(')') {
+            let inner = r[1..r.len() - 1].trim();
+            if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        } else if !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    if let Ok(parsed) = normalize_http_url(raw_url) {
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let bare_host = host.strip_prefix("www.").unwrap_or(&host);
+        let norm_title = lower
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        let norm_url = parsed.as_str().to_ascii_lowercase();
+        let norm_url_stripped = norm_url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        if norm_title == host || norm_title == bare_host || norm_title == norm_url_stripped {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+pub struct WeblinkEnrichTarget {
+    pub object_id: String,
+    pub space_id: String,
+    pub is_confidential: bool,
+    pub url: String,
+    pub needs: WeblinkEnrichNeeds,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeblinkEnrichNeeds {
+    pub needs_title: bool,
+    pub needs_subtitle: bool,
+    pub needs_cover: bool,
+    pub needs_favicon: bool,
+    pub needs_source: bool,
+}
+
+impl WeblinkEnrichNeeds {
+    pub fn any(&self) -> bool {
+        self.needs_title
+            || self.needs_subtitle
+            || self.needs_cover
+            || self.needs_favicon
+            || self.needs_source
+    }
+}
+
+pub fn assess_weblink_enrich_needs(
+    title: &str,
+    subtitle: &str,
+    cover_media_id: Option<&str>,
+    props: &serde_json::Value,
+    raw_url: &str,
+) -> WeblinkEnrichNeeds {
+    let needs_title = is_placeholder_weblink_title(title, raw_url);
+    let needs_subtitle = subtitle.trim().is_empty();
+    let needs_cover = cover_media_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none();
+    let needs_favicon = props
+        .get("faviconDataUrl")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none();
+    let needs_source = props
+        .get("source")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none();
+    WeblinkEnrichNeeds {
+        needs_title,
+        needs_subtitle,
+        needs_cover,
+        needs_favicon,
+        needs_source,
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct WeblinkEnrichPatch {
+    pub title: Option<String>,
+    pub subtitle: Option<String>,
+    pub cover_media_id: Option<String>,
+    pub properties: Option<serde_json::Value>,
+}
+
+impl WeblinkEnrichPatch {
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.subtitle.is_none()
+            && self.cover_media_id.is_none()
+            && self.properties.is_none()
+    }
+}
+
+fn is_raw_hostname_source(source: &str, raw_url: &str) -> bool {
+    let s = source.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return true;
+    }
+    if let Ok(parsed) = normalize_http_url(raw_url) {
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let bare = host.strip_prefix("www.").unwrap_or(&host);
+        return s == host || s == bare;
+    }
+    false
+}
+
+/// Merge fetched webpage metadata into a live Weblink without clobbering existing
+/// non-placeholder titles, user descriptions, or existing cover thumbnails.
+pub fn compute_weblink_enrichment_patch(
+    current_title: &str,
+    current_subtitle: &str,
+    current_cover_media_id: Option<&str>,
+    current_props: &serde_json::Value,
+    raw_url: &str,
+    meta: &WeblinkMetadata,
+    stored_cover_media_id: Option<String>,
+) -> WeblinkEnrichPatch {
+    let mut patch = WeblinkEnrichPatch::default();
+
+    if meta.fetched && is_placeholder_weblink_title(current_title, raw_url) {
+        let cand: String = meta.title.trim().chars().take(240).collect();
+        if !cand.is_empty() && cand != current_title.trim() {
+            patch.title = Some(cand);
+        }
+    }
+
+    if meta.fetched && current_subtitle.trim().is_empty() {
+        let cand: String = meta.description.trim().chars().take(500).collect();
+        if !cand.is_empty() {
+            patch.subtitle = Some(cand);
+        }
+    }
+
+    let has_cover = current_cover_media_id
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if meta.fetched
+        && !has_cover
+        && let Some(cid) = stored_cover_media_id.filter(|s| !s.trim().is_empty())
+    {
+        patch.cover_media_id = Some(cid);
+    }
+
+    let mut props_map = current_props.as_object().cloned().unwrap_or_default();
+    let mut props_changed = false;
+
+    let has_favicon = props_map
+        .get("faviconDataUrl")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_favicon
+        && let Some(ref fav) = meta.favicon_data_url
+        && !fav.trim().is_empty()
+    {
+        props_map.insert(
+            "faviconDataUrl".to_string(),
+            serde_json::Value::String(fav.clone()),
+        );
+        props_changed = true;
+    }
+
+    if meta.fetched {
+        let cur_source = props_map
+            .get("source")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let next_source = meta.site_name.trim();
+        if !next_source.is_empty()
+            && is_raw_hostname_source(cur_source, raw_url)
+            && !cur_source.eq(next_source)
+        {
+            props_map.insert(
+                "source".to_string(),
+                serde_json::Value::String(next_source.to_string()),
+            );
+            props_changed = true;
+        }
+
+        let has_author = props_map
+            .get("author")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_author
+            && let Some(ref author) = meta.author
+            && !author.trim().is_empty()
+        {
+            props_map.insert(
+                "author".to_string(),
+                serde_json::Value::String(author.trim().to_string()),
+            );
+            props_changed = true;
+        }
+    }
+
+    if props_changed {
+        patch.properties = Some(serde_json::Value::Object(props_map));
+    }
+
+    patch
+}
+
 /// Fetch webpage title, description, site name, thumbnail, and favicon safely in background.
 pub async fn fetch_url_metadata(raw_url: &str) -> AppResult<WeblinkMetadata> {
+    fetch_url_metadata_with_options(raw_url, FetchMetadataOptions::default()).await
+}
+
+/// Fetch webpage metadata with configurable binary asset download options.
+pub async fn fetch_url_metadata_with_options(
+    raw_url: &str,
+    opts: FetchMetadataOptions,
+) -> AppResult<WeblinkMetadata> {
     let parsed = normalize_http_url(raw_url)?;
     let fallback_site = clean_site_name(&parsed);
     let fallback_title = fallback_title_from_url(&parsed);
@@ -707,6 +983,24 @@ pub async fn fetch_url_metadata(raw_url: &str) -> AppResult<WeblinkMetadata> {
         && ct.to_ascii_lowercase().starts_with("image/")
         && status.is_success()
     {
+        if !opts.fetch_thumbnail {
+            return Ok(WeblinkMetadata {
+                url: parsed.to_string(),
+                canonical_url: final_url.to_string(),
+                title: fallback_title_from_url(&final_url),
+                description: String::new(),
+                site_name: clean_site_name(&final_url),
+                author: None,
+                image_url: Some(final_url.to_string()),
+                favicon_url: None,
+                thumbnail_mime: None,
+                thumbnail_base64: None,
+                thumbnail_filename: None,
+                favicon_data_url: None,
+                fetched: true,
+                error_hint: None,
+            });
+        }
         if let Ok(bytes) = read_capped_bytes(resp, MAX_THUMBNAIL_BYTES, true).await
             && let Ok(Some((mime, b64, ext))) = tokio::task::spawn_blocking(move || {
                 let mime = security::sniff_safe_image_mime(&bytes).ok()?;
@@ -786,18 +1080,32 @@ pub async fn fetch_url_metadata(raw_url: &str) -> AppResult<WeblinkMetadata> {
 
     // Concurrently download thumbnail & favicon using the shared SSRF-hardened client
     let thumb_fut = async {
-        if let Some(ref img_url) = parsed_meta.image_url {
+        if opts.fetch_thumbnail
+            && status.is_success()
+            && let Some(ref img_url) = parsed_meta.image_url
+        {
             download_thumbnail(img_url).await
         } else {
             None
         }
     };
     let fav_fut = async {
-        if let Some(ref fav_url) = parsed_meta.favicon_url {
-            download_favicon(fav_url).await
-        } else {
-            None
+        if !opts.fetch_favicon {
+            return None;
         }
+        if let Some(ref fav_url) = parsed_meta.favicon_url
+            && let Some(data_url) = download_favicon(fav_url).await
+        {
+            return Some(data_url);
+        }
+        // Fallback to origin `/favicon.ico` when the HTML-linked icon failed or was non-raster
+        if let Ok(root_ico) = final_url.join("/favicon.ico") {
+            let root_str = root_ico.to_string();
+            if parsed_meta.favicon_url.as_deref() != Some(root_str.as_str()) {
+                return download_favicon(&root_str).await;
+            }
+        }
+        None
     };
 
     let (thumb_opt, favicon_data_url) = tokio::join!(thumb_fut, fav_fut);
@@ -964,5 +1272,121 @@ mod tests {
         let (encoded, _, _) = encoding_rs::SHIFT_JIS.encode(html_utf8);
         let decoded = decode_html_bytes(&encoded, None);
         assert!(decoded.contains("日本語タイトルテスト"));
+    }
+
+    #[test]
+    fn extracts_raw_urls_and_detects_placeholder_weblink_titles() {
+        assert_eq!(
+            extract_raw_http_url("https://example.com/path").as_deref(),
+            Some("https://example.com/path")
+        );
+        assert_eq!(
+            extract_raw_http_url("[公式サイト](https://example.com/docs)").as_deref(),
+            Some("https://example.com/docs")
+        );
+        assert!(extract_raw_http_url("javascript:alert(1)").is_none());
+        assert!(extract_raw_http_url("file:///C:/secret.txt").is_none());
+
+        assert!(is_placeholder_weblink_title("", "https://example.com/a"));
+        assert!(is_placeholder_weblink_title("Untitled", "https://example.com/a"));
+        assert!(is_placeholder_weblink_title("Untitled (12)", "https://example.com/a"));
+        assert!(is_placeholder_weblink_title("無題", "https://example.com/a"));
+        assert!(is_placeholder_weblink_title("https://example.com/a/", "https://example.com/a"));
+        assert!(is_placeholder_weblink_title("example.com", "https://www.example.com/a"));
+        assert!(!is_placeholder_weblink_title("Rust Blog", "https://blog.rust-lang.org/"));
+        assert!(!is_placeholder_weblink_title("Letos", "https://letos.org/"));
+    }
+
+    #[test]
+    fn enrichment_merge_fills_missing_fields_without_clobbering_existing_data() {
+        let fetched_meta = WeblinkMetadata {
+            url: "https://example.com/guide".into(),
+            canonical_url: "https://example.com/guide".into(),
+            title: "Fetched Guide Title".into(),
+            description: "Fetched summary text".into(),
+            site_name: "Example Docs".into(),
+            author: Some("Alice".into()),
+            image_url: Some("https://example.com/og.png".into()),
+            favicon_url: Some("https://example.com/favicon.ico".into()),
+            thumbnail_mime: Some("image/png".into()),
+            thumbnail_base64: None,
+            thumbnail_filename: Some("weblink_cover.png".into()),
+            favicon_data_url: Some("data:image/png;base64,AAAA".into()),
+            fetched: true,
+            error_hint: None,
+        };
+
+        // 1. Placeholder title + missing subtitle/cover/favicon + raw domain source -> fills all
+        let props_empty = serde_json::json!({
+            "url": "https://example.com/guide",
+            "source": "example.com"
+        });
+        let needs1 = assess_weblink_enrich_needs(
+            "Untitled",
+            "",
+            None,
+            &props_empty,
+            "https://example.com/guide",
+        );
+        assert!(needs1.needs_title && needs1.needs_subtitle && needs1.needs_cover && needs1.needs_favicon);
+
+        let patch1 = compute_weblink_enrichment_patch(
+            "Untitled",
+            "",
+            None,
+            &props_empty,
+            "https://example.com/guide",
+            &fetched_meta,
+            Some("asset_cover_1".into()),
+        );
+        assert_eq!(patch1.title.as_deref(), Some("Fetched Guide Title"));
+        assert_eq!(patch1.subtitle.as_deref(), Some("Fetched summary text"));
+        assert_eq!(patch1.cover_media_id.as_deref(), Some("asset_cover_1"));
+        let p1_props = patch1.properties.as_ref().unwrap();
+        assert_eq!(p1_props["faviconDataUrl"], "data:image/png;base64,AAAA");
+        assert_eq!(p1_props["source"], "Example Docs");
+        assert_eq!(p1_props["author"], "Alice");
+
+        // 2. Existing custom title/subtitle/cover -> preserves all three, only adds favicon/source/author
+        let patch2 = compute_weblink_enrichment_patch(
+            "My Custom Title",
+            "My custom description",
+            Some("existing_cover"),
+            &props_empty,
+            "https://example.com/guide",
+            &fetched_meta,
+            Some("asset_cover_new".into()),
+        );
+        assert!(patch2.title.is_none());
+        assert!(patch2.subtitle.is_none());
+        assert!(patch2.cover_media_id.is_none());
+        let p2_props = patch2.properties.as_ref().unwrap();
+        assert_eq!(p2_props["faviconDataUrl"], "data:image/png;base64,AAAA");
+        assert_eq!(p2_props["source"], "Example Docs");
+
+        // 3. HTTP error (`fetched: false`) -> never replaces title/subtitle/cover, but applies valid favicon
+        let failed_meta = WeblinkMetadata {
+            fetched: false,
+            title: "403 Forbidden".into(),
+            description: "Access denied".into(),
+            favicon_data_url: Some("data:image/x-icon;base64,BBBB".into()),
+            ..fetched_meta.clone()
+        };
+        let patch3 = compute_weblink_enrichment_patch(
+            "Untitled",
+            "",
+            None,
+            &props_empty,
+            "https://example.com/guide",
+            &failed_meta,
+            Some("asset_cover_err".into()),
+        );
+        assert!(patch3.title.is_none());
+        assert!(patch3.subtitle.is_none());
+        assert!(patch3.cover_media_id.is_none());
+        assert_eq!(
+            patch3.properties.as_ref().unwrap()["faviconDataUrl"],
+            "data:image/x-icon;base64,BBBB"
+        );
     }
 }

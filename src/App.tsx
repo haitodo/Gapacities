@@ -1,12 +1,24 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { CircleDashed, Languages, ListTree, Network, PanelRight, Paperclip, Search } from "lucide-react";
+import {
+  CircleDashed,
+  Globe,
+  Languages,
+  ListTree,
+  Loader2,
+  Network,
+  PanelRight,
+  Paperclip,
+  Search,
+  X,
+} from "lucide-react";
 import { api, extractErrorCode, extractErrorMessage } from "./api/client";
 import { localizeTypeName, localizeTypePlural, translate, useI18n, type Language } from "./i18n";
 import {
   enqueueObjectSave,
   flushAllPendingSaves,
+  notifyObjectUpdated,
   registerFlushHandler,
 } from "./utils/flushRegistry";
 import {
@@ -34,6 +46,7 @@ import type {
   SidePanelItem,
   SpaceBootstrap,
   Tag,
+  WeblinkEnrichProgressEvent,
   WorkspaceBootPayload,
   WorkspaceTab,
 } from "./types/models";
@@ -273,6 +286,15 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   });
   const [simpleModal, setSimpleModal] = useState<null | "space" | "tag" | "collection">(null);
   const [tagEditState, setTagEditState] = useState<null | { tag?: Tag | null; initialName?: string }>(null);
+  const [weblinkEnrichProgress, setWeblinkEnrichProgress] = useState<{
+    jobId: string;
+    spaceId: string;
+    total: number;
+    completed: number;
+    enriched: number;
+    failed: number;
+    cancelling?: boolean;
+  } | null>(null);
   const [tagMergeSource, setTagMergeSource] = useState<Tag | null>(null);
   const [tagDeleteTarget, setTagDeleteTarget] = useState<Tag | null>(null);
   const [settingsState, setSettingsState] = useState<{
@@ -712,6 +734,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         setBootstrap(null);
         setBootObjectDetail(null);
         setActiveObjectDetail(null);
+        setWeblinkEnrichProgress(null);
         api
           .getSecurityStatus()
           .then((s) => {
@@ -1276,6 +1299,73 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
       unDrop?.();
     };
   }, [openObject, pushToast, refreshBootstrap]);
+
+  // Listen for background Weblink metadata enrichment progress (triggered on Capacities import & batch fetch)
+  useEffect(() => {
+    let alive = true;
+    let unEnrich: (() => void) | null = null;
+    try {
+      listen<WeblinkEnrichProgressEvent>("weblink:enrich-progress", (ev) => {
+        if (!alive) return;
+        const p = ev.payload;
+        if (p.updatedObject) {
+          notifyObjectUpdated(p.updatedObject);
+        }
+        if (p.done) {
+          setWeblinkEnrichProgress((prev) => (prev && prev.jobId === p.jobId ? null : prev));
+          if (p.spaceId && p.spaceId === activeSpaceIdRef.current) {
+            void refreshBootstrap(p.spaceId);
+          }
+          if (p.cancelled) {
+            pushToast(
+              translate(langLiveRef.current, "weblink.enrich.toast.cancelled", {
+                enriched: p.enriched,
+                completed: p.completed,
+                total: p.total,
+              }),
+              "info",
+            );
+          } else if (p.enriched > 0) {
+            pushToast(
+              translate(langLiveRef.current, "weblink.enrich.toast.done", {
+                enriched: p.enriched,
+                total: p.total,
+              }),
+              "success",
+            );
+          } else if (p.failed > 0) {
+            pushToast(
+              translate(langLiveRef.current, "weblink.enrich.toast.noneFetched", {
+                total: p.total,
+              }),
+              "info",
+            );
+          }
+          return;
+        }
+        setWeblinkEnrichProgress((prev) => ({
+          jobId: p.jobId,
+          spaceId: p.spaceId,
+          total: p.total,
+          completed: p.completed,
+          enriched: p.enriched,
+          failed: p.failed,
+          cancelling: prev?.jobId === p.jobId ? prev.cancelling : false,
+        }));
+      })
+        .then((fn) => {
+          if (alive) unEnrich = fn;
+          else fn();
+        })
+        .catch(() => {});
+    } catch {
+      // Running outside Tauri (e.g. plain Vite browser dev)
+    }
+    return () => {
+      alive = false;
+      unEnrich?.();
+    };
+  }, [pushToast, refreshBootstrap]);
 
   const syncActiveTabTitle = useCallback(
     (detail: ObjectDetail) => {
@@ -2090,6 +2180,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               setBootstrap(null);
               setBootObjectDetail(null);
               setActiveObjectDetail(null);
+              setWeblinkEnrichProgress(null);
             }
           }}
           onVaultRestored={() => {
@@ -2099,6 +2190,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
             lastDbValuesRef.current = {};
             initialRoutedRef.current = false;
             setActiveSpaceId(null);
+            setWeblinkEnrichProgress(null);
             void loadBootstrap(null);
           }}
           onOpenTagsView={() => navigate({ kind: "tags" })}
@@ -2153,8 +2245,64 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         </div>
       )}
 
-      {/* Toasts */}
+      {/* Toasts & Live Weblink Enrichment Progress */}
       <div className="toast-container">
+        {weblinkEnrichProgress && (
+          <div className="weblink-enrich-toast" role="status" aria-live="polite">
+            <div className="weblink-enrich-toast-row">
+              <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                <Loader2 size={13.5} className="spin" style={{ color: "var(--accent)", flexShrink: 0 }} />
+                <Globe size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                <span
+                  style={{
+                    fontWeight: 550,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {weblinkEnrichProgress.cancelling
+                    ? t("weblink.enrich.cancelling")
+                    : t("weblink.enrich.progress", {
+                        completed: weblinkEnrichProgress.completed,
+                        total: weblinkEnrichProgress.total,
+                      })}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                style={{ height: 22, fontSize: 11, padding: "0 7px", flexShrink: 0 }}
+                disabled={Boolean(weblinkEnrichProgress.cancelling)}
+                onClick={() => {
+                  const jid = weblinkEnrichProgress.jobId;
+                  setWeblinkEnrichProgress((prev) =>
+                    prev && prev.jobId === jid ? { ...prev, cancelling: true } : prev,
+                  );
+                  api.cancelWeblinkEnrichment(jid).catch(() => {});
+                }}
+                title={t("weblink.enrich.cancelBtn")}
+              >
+                <X size={11.5} />
+                <span>{t("weblink.enrich.cancelBtn")}</span>
+              </button>
+            </div>
+            <div className="weblink-enrich-progress-track">
+              <div
+                className="weblink-enrich-progress-fill"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.round(
+                      (weblinkEnrichProgress.completed / Math.max(1, weblinkEnrichProgress.total)) *
+                        100,
+                    ),
+                  )}%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
         {toasts.map((t) => (
           <div key={t.id} className={`toast ${t.kind}`}>
             <span>{t.message}</span>

@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 use serde_json::Value;
-use tauri::{webview::Color, Manager, State, WebviewWindow};
+use tauri::{webview::Color, Emitter, Manager, State, WebviewWindow};
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
@@ -247,6 +247,48 @@ impl IngestCounterGuard {
 impl Drop for IngestCounterGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Tracks active background Weblink metadata enrichment jobs so users can cancel them
+/// and vault-lock / snapshot-restore events abort them immediately.
+#[derive(Default)]
+pub struct WeblinkEnrichJobs {
+    inner: Mutex<HashMap<String, Arc<AtomicBool>>>,
+}
+
+impl WeblinkEnrichJobs {
+    pub fn register(&self, job_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut g) = self.inner.lock() {
+            g.insert(job_id.to_string(), Arc::clone(&flag));
+        }
+        flag
+    }
+
+    pub fn cancel(&self, job_id: &str) -> bool {
+        if let Ok(g) = self.inner.lock()
+            && let Some(flag) = g.get(job_id)
+        {
+            flag.store(true, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
+
+    pub fn cancel_all(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            for flag in g.values() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            g.clear();
+        }
+    }
+
+    pub fn remove(&self, job_id: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.remove(job_id);
+        }
     }
 }
 
@@ -543,6 +585,20 @@ impl VaultRuntime {
             self.db = None;
         }
         self.crypto.require_unlocked()?;
+        let err_msg = self.recovery_error.clone();
+        self.db.as_mut().ok_or_else(|| {
+            AppError::Integrity(err_msg.unwrap_or_else(|| {
+                "データベースを開けません。リカバリ画面から復元してください。".into()
+            }))
+        })
+    }
+
+    /// Mutable DB handle for background workers that must NOT extend the idle auto-lock timer.
+    pub fn db_mut_untouched(&mut self) -> AppResult<&mut Database> {
+        if self.crypto.check_idle_lock() {
+            self.db = None;
+        }
+        self.crypto.require_unlocked_untouched()?;
         let err_msg = self.recovery_error.clone();
         self.db.as_mut().ok_or_else(|| {
             AppError::Integrity(err_msg.unwrap_or_else(|| {
@@ -996,6 +1052,7 @@ pub struct AppState {
     pub pending_exports: Arc<PendingExportStore>,
     pub blob_leases: Arc<BlobLeaseTracker>,
     pub active_ingest_count: Arc<AtomicUsize>,
+    pub weblink_enrich_jobs: Arc<WeblinkEnrichJobs>,
     pub init_gate: Arc<(Mutex<RuntimeInitState>, Condvar)>,
     pub first_presentation: Mutex<Option<mpsc::Sender<()>>>,
     pub window_state: Arc<crate::window_state::WindowStateController>,
@@ -1080,6 +1137,7 @@ where
     let san = Arc::clone(&state.sanitizer_pool);
     let tickets = Arc::clone(&state.drop_tickets);
     let exports = Arc::clone(&state.pending_exports);
+    let enrich_jobs = Arc::clone(&state.weblink_enrich_jobs);
     let gate = Arc::clone(&state.init_gate);
     tauri::async_runtime::spawn_blocking(move || {
         wait_for_runtime_init(&gate)?;
@@ -1098,6 +1156,7 @@ where
             san.kill_all();
             tickets.clear();
             exports.clear();
+            enrich_jobs.cancel_all();
         }
         res
     })
@@ -1395,6 +1454,7 @@ pub async fn lock_vault(state: State<'_, AppState>) -> AppResult<SecurityStatus>
     let san = Arc::clone(&state.sanitizer_pool);
     let tickets = Arc::clone(&state.drop_tickets);
     let exports = Arc::clone(&state.pending_exports);
+    let enrich_jobs = Arc::clone(&state.weblink_enrich_jobs);
     run_blocking(&state, move |rt| {
         if let Ok(mut rp) = pool.lock() {
             rp.clear();
@@ -1402,6 +1462,7 @@ pub async fn lock_vault(state: State<'_, AppState>) -> AppResult<SecurityStatus>
         san.kill_all();
         tickets.clear();
         exports.clear();
+        enrich_jobs.cancel_all();
         rt.lock();
         rt.security_status()
     })
@@ -2984,6 +3045,308 @@ pub async fn store_image_bytes(
 
 // ---------- Weblink Metadata & Safe External URL ----------
 
+const WEBLINK_ENRICH_CONCURRENCY: usize = 6;
+
+async fn wait_for_cancel_or_lock(
+    cancel_flag: &AtomicBool,
+    epoch_arc: &AtomicU64,
+    expected_epoch: u64,
+) {
+    loop {
+        if cancel_flag.load(Ordering::SeqCst)
+            || epoch_arc.load(Ordering::SeqCst) != expected_epoch
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+fn launch_weblink_enrichment_job(
+    app: tauri::AppHandle,
+    state: &State<'_, AppState>,
+    space_id: String,
+    targets: Vec<weblink::WeblinkEnrichTarget>,
+    epoch_arc: Arc<AtomicU64>,
+    expected_epoch: u64,
+) -> WeblinkEnrichStartResult {
+    if targets.is_empty() {
+        return WeblinkEnrichStartResult {
+            job_id: None,
+            queued: 0,
+        };
+    }
+
+    let total = targets.len();
+    let job_id = crate::db::new_id();
+    let cancel_flag = state.weblink_enrich_jobs.register(&job_id);
+    let inner = Arc::clone(&state.inner);
+    let sanitizer_pool = Arc::clone(&state.sanitizer_pool);
+    let jobs_registry = Arc::clone(&state.weblink_enrich_jobs);
+    let active_ingest = Arc::clone(&state.active_ingest_count);
+
+    let _ = app.emit(
+        "weblink:enrich-progress",
+        WeblinkEnrichProgressEvent {
+            job_id: job_id.clone(),
+            space_id: space_id.clone(),
+            total,
+            completed: 0,
+            enriched: 0,
+            failed: 0,
+            done: false,
+            cancelled: false,
+            updated_object: None,
+        },
+    );
+
+    let bg_job_id = job_id.clone();
+    let bg_space_id = space_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ingest_guard = IngestCounterGuard::new(&active_ingest);
+        let queue = Arc::new(Mutex::new(VecDeque::from(targets)));
+        let completed_cnt = Arc::new(AtomicUsize::new(0));
+        let enriched_cnt = Arc::new(AtomicUsize::new(0));
+        let failed_cnt = Arc::new(AtomicUsize::new(0));
+
+        let worker_count = total.min(WEBLINK_ENRICH_CONCURRENCY);
+        let mut handles = Vec::with_capacity(worker_count);
+
+        for _ in 0..worker_count {
+            let app_w = app.clone();
+            let job_id_w = bg_job_id.clone();
+            let space_id_w = bg_space_id.clone();
+            let queue_w = Arc::clone(&queue);
+            let cancel_w = Arc::clone(&cancel_flag);
+            let epoch_w = Arc::clone(&epoch_arc);
+            let inner_w = Arc::clone(&inner);
+            let san_w = Arc::clone(&sanitizer_pool);
+            let completed_w = Arc::clone(&completed_cnt);
+            let enriched_w = Arc::clone(&enriched_cnt);
+            let failed_w = Arc::clone(&failed_cnt);
+
+            handles.push(tauri::async_runtime::spawn(async move {
+                loop {
+                    if cancel_w.load(Ordering::SeqCst)
+                        || epoch_w.load(Ordering::SeqCst) != expected_epoch
+                    {
+                        break;
+                    }
+                    let next_target = queue_w.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some(target) = next_target else {
+                        break;
+                    };
+
+                    let fetch_opts = weblink::FetchMetadataOptions {
+                        fetch_thumbnail: target.needs.needs_cover,
+                        fetch_favicon: target.needs.needs_favicon,
+                    };
+
+                    let meta_res = tokio::select! {
+                        biased;
+                        _ = wait_for_cancel_or_lock(&cancel_w, &epoch_w, expected_epoch) => {
+                            break;
+                        }
+                        res = weblink::fetch_url_metadata_with_options(&target.url, fetch_opts) => res,
+                    };
+
+                    if cancel_w.load(Ordering::SeqCst)
+                        || epoch_w.load(Ordering::SeqCst) != expected_epoch
+                    {
+                        break;
+                    }
+
+                    let meta = match meta_res {
+                        Ok(m) => m,
+                        Err(_) => {
+                            let done_n = completed_w.fetch_add(1, Ordering::SeqCst) + 1;
+                            let fail_n = failed_w.fetch_add(1, Ordering::SeqCst) + 1;
+                            let enr_n = enriched_w.load(Ordering::SeqCst);
+                            let _ = app_w.emit(
+                                "weblink:enrich-progress",
+                                WeblinkEnrichProgressEvent {
+                                    job_id: job_id_w.clone(),
+                                    space_id: space_id_w.clone(),
+                                    total,
+                                    completed: done_n,
+                                    enriched: enr_n,
+                                    failed: fail_n,
+                                    done: false,
+                                    cancelled: false,
+                                    updated_object: None,
+                                },
+                            );
+                            continue;
+                        }
+                    };
+
+                    // Run downloaded thumbnail through isolated CDR sanitizer OUTSIDE vault mutex
+                    let clean_cover_png: Option<Vec<u8>> = if meta.fetched
+                        && target.needs.needs_cover
+                        && let Some(ref b64) = meta.thumbnail_base64
+                    {
+                        let b64_owned = b64.clone();
+                        let san_clone = Arc::clone(&san_w);
+                        let ep_clone = Arc::clone(&epoch_w);
+                        let sid_clone = target.space_id.clone();
+                        let prot = u8::from(target.is_confidential);
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let raw = Zeroizing::new(B64.decode(b64_owned.trim()).ok()?);
+                            let sanitized = san_clone
+                                .sanitize_scoped(
+                                    &ep_clone,
+                                    expected_epoch,
+                                    &sid_clone,
+                                    prot,
+                                    &raw,
+                                    4096,
+                                )
+                                .ok()?;
+                            Some(sanitized.bytes)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+
+                    if cancel_w.load(Ordering::SeqCst)
+                        || epoch_w.load(Ordering::SeqCst) != expected_epoch
+                    {
+                        break;
+                    }
+
+                    // Short atomic commit inside SQLite (never extends idle auto-lock timer!)
+                    let inner_commit = Arc::clone(&inner_w);
+                    let oid_commit = target.object_id.clone();
+                    let meta_fetched = meta.fetched;
+                    let meta_has_favicon = meta
+                        .favicon_data_url
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let commit_res = tauri::async_runtime::spawn_blocking(move || {
+                        let mut guard = inner_commit
+                            .lock()
+                            .map_err(|_| AppError::Database("State lock poisoned".into()))?;
+                        let rt = guard
+                            .as_mut()
+                            .ok_or_else(|| AppError::Database("Vault runtime unavailable".into()))?;
+                        if rt.crypto.current_epoch() != expected_epoch || rt.crypto.is_locked() {
+                            return Err(AppError::VaultLocked);
+                        }
+                        let dek = rt.crypto.dek().copied();
+                        let db = rt.db_mut_untouched()?;
+                        db.apply_weblink_enrichment(
+                            &oid_commit,
+                            &meta,
+                            clean_cover_png.as_deref(),
+                            dek.as_ref(),
+                        )
+                    })
+                    .await
+                    .map_err(|e| AppError::Io(e.to_string()))
+                    .and_then(|r| r);
+
+                    match commit_res {
+                        Ok(Some(detail)) => {
+                            let done_n = completed_w.fetch_add(1, Ordering::SeqCst) + 1;
+                            let enr_n = enriched_w.fetch_add(1, Ordering::SeqCst) + 1;
+                            let fail_n = failed_w.load(Ordering::SeqCst);
+                            let _ = app_w.emit(
+                                "weblink:enrich-progress",
+                                WeblinkEnrichProgressEvent {
+                                    job_id: job_id_w.clone(),
+                                    space_id: space_id_w.clone(),
+                                    total,
+                                    completed: done_n,
+                                    enriched: enr_n,
+                                    failed: fail_n,
+                                    done: false,
+                                    cancelled: false,
+                                    updated_object: Some(detail),
+                                },
+                            );
+                        }
+                        Ok(None) => {
+                            let done_n = completed_w.fetch_add(1, Ordering::SeqCst) + 1;
+                            let fail_n = if !meta_fetched && !meta_has_favicon {
+                                failed_w.fetch_add(1, Ordering::SeqCst) + 1
+                            } else {
+                                failed_w.load(Ordering::SeqCst)
+                            };
+                            let enr_n = enriched_w.load(Ordering::SeqCst);
+                            let _ = app_w.emit(
+                                "weblink:enrich-progress",
+                                WeblinkEnrichProgressEvent {
+                                    job_id: job_id_w.clone(),
+                                    space_id: space_id_w.clone(),
+                                    total,
+                                    completed: done_n,
+                                    enriched: enr_n,
+                                    failed: fail_n,
+                                    done: false,
+                                    cancelled: false,
+                                    updated_object: None,
+                                },
+                            );
+                        }
+                        Err(AppError::VaultLocked) => {
+                            break;
+                        }
+                        Err(_) => {
+                            let done_n = completed_w.fetch_add(1, Ordering::SeqCst) + 1;
+                            let fail_n = failed_w.fetch_add(1, Ordering::SeqCst) + 1;
+                            let enr_n = enriched_w.load(Ordering::SeqCst);
+                            let _ = app_w.emit(
+                                "weblink:enrich-progress",
+                                WeblinkEnrichProgressEvent {
+                                    job_id: job_id_w.clone(),
+                                    space_id: space_id_w.clone(),
+                                    total,
+                                    completed: done_n,
+                                    enriched: enr_n,
+                                    failed: fail_n,
+                                    done: false,
+                                    cancelled: false,
+                                    updated_object: None,
+                                },
+                            );
+                        }
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            let _ = h.await;
+        }
+
+        jobs_registry.remove(&bg_job_id);
+        if epoch_arc.load(Ordering::SeqCst) == expected_epoch {
+            let _ = app.emit(
+                "weblink:enrich-progress",
+                WeblinkEnrichProgressEvent {
+                    job_id: bg_job_id,
+                    space_id: bg_space_id,
+                    total,
+                    completed: completed_cnt.load(Ordering::SeqCst),
+                    enriched: enriched_cnt.load(Ordering::SeqCst),
+                    failed: failed_cnt.load(Ordering::SeqCst),
+                    done: true,
+                    cancelled: cancel_flag.load(Ordering::SeqCst),
+                    updated_object: None,
+                },
+            );
+        }
+    });
+
+    WeblinkEnrichStartResult {
+        job_id: Some(job_id),
+        queued: total,
+    }
+}
+
 #[tauri::command]
 pub async fn fetch_url_metadata(
     state: State<'_, AppState>,
@@ -2991,6 +3354,43 @@ pub async fn fetch_url_metadata(
 ) -> AppResult<WeblinkMetadata> {
     run_blocking(&state, |rt| rt.crypto.require_unlocked()).await?;
     weblink::fetch_url_metadata(&url).await
+}
+
+#[tauri::command]
+pub async fn enrich_space_weblinks(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    space_id: String,
+    object_ids: Option<Vec<String>>,
+) -> AppResult<WeblinkEnrichStartResult> {
+    let sid_clone = space_id.clone();
+    let (targets, epoch_arc, expected_epoch) = run_blocking(&state, move |rt| {
+        let dek = rt.crypto.dek().copied();
+        let ep_arc = Arc::clone(&rt.crypto.session_epoch);
+        let ep_val = rt.crypto.current_epoch();
+        let db = rt.db()?;
+        let targets =
+            db.collect_weblink_enrichment_targets(&sid_clone, object_ids.as_deref(), dek.as_ref())?;
+        Ok((targets, ep_arc, ep_val))
+    })
+    .await?;
+
+    Ok(launch_weblink_enrichment_job(
+        app,
+        &state,
+        space_id,
+        targets,
+        epoch_arc,
+        expected_epoch,
+    ))
+}
+
+#[tauri::command]
+pub fn cancel_weblink_enrichment(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> AppResult<bool> {
+    Ok(state.weblink_enrich_jobs.cancel(&job_id))
 }
 
 #[tauri::command]
@@ -3076,11 +3476,13 @@ pub async fn list_snapshots(
 pub async fn restore_snapshot(state: State<'_, AppState>, filename: String) -> AppResult<()> {
     let pool = Arc::clone(&state.read_pool);
     let san = Arc::clone(&state.sanitizer_pool);
+    let enrich_jobs = Arc::clone(&state.weblink_enrich_jobs);
     run_blocking(&state, move |rt| {
         if let Ok(mut rp) = pool.lock() {
             rp.clear();
         }
         san.kill_all();
+        enrich_jobs.cancel_all();
         rt.restore_snapshot(&filename)
     })
     .await
@@ -3208,11 +3610,13 @@ pub async fn import_encrypted_backup_dialog(
 
     let pool = Arc::clone(&state.read_pool);
     let san = Arc::clone(&state.sanitizer_pool);
+    let enrich_jobs = Arc::clone(&state.weblink_enrich_jobs);
     run_blocking(&state, move |rt| {
         if let Ok(mut rp) = pool.lock() {
             rp.clear();
         }
         san.kill_all();
+        enrich_jobs.cancel_all();
         rt.activate_staged_gcap_import(staged)?;
         Ok(true)
     })
@@ -3346,13 +3750,47 @@ pub async fn import_markdown_or_json_dialog(
         .await;
     }
 
-    run_blocking(&state, move |rt| {
+    let (mut report, enrich_pack) = run_blocking(&state, move |rt| {
         let dek = rt.crypto.dek().copied();
+        let ep_arc = Arc::clone(&rt.crypto.session_epoch);
+        let ep_val = rt.crypto.current_epoch();
         let db = rt.db_mut()?;
         let report = backup::import_markdown_or_json(db, &space_id, &src, dek.as_ref())?;
-        Ok(Some(report))
+        let auto_fetch_enabled = db
+            .get_all_app_settings()
+            .ok()
+            .and_then(|s| s.get("weblinkAutoFetch").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+        let enrich_pack = if auto_fetch_enabled && !report.imported_weblink_ids.is_empty() {
+            let target_sid = report
+                .target_space_id
+                .clone()
+                .unwrap_or_else(|| space_id.clone());
+            let targets = db.collect_weblink_enrichment_targets(
+                &target_sid,
+                Some(&report.imported_weblink_ids),
+                dek.as_ref(),
+            )?;
+            if targets.is_empty() {
+                None
+            } else {
+                Some((target_sid, targets, ep_arc, ep_val))
+            }
+        } else {
+            None
+        };
+        Ok((report, enrich_pack))
     })
-    .await
+    .await?;
+
+    if let Some((target_sid, targets, ep_arc, ep_val)) = enrich_pack {
+        let started =
+            launch_weblink_enrichment_job(app, &state, target_sid, targets, ep_arc, ep_val);
+        report.weblink_enrich_job_id = started.job_id;
+        report.weblink_enrich_queued = started.queued;
+    }
+
+    Ok(Some(report))
 }
 
 #[tauri::command]
@@ -3363,6 +3801,7 @@ pub async fn import_capacities_dialog(
 ) -> AppResult<Option<ImportBundleReport>> {
     run_blocking(&state, |rt| rt.crypto.require_unlocked()).await?;
 
+    let should_enrich = options.fetch_weblink_metadata;
     let pick_folder = options.source_kind == "folder";
     let parent_win = app.get_webview_window("main");
     let picked = spawn_io(move || {
@@ -3423,15 +3862,42 @@ pub async fn import_capacities_dialog(
     ingest_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let res = run_blocking(&state, move |rt| {
         let dek = rt.crypto.dek().copied();
+        let ep_arc = Arc::clone(&rt.crypto.session_epoch);
+        let ep_val = rt.crypto.current_epoch();
         let db = rt.db_mut()?;
         let report =
             crate::capacities_import::import_capacities_bundle(db, &src, &options, dek.as_ref())?;
         if let Ok(mut rp) = pool.lock() {
             rp.clear();
         }
-        Ok(Some(report))
+        let enrich_pack = if should_enrich
+            && !report.imported_weblink_ids.is_empty()
+            && let Some(ref target_sid) = report.target_space_id
+        {
+            let targets = db.collect_weblink_enrichment_targets(
+                target_sid,
+                Some(&report.imported_weblink_ids),
+                dek.as_ref(),
+            )?;
+            if targets.is_empty() {
+                None
+            } else {
+                Some((target_sid.clone(), targets, ep_arc, ep_val))
+            }
+        } else {
+            None
+        };
+        Ok((report, enrich_pack))
     })
     .await;
     ingest_counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    res
+
+    let (mut report, enrich_pack) = res?;
+    if let Some((target_sid, targets, ep_arc, ep_val)) = enrich_pack {
+        let started =
+            launch_weblink_enrichment_job(app, &state, target_sid, targets, ep_arc, ep_val);
+        report.weblink_enrich_job_id = started.job_id;
+        report.weblink_enrich_queued = started.queued;
+    }
+    Ok(Some(report))
 }

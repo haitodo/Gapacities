@@ -4023,6 +4023,43 @@ li.ProseMirror-selectednode:after {
   border-left-color: var(--success);
 }
 
+.weblink-enrich-toast {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 13px;
+  border-radius: var(--radius-md);
+  background: var(--bg-front);
+  border: 1px solid var(--border-el);
+  border-left: 3px solid var(--accent);
+  box-shadow: var(--shadow-popover);
+  font-size: 12.5px;
+  min-width: 280px;
+  max-width: 390px;
+  animation: popoverIn 130ms ease-out;
+}
+
+.weblink-enrich-toast-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.weblink-enrich-progress-track {
+  height: 4px;
+  border-radius: 99px;
+  background: var(--bg-el);
+  overflow: hidden;
+}
+
+.weblink-enrich-progress-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+  transition: width 180ms ease-out;
+}
+
 .form-field {
   display: flex;
   flex-direction: column;

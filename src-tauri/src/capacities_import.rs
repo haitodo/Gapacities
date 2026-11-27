@@ -3750,6 +3750,9 @@ fn execute_two_pass_import<R: Read + Seek>(
                     Some(&updated_at),
                 ) {
                     Ok(oid) => {
+                        if alloc.type_slug == "weblink" {
+                            report.imported_weblink_ids.push(oid.clone());
+                        }
                         created_object_ids.push(oid);
                         report.imported_objects += 1;
                     }

@@ -1823,6 +1823,7 @@ pub fn import_markdown_or_json(
                     source_kind: "zip".into(),
                     skip_boilerplate_and_empty_logs: true,
                     merge_weblink_preview_images: true,
+                    fetch_weblink_metadata: false,
                 },
                 dek,
             );
@@ -1856,6 +1857,7 @@ pub fn import_markdown_or_json(
                 source_kind: "folder".into(),
                 skip_boilerplate_and_empty_logs: true,
                 merge_weblink_preview_images: true,
+                fetch_weblink_metadata: false,
             },
             dek,
         );
