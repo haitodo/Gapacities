@@ -134,4 +134,43 @@ describe("workspaceSession persister", () => {
     await persister.flush();
     expect(saved).toEqual([p1]);
   });
+
+  it("never persists unmaterialized draft_object routes and strips transient sessionKey", () => {
+    const tabs: WorkspaceTab[] = [
+      {
+        id: "tab_draft_from_type",
+        title: "Untitled",
+        icon: "file-text",
+        color: "#2563EB",
+        history: [
+          { kind: "home" },
+          { kind: "object_type", typeId: "type_page" },
+          { kind: "draft_object", draftId: "draft_1", typeId: "type_page" },
+        ],
+        historyIndex: 2,
+      },
+      {
+        id: "tab_only_draft",
+        title: "Untitled",
+        icon: "file-text",
+        history: [{ kind: "draft_object", draftId: "draft_2", typeId: "type_page" }],
+        historyIndex: 0,
+      },
+      {
+        id: "tab_promoted",
+        title: "Real Note",
+        icon: "file-text",
+        history: [
+          { kind: "object", objectId: "obj_99", sessionKey: "draft_3" },
+        ],
+        historyIndex: 0,
+      },
+    ];
+
+    const payload = buildWorkspaceSessionPayload("space_1", "tab_draft_from_type", true, tabs);
+    expect(payload.tabs[0].route).toEqual({ kind: "object_type", typeId: "type_page" });
+    expect(payload.tabs[1].route).toEqual({ kind: "home" });
+    expect(payload.tabs[1].title).toBe("Home");
+    expect(payload.tabs[2].route).toEqual({ kind: "object", objectId: "obj_99" });
+  });
 });

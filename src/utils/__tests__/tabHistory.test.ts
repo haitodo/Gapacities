@@ -5,8 +5,11 @@ import {
   getMouseSideButtonDirection,
   MOUSE_BUTTON_BACK,
   MOUSE_BUTTON_FORWARD,
+  pushRouteToActiveTab,
   registerSideButtonHistoryNavigation,
   removeDeletedObjectFromTabs,
+  removeDraftObjectFromTabs,
+  replaceDraftObjectInTabs,
   stepTabHistory,
   type HistoryDirection,
   type MouseEventLike,
@@ -387,5 +390,100 @@ describe("tab history stepping & mouse side-button navigation", () => {
 
     expect(onStep).toHaveBeenCalledTimes(4);
     cleanup();
+  });
+});
+
+describe("draft object route lifecycle in tab history", () => {
+  it("prunes an abandoned draft when navigating to another route or stepping back", () => {
+    const startTabs: WorkspaceTab[] = [
+      {
+        id: "tab_1",
+        title: "Home",
+        icon: "home",
+        history: [{ kind: "home" }],
+        historyIndex: 0,
+      },
+    ];
+
+    // Open draft from Home
+    const withDraft = pushRouteToActiveTab(
+      startTabs,
+      "tab_1",
+      { kind: "draft_object", draftId: "draft_1", typeId: "type_page" },
+      { title: "Untitled", icon: "file-text" },
+    );
+    expect(withDraft[0].history).toEqual([
+      { kind: "home" },
+      { kind: "draft_object", draftId: "draft_1", typeId: "type_page" },
+    ]);
+    expect(withDraft[0].historyIndex).toBe(1);
+
+    // Stepping back discards draft_1 so Forward does NOT resurface the empty draft
+    const steppedBack = stepTabHistory(withDraft, "tab_1", "back", stubDescribe);
+    expect(steppedBack[0].history).toEqual([{ kind: "home" }]);
+    expect(steppedBack[0].historyIndex).toBe(0);
+    expect(canStepTabHistory(steppedBack, "tab_1", "forward")).toBe(false);
+
+    // Navigating away from draft_1 to another view removes draft_1 from history
+    const navigatedAway = pushRouteToActiveTab(
+      withDraft,
+      "tab_1",
+      { kind: "tag", tagId: "tag_1" },
+      { title: "Tag:tag_1", icon: "hash" },
+    );
+    expect(navigatedAway[0].history).toEqual([
+      { kind: "home" },
+      { kind: "tag", tagId: "tag_1" },
+    ]);
+    expect(navigatedAway[0].historyIndex).toBe(1);
+  });
+
+  it("replaces a draft route in-place with a persisted object while preserving sessionKey", () => {
+    const tabs: WorkspaceTab[] = [
+      {
+        id: "tab_1",
+        title: "Untitled",
+        icon: "file-text",
+        history: [
+          { kind: "home" },
+          { kind: "draft_object", draftId: "draft_abc", typeId: "type_page" },
+        ],
+        historyIndex: 1,
+      },
+    ];
+
+    const promoted = replaceDraftObjectInTabs(tabs, "draft_abc", "obj_real_1", {
+      title: "My Real Note",
+      icon: "file-text",
+      color: "#2563EB",
+    });
+
+    expect(promoted[0].history).toEqual([
+      { kind: "home" },
+      { kind: "object", objectId: "obj_real_1", sessionKey: "draft_abc" },
+    ]);
+    expect(promoted[0].historyIndex).toBe(1);
+    expect(promoted[0].title).toBe("My Real Note");
+    expect(promoted[0].color).toBe("#2563EB");
+  });
+
+  it("discards an active draft and steps back cleanly to the preceding route", () => {
+    const tabs: WorkspaceTab[] = [
+      {
+        id: "tab_1",
+        title: "Untitled",
+        icon: "file-text",
+        history: [
+          { kind: "object_type", typeId: "type_page" },
+          { kind: "draft_object", draftId: "draft_xyz", typeId: "type_page" },
+        ],
+        historyIndex: 1,
+      },
+    ];
+
+    const afterDiscard = removeDraftObjectFromTabs(tabs, "draft_xyz", stubDescribe);
+    expect(afterDiscard[0].history).toEqual([{ kind: "object_type", typeId: "type_page" }]);
+    expect(afterDiscard[0].historyIndex).toBe(0);
+    expect(afterDiscard[0].title).toBe("Type:type_page");
   });
 });

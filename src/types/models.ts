@@ -345,6 +345,11 @@ export interface ExpandTemplateBlocksResult {
   tagIds: string[];
 }
 
+export interface ObjectDraftPreview {
+  detail: ObjectDetail;
+  sourceTemplateId: string | null;
+}
+
 export interface ImportBundleReport {
   importedObjects: number;
   importedMedia: number;
@@ -565,7 +570,15 @@ export type AppRoute =
       view?: "day" | "three_days" | "week" | "month";
       subTab?: "daily_note" | "date_references" | "created_today";
     }
-  | { kind: "object"; objectId: string }
+  | { kind: "object"; objectId: string; sessionKey?: string }
+  | {
+      kind: "draft_object";
+      draftId: string;
+      typeId: string;
+      templateId?: string;
+      skipDefaultTemplate?: boolean;
+      titleOverride?: string;
+    }
   | { kind: "object_type"; typeId: string }
   | { kind: "template"; templateId: string }
   | { kind: "tags" }

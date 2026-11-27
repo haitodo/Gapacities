@@ -4575,3 +4575,227 @@ fn reorder_object_types_persists_validates_space_isolation_and_records_sync_chan
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn preview_object_draft_is_read_only_and_resolves_templates() {
+    let dir = temp_vault("preview_object_draft");
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+    let boot = rt.db().unwrap().get_bootstrap(None, None).unwrap();
+    let space_id = boot.active_space.id.clone();
+
+    let meeting_ot = boot
+        .object_types
+        .iter()
+        .find(|t| t.slug == "meeting")
+        .unwrap()
+        .clone();
+    let daily_ot = boot
+        .object_types
+        .iter()
+        .find(|t| t.slug == "daily_note")
+        .unwrap()
+        .clone();
+
+    // Create a weekday template for Daily Note (2026-11-27 is Friday = 5)
+    let friday_tpl = rt
+        .db_mut()
+        .unwrap()
+        .upsert_template(UpsertTemplateInput {
+            id: None,
+            space_id: space_id.clone(),
+            type_id: daily_ot.id.clone(),
+            name: "Friday Review".into(),
+            description: String::new(),
+            icon: "calendar".into(),
+            default_title: String::new(),
+            subtitle: "Review for {{date}}".into(),
+            cover_color: Some(Some("#D97706".into())),
+            cover_media_id: None,
+            wide_mode: Some(true),
+            properties: json!({}),
+            tag_ids: Some(vec![]),
+            collection_ids: Some(vec![]),
+            blocks: vec![BlockInput {
+                id: None,
+                sort_key: None,
+                block_type: "heading2".into(),
+                content: "Wins on {{date}}".into(),
+                props: json!({}),
+            }],
+            sort_order: None,
+            set_as_default: None,
+        })
+        .unwrap();
+
+    // Capture DB row counts & sync_change_log counts before calling preview_object_draft
+    let objects_before: i64 = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+        .unwrap();
+    let sync_before: i64 = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row("SELECT COUNT(*) FROM sync_change_log", [], |r| r.get(0))
+        .unwrap();
+
+    // 1. Default template preview for Meeting resolves title/blocks without inserting any object
+    let meeting_preview = rt
+        .db()
+        .unwrap()
+        .preview_object_draft(PreviewObjectDraftInput {
+            space_id: space_id.clone(),
+            type_id: Some(meeting_ot.id.clone()),
+            template_id: None,
+            daily_date: None,
+            skip_default_template: false,
+            title_override: None,
+        })
+        .unwrap();
+    assert!(meeting_preview.source_template_id.is_some());
+    assert!(meeting_preview.detail.object.id.is_empty());
+    assert_eq!(meeting_preview.detail.object.revision, 0);
+    assert!(!meeting_preview.detail.blocks.is_empty());
+
+    // 2. Skip default template yields empty draft with empty title
+    let blank_preview = rt
+        .db()
+        .unwrap()
+        .preview_object_draft(PreviewObjectDraftInput {
+            space_id: space_id.clone(),
+            type_id: Some(meeting_ot.id.clone()),
+            template_id: None,
+            daily_date: None,
+            skip_default_template: true,
+            title_override: None,
+        })
+        .unwrap();
+    assert!(blank_preview.source_template_id.is_none());
+    assert_eq!(blank_preview.detail.object.title, "");
+    assert_eq!(blank_preview.detail.blocks.len(), 1);
+    assert_eq!(blank_preview.detail.blocks[0].content, "");
+
+    // 3. Daily Note draft with autoApplyDailyTemplate OFF returns empty paragraph
+    let daily_blank = rt
+        .db()
+        .unwrap()
+        .preview_object_draft(PreviewObjectDraftInput {
+            space_id: space_id.clone(),
+            type_id: None,
+            template_id: None,
+            daily_date: Some("2026-11-27".into()),
+            skip_default_template: false,
+            title_override: None,
+        })
+        .unwrap();
+    assert!(daily_blank.source_template_id.is_none());
+    assert_eq!(
+        daily_blank.detail.object.daily_date.as_deref(),
+        Some("2026-11-27")
+    );
+    assert_eq!(daily_blank.detail.blocks.len(), 1);
+    assert_eq!(daily_blank.detail.blocks[0].content, "");
+
+    // Verify ZERO writes occurred across all previews
+    let objects_after: i64 = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+        .unwrap();
+    let sync_after: i64 = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row("SELECT COUNT(*) FROM sync_change_log", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(objects_before, objects_after);
+    assert_eq!(sync_before, sync_after);
+
+    // 4. Turn ON autoApplyDailyTemplate with Friday weekday template -> preview resolves variables without DB writes
+    rt.db_mut()
+        .unwrap()
+        .update_object_type_ui_config(
+            &daily_ot.id,
+            json!({
+                "autoApplyDailyTemplate": true,
+                "weekdayTemplateIds": { "5": friday_tpl.id }
+            }),
+        )
+        .unwrap();
+
+    let objects_before_auto: i64 = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+        .unwrap();
+    let daily_auto = rt
+        .db()
+        .unwrap()
+        .preview_object_draft(PreviewObjectDraftInput {
+            space_id: space_id.clone(),
+            type_id: None,
+            template_id: None,
+            daily_date: Some("2026-11-27".into()),
+            skip_default_template: false,
+            title_override: None,
+        })
+        .unwrap();
+    assert_eq!(
+        daily_auto.source_template_id.as_deref(),
+        Some(friday_tpl.id.as_str())
+    );
+    assert_eq!(daily_auto.detail.object.subtitle, "Review for 2026-11-27");
+    assert!(daily_auto.detail.object.wide_mode);
+    assert_eq!(daily_auto.detail.blocks[0].content, "Wins on 2026-11-27");
+    let objects_after_auto: i64 = rt
+        .db()
+        .unwrap()
+        .conn
+        .query_row("SELECT COUNT(*) FROM objects", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(objects_before_auto, objects_after_auto);
+
+    // 5. One-shot creation with initial wide_mode + pinned persists in rev 1
+    let persisted = rt
+        .db_mut()
+        .unwrap()
+        .create_object_with_initial_state(
+            CreateObjectInput {
+                space_id: space_id.clone(),
+                type_id: meeting_ot.id.clone(),
+                title: "Materialized Meeting".into(),
+                subtitle: Some("Sub".into()),
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: Some(json!({})),
+                tag_ids: Some(vec![]),
+                collection_ids: Some(vec![]),
+                initial_blocks: Some(vec![BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "paragraph".into(),
+                    content: "Hello".into(),
+                    props: json!({}),
+                }]),
+            },
+            false,
+            true,
+            true,
+            true,
+            None,
+        )
+        .unwrap();
+    assert_eq!(persisted.object.revision, 1);
+    assert!(persisted.object.wide_mode);
+    assert!(persisted.object.pinned);
+    assert_eq!(persisted.blocks[0].content, "Hello");
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}

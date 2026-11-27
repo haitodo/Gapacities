@@ -810,6 +810,7 @@ export const ja: TranslationDict = {
   "object.more.statsChars": "{count} 文字",
   "object.more.statsBlocks": "{count} ブロック",
   "object.more.delete": "オブジェクトを削除",
+  "object.more.discardDraft": "下書きを破棄",
   "object.props.collapse": "プロパティを折りたたむ",
   "object.props.expand": "プロパティを表示",
   "object.profile.avatarTooltip": "クリックしてプロフィール画像を設定",

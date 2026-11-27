@@ -16,6 +16,19 @@ export interface PersistedWorkspaceSession {
   tabs: PersistedWorkspaceTab[];
 }
 
+function sanitizeRouteForSession(tab: WorkspaceTab): AppRoute {
+  const safeIdx = Math.max(0, Math.min(tab.historyIndex, tab.history.length - 1));
+  for (let i = safeIdx; i >= 0; i--) {
+    const r = tab.history[i];
+    if (!r || r.kind === "draft_object") continue;
+    if (r.kind === "object") {
+      return { kind: "object", objectId: r.objectId };
+    }
+    return r;
+  }
+  return { kind: "home" };
+}
+
 export function buildWorkspaceSessionPayload(
   spaceId: string,
   activeTabId: string,
@@ -26,13 +39,18 @@ export function buildWorkspaceSessionPayload(
     spaceId,
     activeTabId,
     sidebarOpen,
-    tabs: tabs.slice(0, 12).map((tab) => ({
-      id: tab.id,
-      title: tab.title,
-      icon: tab.icon,
-      color: tab.color,
-      route: tab.history[tab.historyIndex] ?? { kind: "home" as const },
-    })),
+    tabs: tabs.slice(0, 12).map((tab) => {
+      const route = sanitizeRouteForSession(tab);
+      const fellBackToHome =
+        tab.history[tab.historyIndex]?.kind === "draft_object" && route.kind === "home";
+      return {
+        id: tab.id,
+        title: fellBackToHome ? "Home" : tab.title,
+        icon: fellBackToHome ? "home" : tab.icon,
+        color: fellBackToHome ? "#9333EA" : tab.color,
+        route,
+      };
+    }),
   };
 }
 
@@ -58,7 +76,8 @@ function normalizePersistedWorkspaceSession(raw: unknown): PersistedWorkspaceSes
       typeof t.icon !== "string" ||
       !t.route ||
       typeof t.route !== "object" ||
-      typeof (t.route as Record<string, unknown>).kind !== "string"
+      typeof (t.route as Record<string, unknown>).kind !== "string" ||
+      (t.route as Record<string, unknown>).kind === "draft_object"
     ) {
       continue;
     }

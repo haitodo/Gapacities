@@ -94,6 +94,7 @@ interface DatabaseViewProps {
   onDeleteTag?: (tag: Tag) => void;
   onCreateNew?: () => void;
   onCreateBlank?: () => void;
+  onCreateFromTemplate?: (templateId: string) => void;
   onOpenTemplateEditor?: (templateId: string) => void;
   onCreateNewTemplate?: () => void;
   onOpenAddWeblink?: () => void;
@@ -133,6 +134,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   onDeleteTag,
   onCreateNew,
   onCreateBlank,
+  onCreateFromTemplate,
   onOpenTemplateEditor,
   onCreateNewTemplate,
   onOpenAddWeblink,
@@ -305,6 +307,10 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
 
   const handleCreateFromTemplate = async (tpl: ObjectTemplateSummary) => {
     setOpenMenu(null);
+    if (onCreateFromTemplate) {
+      onCreateFromTemplate(tpl.id);
+      return;
+    }
     try {
       const fallbackTitle = tpl.defaultTitle.trim() ? null : t("common.untitled");
       const created = await api.createObjectFromTemplate(tpl.id, fallbackTitle);

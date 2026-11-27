@@ -1791,17 +1791,29 @@ pub async fn create_object(
     state: State<'_, AppState>,
     input: CreateObjectInput,
     skip_default_template: Option<bool>,
+    wide_mode: Option<bool>,
+    pinned: Option<bool>,
 ) -> AppResult<ObjectDetail> {
     run_blocking(&state, move |rt| {
         let dek = rt.crypto.dek().copied();
-        rt.db_mut()?.create_object_with_options(
+        rt.db_mut()?.create_object_with_initial_state(
             input,
             false,
             skip_default_template.unwrap_or(false),
+            wide_mode.unwrap_or(false),
+            pinned.unwrap_or(false),
             dek.as_ref(),
         )
     })
     .await
+}
+
+#[tauri::command]
+pub async fn preview_object_draft(
+    state: State<'_, AppState>,
+    input: PreviewObjectDraftInput,
+) -> AppResult<ObjectDraftPreview> {
+    run_read_query(&state, move |db, _, _, _| db.preview_object_draft(input)).await
 }
 
 #[tauri::command]

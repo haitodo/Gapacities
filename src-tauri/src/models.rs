@@ -344,6 +344,29 @@ pub struct ExpandTemplateBlocksResult {
     pub tag_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewObjectDraftInput {
+    pub space_id: String,
+    #[serde(default)]
+    pub type_id: Option<String>,
+    #[serde(default)]
+    pub template_id: Option<String>,
+    #[serde(default)]
+    pub daily_date: Option<String>,
+    #[serde(default)]
+    pub skip_default_template: bool,
+    #[serde(default)]
+    pub title_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectDraftPreview {
+    pub detail: ObjectDetail,
+    pub source_template_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportBundleReport {

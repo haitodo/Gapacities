@@ -403,6 +403,7 @@ pub fn run() {
             commands::list_objects,
             commands::get_object_detail,
             commands::create_object,
+            commands::preview_object_draft,
             commands::update_object_meta,
             commands::duplicate_object,
             commands::save_object_blocks,

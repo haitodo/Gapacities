@@ -10,8 +10,9 @@ use crate::security;
 use crate::sync_primitives::{record_sync_change_conn, ChangeOp};
 
 use super::helpers::{
-    encrypt_field_if_conf, format_daily_title, new_id, now_iso, prepare_blocks_payload,
-    strip_mention_markup, sync_object_links_conn, truncate_snippet,
+    count_words_bilingual, encrypt_field_if_conf, format_daily_title, local_today_ymd, new_id,
+    now_iso, prepare_blocks_payload, strip_inline_markdown, strip_mention_markup,
+    sync_object_links_conn, truncate_snippet,
 };
 use super::media::{
     extract_object_asset_slots, sync_object_asset_refs_conn, sync_revision_asset_refs_conn,
@@ -2023,6 +2024,242 @@ impl Database {
             blocks,
             asset_refs,
             tag_ids,
+        })
+    }
+
+    /// Build a read-only in-memory preview of a brand-new object (or Daily Note) draft
+    /// with default/explicit template variables resolved, without writing any row or
+    /// sync changelog entry to SQLite.
+    pub fn preview_object_draft(
+        &self,
+        input: PreviewObjectDraftInput,
+    ) -> AppResult<ObjectDraftPreview> {
+        let valid_daily = match input.daily_date {
+            Some(ref d) if !d.trim().is_empty() => Some(security::validate_date_yyyy_mm_dd(d)?),
+            _ => None,
+        };
+
+        let explicit_tpl = if let Some(ref tid) = input.template_id
+            && !tid.trim().is_empty()
+        {
+            let tpl = self.get_template(tid.trim())?;
+            if tpl.space_id != input.space_id {
+                return Err(AppError::Validation(
+                    "異なるスペースのテンプレートは使用できません。".into(),
+                ));
+            }
+            Some(tpl)
+        } else {
+            None
+        };
+
+        let target_type_id = if let Some(ref tpl) = explicit_tpl {
+            tpl.type_id.clone()
+        } else if let Some(ref tid) = input.type_id
+            && !tid.trim().is_empty()
+        {
+            tid.trim().to_string()
+        } else if valid_daily.is_some() {
+            self.conn
+                .prepare_cached(
+                    "SELECT id FROM object_types WHERE space_id = ?1 AND slug = 'daily_note' LIMIT 1",
+                )?
+                .query_row(params![&input.space_id], |r| r.get::<_, String>(0))?
+        } else {
+            return Err(AppError::Validation(
+                "typeId or templateId is required".into(),
+            ));
+        };
+
+        let (type_slug, type_name, type_icon, type_color, ui_json): (
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = self
+            .conn
+            .prepare_cached(
+                "SELECT slug, name, icon, color, ui_config_json
+                 FROM object_types
+                 WHERE id = ?1 AND space_id = ?2",
+            )?
+            .query_row(params![&target_type_id, &input.space_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()?
+            .ok_or_else(|| AppError::NotFound("object type".into()))?;
+
+        let resolved_tpl: Option<ObjectTemplate> = if let Some(tpl) = explicit_tpl {
+            Some(tpl)
+        } else if !input.skip_default_template {
+            let should_apply = if type_slug == "daily_note" {
+                serde_json::from_str::<Value>(&ui_json)
+                    .ok()
+                    .and_then(|v| v.get("autoApplyDailyTemplate").and_then(|b| b.as_bool()))
+                    .unwrap_or(false)
+            } else {
+                true
+            };
+            if should_apply {
+                if let Some(def_tid) = self.resolve_effective_default_template_id(
+                    &input.space_id,
+                    &target_type_id,
+                    if type_slug == "daily_note" {
+                        valid_daily.as_deref()
+                    } else {
+                        None
+                    },
+                )? {
+                    self.get_template(&def_tid).ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let lang = self.active_language_code();
+        let ctx = TemplateVarContext::for_date_str(valid_daily.as_deref(), lang);
+
+        let mut title = String::new();
+        let mut subtitle = String::new();
+        let mut icon: Option<String> = if type_slug == "daily_note" {
+            Some("calendar".into())
+        } else {
+            None
+        };
+        let mut cover_color: Option<String> = if type_slug == "daily_note" {
+            Some("#D97706".into())
+        } else {
+            Some(type_color.clone())
+        };
+        let mut cover_media_id: Option<String> = None;
+        let mut wide_mode = false;
+        let mut properties = json!({});
+        let mut tag_ids: Vec<String> = Vec::new();
+        let mut collection_ids: Vec<String> = Vec::new();
+        let mut block_inputs: Vec<BlockInput> = Vec::new();
+        let mut asset_refs: HashMap<String, FileAssetSummary> = HashMap::new();
+        let mut source_template_id: Option<String> = None;
+
+        if let Some(mut tpl) = resolved_tpl {
+            source_template_id = Some(tpl.id.clone());
+            if !tpl.default_title.trim().is_empty() {
+                title = resolve_template_variables(tpl.default_title.trim(), &ctx);
+            }
+            if !tpl.subtitle.is_empty() {
+                subtitle = resolve_template_variables(&tpl.subtitle, &ctx);
+            }
+            if !tpl.icon.trim().is_empty() {
+                icon = Some(tpl.icon);
+            }
+            if tpl.cover_color.is_some() {
+                cover_color = tpl.cover_color;
+            }
+            cover_media_id = tpl.cover_media_id;
+            wide_mode = tpl.wide_mode;
+            properties = resolve_template_properties(&tpl.properties, &ctx);
+            tag_ids = self.filter_existing_tag_ids(&input.space_id, &tpl.tag_ids)?;
+            collection_ids =
+                self.filter_existing_collection_ids(&input.space_id, &tpl.collection_ids)?;
+            block_inputs = resolve_template_blocks(&tpl.blocks, &ctx);
+            asset_refs = std::mem::take(&mut tpl.asset_refs);
+        }
+
+        if let Some(ov) = input.title_override.filter(|s| !s.trim().is_empty()) {
+            title = resolve_template_variables(ov.trim(), &ctx);
+        } else if title.trim().is_empty()
+            && let Some(ref dd) = valid_daily
+        {
+            title = format_daily_title(dd);
+        }
+
+        if block_inputs.is_empty() {
+            block_inputs.push(BlockInput {
+                id: None,
+                sort_key: None,
+                block_type: "paragraph".into(),
+                content: String::new(),
+                props: json!({}),
+            });
+        }
+
+        let now = now_iso();
+        let created_day = valid_daily.clone().unwrap_or_else(local_today_ymd);
+        let mut blocks = Vec::with_capacity(block_inputs.len());
+        let mut word_count: i64 = 0;
+        let mut excerpt_parts: Vec<String> = Vec::new();
+        for (idx, b) in block_inputs.into_iter().enumerate() {
+            let plain = if b.block_type == "code" {
+                b.content.clone()
+            } else {
+                strip_inline_markdown(&strip_mention_markup(&b.content))
+            };
+            if b.block_type != "attachment" && b.block_type != "image" && !plain.trim().is_empty() {
+                word_count += count_words_bilingual(&plain);
+                if excerpt_parts.len() < 4 {
+                    excerpt_parts.push(plain.trim().to_string());
+                }
+            }
+            blocks.push(Block {
+                id: b.id.filter(|s| !s.trim().is_empty()).unwrap_or_else(new_id),
+                object_id: String::new(),
+                position: idx as i64,
+                sort_key: String::new(),
+                block_type: b.block_type,
+                content: b.content,
+                props: b.props,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            });
+        }
+        let excerpt = truncate_snippet(&excerpt_parts.join(" "), 180);
+
+        let object = ObjectSummary {
+            id: String::new(),
+            space_id: input.space_id,
+            type_id: target_type_id,
+            type_slug,
+            type_name,
+            type_icon,
+            type_color,
+            title,
+            subtitle,
+            icon,
+            cover_color,
+            cover_media_id,
+            wide_mode,
+            daily_date: valid_daily,
+            properties,
+            excerpt,
+            pinned: false,
+            is_confidential: false,
+            is_deleted: false,
+            deleted_at: None,
+            word_count,
+            backlink_count: 0,
+            revision: 0,
+            created_day,
+            tag_ids,
+            collection_ids,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        Ok(ObjectDraftPreview {
+            detail: ObjectDetail {
+                object,
+                blocks,
+                backlinks: Vec::new(),
+                outgoing_links: Vec::new(),
+                asset_refs,
+                has_conflict_backups: false,
+            },
+            source_template_id,
         })
     }
 }

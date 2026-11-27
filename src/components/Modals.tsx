@@ -25,9 +25,22 @@ export const QuickCreateModal: React.FC<{
   defaultTypeId?: string;
   onClose: () => void;
   onCreated: (objectId: string) => void;
+  onOpenDraft?: (spec: {
+    typeId: string;
+    templateId?: string;
+    skipDefaultTemplate?: boolean;
+  }) => void;
   onSwitchToWeblink: (initialUrl?: string) => void;
   onToast: (msg: string, kind?: "info" | "success" | "error") => void;
-}> = ({ bootstrap, defaultTypeId, onClose, onCreated, onSwitchToWeblink, onToast }) => {
+}> = ({
+  bootstrap,
+  defaultTypeId,
+  onClose,
+  onCreated,
+  onOpenDraft,
+  onSwitchToWeblink,
+  onToast,
+}) => {
   const { t, typeName } = useI18n();
   useEscapeClose(onClose);
 
@@ -74,6 +87,15 @@ export const QuickCreateModal: React.FC<{
       return;
     }
     if (!typeId || creating) return;
+    if (!title.trim() && onOpenDraft) {
+      onOpenDraft({
+        typeId,
+        templateId: selectedTemplateId || undefined,
+        skipDefaultTemplate: !selectedTemplateId,
+      });
+      onClose();
+      return;
+    }
     setCreating(true);
     try {
       const chosenTpl = templates.find((x) => x.id === selectedTemplateId);

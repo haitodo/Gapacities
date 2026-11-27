@@ -48,6 +48,7 @@ import {
 import { api, extractErrorCode, extractErrorMessage } from "../api/client";
 import type {
   Block,
+  BlockInput,
   FileAssetSummary,
   ObjectDetail,
   ObjectRevision,
@@ -83,8 +84,33 @@ import {
   parseLabeledUrl,
 } from "../utils/url";
 
+export interface ObjectDraftSpec {
+  draftId: string;
+  spaceId: string;
+  typeId: string;
+  templateId?: string;
+  skipDefaultTemplate?: boolean;
+  titleOverride?: string;
+}
+
+interface MaterializeOverrides {
+  typeId?: string;
+  title?: string;
+  subtitle?: string;
+  icon?: string | null;
+  coverColor?: string | null;
+  coverMediaId?: string | null;
+  wideMode?: boolean;
+  pinned?: boolean;
+  properties?: Record<string, unknown>;
+  tagIds?: string[];
+  collectionIds?: string[];
+  blocks?: BlockInput[];
+}
+
 interface ObjectViewProps {
-  objectId: string;
+  objectId: string | null;
+  draftSpec?: ObjectDraftSpec | null;
   initialDetail?: ObjectDetail | null;
   bootstrap: SpaceBootstrap;
   passphraseEnabled: boolean;
@@ -93,6 +119,8 @@ interface ObjectViewProps {
   onTypeUiConfigChanged?: () => void;
   onChangeTypeLayout: (typeId: string, layout: PageLayout) => void;
   onDetailLoaded: (detail: ObjectDetail) => void;
+  onMaterialized?: (draftId: string, detail: ObjectDetail) => void;
+  onDiscardDraft?: (draftId: string) => void;
   onBootstrapRefresh: () => void;
   onOpenObject: (objectId: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => void;
   onOpenType: (typeId: string) => void;
@@ -215,6 +243,7 @@ function serializeBlocksToMarkdown(
 
 export const ObjectView: React.FC<ObjectViewProps> = ({
   objectId,
+  draftSpec = null,
   initialDetail,
   bootstrap,
   passphraseEnabled,
@@ -223,6 +252,8 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   onTypeUiConfigChanged,
   onChangeTypeLayout,
   onDetailLoaded,
+  onMaterialized,
+  onDiscardDraft,
   onBootstrapRefresh,
   onOpenObject,
   onOpenType,
@@ -237,8 +268,16 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   onToast,
 }) => {
   const { lang, locale, t, typeName, typePlural, propLabel, optLabel } = useI18n();
+  const [persistedId, setPersistedId] = useState<string | null>(() => objectId);
+  const [sourceTemplateId, setSourceTemplateId] = useState<string | null>(null);
+  const activeObjectId = objectId ?? persistedId;
+  const isDraft = activeObjectId === null && Boolean(draftSpec);
+  const effectiveObjectId = activeObjectId ?? draftSpec?.draftId ?? "";
+
   const matchedInitial =
-    initialDetail && initialDetail.object.id === objectId ? initialDetail : null;
+    activeObjectId && initialDetail && initialDetail.object.id === activeObjectId
+      ? initialDetail
+      : null;
   const [detail, setDetail] = useState<ObjectDetail | null>(() => matchedInitial);
   const [loading, setLoading] = useState<boolean>(() => !matchedInitial);
   const [title, setTitle] = useState(() => matchedInitial?.object.title ?? "");
@@ -299,11 +338,32 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   const pendingPropsRef = useRef<{ id: string; values: Record<string, unknown> } | null>(null);
   const [propDrafts, setPropDrafts] = useState<Record<string, string>>({});
   const detailRef = useRef<ObjectDetail | null>(detail);
-  const objectIdRef = useRef<string>(objectId);
+  const objectIdRef = useRef<string>(effectiveObjectId);
+  const persistedIdRef = useRef<string | null>(activeObjectId);
+  const isDraftRef = useRef<boolean>(isDraft);
+  const draftSpecRef = useRef<ObjectDraftSpec | null>(draftSpec);
+  const titleRef = useRef<string>(title);
+  const subtitleRef = useRef<string>(subtitle);
+  const draftInitialTitleRef = useRef<string>("");
+  const draftInitialSubtitleRef = useRef<string>("");
+  const materializeRef = useRef<{
+    draftId: string;
+    promise: Promise<ObjectDetail | null>;
+  } | null>(null);
+  const onMaterializedRef = useRef(onMaterialized);
+  const onDiscardDraftRef = useRef(onDiscardDraft);
   const loadSeqRef = useRef<number>(0);
+  const editorSessionKeyRef = useRef<string>(draftSpec?.draftId ?? objectId ?? "session");
   const viewKeyRef = useRef<string>(`obj_view_${Math.random().toString(36).slice(2, 8)}`);
   detailRef.current = detail;
-  objectIdRef.current = objectId;
+  objectIdRef.current = effectiveObjectId;
+  persistedIdRef.current = activeObjectId;
+  isDraftRef.current = isDraft;
+  draftSpecRef.current = draftSpec;
+  titleRef.current = title;
+  subtitleRef.current = subtitle;
+  onMaterializedRef.current = onMaterialized;
+  onDiscardDraftRef.current = onDiscardDraft;
 
   const clearPendingMetaTimers = useCallback(() => {
     if (titleSaveTimer.current) {
@@ -320,6 +380,150 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     propSaveTimersRef.current = {};
   }, []);
 
+  const ensureMaterialized = useCallback(
+    async (overrides?: MaterializeOverrides, silentSync = false): Promise<ObjectDetail | null> => {
+      if (persistedIdRef.current && detailRef.current?.object.id === persistedIdRef.current) {
+        return detailRef.current;
+      }
+      const spec = draftSpecRef.current;
+      const curDetail = detailRef.current;
+      if (!spec || !curDetail) return null;
+      const draftId = spec.draftId;
+
+      if (materializeRef.current?.draftId === draftId) {
+        return materializeRef.current.promise;
+      }
+
+      const curObj = curDetail.object;
+      const pendingMeta = pendingMetaRef.current?.id === draftId ? pendingMetaRef.current : null;
+      const pendingProps =
+        pendingPropsRef.current?.id === draftId ? pendingPropsRef.current.values : null;
+
+      const rawTitle =
+        overrides?.title !== undefined
+          ? overrides.title
+          : pendingMeta?.title !== undefined
+            ? pendingMeta.title
+            : titleRef.current;
+      const finalTitle = rawTitle.trim() ? rawTitle.trim() : t("common.untitled");
+      const finalSubtitle =
+        overrides?.subtitle !== undefined
+          ? overrides.subtitle
+          : pendingMeta?.subtitle !== undefined
+            ? pendingMeta.subtitle
+            : subtitleRef.current;
+      const finalProperties =
+        overrides?.properties !== undefined
+          ? overrides.properties
+          : pendingProps && Object.keys(pendingProps).length > 0
+            ? { ...(curObj.properties || {}), ...pendingProps }
+            : curObj.properties || {};
+      const finalBlocks: BlockInput[] =
+        overrides?.blocks ??
+        editorRef.current?.getCurrentBlocks() ??
+        curDetail.blocks.map((b) => ({
+          id: b.id,
+          sortKey: b.sortKey ?? null,
+          blockType: b.blockType,
+          content: b.content,
+          props: b.props || {},
+        }));
+
+      const finalTypeId = overrides?.typeId ?? curObj.typeId;
+      const finalIcon = overrides?.icon !== undefined ? overrides.icon : curObj.icon;
+      const finalCoverColor =
+        overrides?.coverColor !== undefined ? overrides.coverColor : curObj.coverColor;
+      const finalCoverMediaId =
+        overrides?.coverMediaId !== undefined ? overrides.coverMediaId : curObj.coverMediaId;
+      const finalWideMode = overrides?.wideMode ?? curObj.wideMode;
+      const finalPinned = overrides?.pinned ?? curObj.pinned;
+      const finalTagIds = overrides?.tagIds ?? curObj.tagIds;
+      const finalCollectionIds = overrides?.collectionIds ?? curObj.collectionIds;
+
+      const work = (async (): Promise<ObjectDetail | null> => {
+        try {
+          const created = await api.createObject(
+            {
+              spaceId: curObj.spaceId,
+              typeId: finalTypeId,
+              title: finalTitle,
+              subtitle: finalSubtitle,
+              icon: finalIcon ?? undefined,
+              coverColor: finalCoverColor ?? undefined,
+              coverMediaId: finalCoverMediaId ?? undefined,
+              dailyDate: curObj.dailyDate ?? undefined,
+              properties: finalProperties,
+              tagIds: finalTagIds,
+              collectionIds: finalCollectionIds,
+              initialBlocks: finalBlocks,
+            },
+            {
+              skipDefaultTemplate: true,
+              wideMode: finalWideMode,
+              pinned: finalPinned,
+            },
+          );
+
+          persistedIdRef.current = created.object.id;
+          isDraftRef.current = false;
+          objectIdRef.current = created.object.id;
+          detailRef.current = created;
+          setPersistedId(created.object.id);
+          setSourceTemplateId(null);
+          setDetail(created);
+          if (!silentSync) {
+            setTitle(created.object.title);
+            setSubtitle(created.object.subtitle);
+          }
+          setTypeCfg(resolveObjectTypeUiConfig(findObjType(created.object.typeId)));
+
+          // Preserve any newer keystrokes typed while createObject was in flight, rebinding their target ID
+          if (pendingMetaRef.current?.id === draftId) {
+            const nextPending: { id: string; title?: string; subtitle?: string } = {
+              id: created.object.id,
+            };
+            if (
+              pendingMetaRef.current.title !== undefined &&
+              pendingMetaRef.current.title !== rawTitle
+            ) {
+              nextPending.title = pendingMetaRef.current.title;
+            }
+            if (
+              pendingMetaRef.current.subtitle !== undefined &&
+              pendingMetaRef.current.subtitle !== finalSubtitle
+            ) {
+              nextPending.subtitle = pendingMetaRef.current.subtitle;
+            }
+            pendingMetaRef.current =
+              nextPending.title !== undefined || nextPending.subtitle !== undefined
+                ? nextPending
+                : null;
+          }
+          if (pendingPropsRef.current?.id === draftId) {
+            pendingPropsRef.current = null;
+          }
+
+          onMaterializedRef.current?.(draftId, created);
+          onDetailLoaded(created);
+          notifyObjectUpdated(created);
+          onBootstrapRefresh();
+          return created;
+        } catch (e) {
+          onToast(extractErrorMessage(e, lang), "error");
+          return null;
+        } finally {
+          if (materializeRef.current?.draftId === draftId) {
+            materializeRef.current = null;
+          }
+        }
+      })();
+
+      materializeRef.current = { draftId, promise: work };
+      return work;
+    },
+    [findObjType, lang, onBootstrapRefresh, onDetailLoaded, onToast, t],
+  );
+
   const flushPendingMeta = useCallback(async () => {
     clearPendingMetaTimers();
 
@@ -330,6 +534,40 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     if (!pending && !pendingProps) return;
 
     const targetId = pending?.id ?? pendingProps!.id;
+    const isTargetDraft =
+      isDraftRef.current && draftSpecRef.current?.draftId === targetId;
+
+    if (isTargetDraft) {
+      const titleChanged =
+        pending?.title !== undefined &&
+        pending.title.trim() !== draftInitialTitleRef.current.trim();
+      const subtitleChanged =
+        pending?.subtitle !== undefined &&
+        pending.subtitle !== draftInitialSubtitleRef.current;
+      const propsChanged = Boolean(
+        pendingProps && Object.keys(pendingProps.values).length > 0,
+      );
+      if (!titleChanged && !subtitleChanged && !propsChanged) {
+        return;
+      }
+      await ensureMaterialized(
+        {
+          ...(titleChanged ? { title: pending!.title } : {}),
+          ...(subtitleChanged ? { subtitle: pending!.subtitle } : {}),
+          ...(propsChanged
+            ? {
+                properties: {
+                  ...(detailRef.current?.object.properties || {}),
+                  ...pendingProps!.values,
+                },
+              }
+            : {}),
+        },
+        true,
+      );
+      return;
+    }
+
     await enqueueObjectSave(targetId, async () => {
       try {
         const liveDetail = detailRef.current?.object.id === targetId ? detailRef.current : null;
@@ -356,7 +594,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
         // ignore on teardown
       }
     });
-  }, [onDetailLoaded, onBootstrapRefresh, t]);
+  }, [clearPendingMetaTimers, ensureMaterialized, onDetailLoaded, onBootstrapRefresh, t]);
 
   useEffect(() => {
     return registerFlushHandler(viewKeyRef.current, flushPendingMeta);
@@ -375,9 +613,10 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     return () => window.removeEventListener("keydown", onKey);
   }, [activePopover]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (overrideId?: string) => {
+    const targetId = overrideId ?? persistedIdRef.current;
+    if (!targetId) return;
     const seq = ++loadSeqRef.current;
-    const targetId = objectId;
     setLoading(true);
     setActivePopover(null);
     setChangeTypeOpen(false);
@@ -388,6 +627,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
       const d = await api.getObjectDetail(targetId);
       if (loadSeqRef.current !== seq || objectIdRef.current !== targetId) return;
       detailRef.current = d;
+      setSourceTemplateId(null);
       setDetail(d);
       setTitle(d.object.title);
       setSubtitle(d.object.subtitle);
@@ -419,26 +659,114 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
         setLoading(false);
       }
     }
-  }, [objectId, onDetailLoaded, onToast, lang]);
+  }, [findObjType, onDetailLoaded, onToast, lang]);
+
+  const loadDraft = useCallback(
+    async (spec: ObjectDraftSpec) => {
+      const seq = ++loadSeqRef.current;
+      const targetId = spec.draftId;
+      setLoading(true);
+      setActivePopover(null);
+      setChangeTypeOpen(false);
+      setHistoryOpen(false);
+      setSaveTplOpen(false);
+      setPropDrafts({});
+      try {
+        const preview = await api.previewObjectDraft({
+          spaceId: spec.spaceId,
+          typeId: spec.typeId,
+          templateId: spec.templateId ?? null,
+          skipDefaultTemplate: Boolean(spec.skipDefaultTemplate),
+          titleOverride: spec.titleOverride ?? null,
+        });
+        if (loadSeqRef.current !== seq || objectIdRef.current !== targetId) return;
+        const draftDetail: ObjectDetail = {
+          ...preview.detail,
+          object: {
+            ...preview.detail.object,
+            id: targetId,
+          },
+          blocks: preview.detail.blocks.map((b) => ({
+            ...b,
+            objectId: targetId,
+          })),
+        };
+        detailRef.current = draftDetail;
+        draftInitialTitleRef.current = draftDetail.object.title;
+        draftInitialSubtitleRef.current = draftDetail.object.subtitle;
+        setSourceTemplateId(preview.sourceTemplateId);
+        setDetail(draftDetail);
+        setTitle(draftDetail.object.title);
+        setSubtitle(draftDetail.object.subtitle);
+        setTypeCfg(resolveObjectTypeUiConfig(findObjType(draftDetail.object.typeId)));
+
+        requestAnimationFrame(() => {
+          if (objectIdRef.current !== targetId) return;
+          const el = titleInputRef.current;
+          if (el) {
+            el.focus();
+            if (draftDetail.object.title) {
+              el.select();
+            }
+          }
+        });
+      } catch (e) {
+        if (loadSeqRef.current === seq && objectIdRef.current === targetId) {
+          onToast(extractErrorMessage(e, lang), "error");
+        }
+      } finally {
+        if (loadSeqRef.current === seq && objectIdRef.current === targetId) {
+          setLoading(false);
+        }
+      }
+    },
+    [findObjType, lang, onToast],
+  );
 
   useEffect(() => {
-    if (skippedInitialFetchRef.current === objectId && detailRef.current?.object.id === objectId) {
-      skippedInitialFetchRef.current = null;
-      onDetailLoaded(detailRef.current);
+    if (objectId) {
+      // Seamless promotion from draft -> persisted object within the same mounted ObjectView:
+      // already hydrated in memory, so skip refetching to preserve live caret/IME/state!
+      if (persistedIdRef.current === objectId && detailRef.current?.object.id === objectId) {
+        setPersistedId(objectId);
+        return () => {
+          void flushPendingMeta();
+        };
+      }
+      setPersistedId(objectId);
+      persistedIdRef.current = objectId;
+      isDraftRef.current = false;
+      objectIdRef.current = objectId;
+      if (skippedInitialFetchRef.current === objectId && detailRef.current?.object.id === objectId) {
+        skippedInitialFetchRef.current = null;
+        onDetailLoaded(detailRef.current);
+        return () => {
+          void flushPendingMeta();
+        };
+      }
+      void load(objectId);
       return () => {
         void flushPendingMeta();
       };
     }
-    load();
-    return () => {
-      void flushPendingMeta();
-    };
-  }, [objectId]);
+
+    if (draftSpec) {
+      setPersistedId(null);
+      persistedIdRef.current = null;
+      isDraftRef.current = true;
+      objectIdRef.current = draftSpec.draftId;
+      void loadDraft(draftSpec);
+      return () => {
+        void flushPendingMeta();
+      };
+    }
+  }, [objectId, draftSpec?.draftId]);
 
   // Live cross-pane sync: update revision & state when RightSidePanel or TasksView mutates this object
   useEffect(() => {
+    if (!activeObjectId) return;
     return subscribeObjectUpdated((updated) => {
-      if (updated.object.id !== objectId) return;
+      if (updated.object.id !== activeObjectId) return;
       if (detailRef.current && updated.object.revision <= detailRef.current.object.revision) {
         return;
       }
@@ -452,7 +780,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
       }
       onDetailLoaded(updated);
     });
-  }, [objectId, onDetailLoaded]);
+  }, [activeObjectId, onDetailLoaded]);
 
   useEffect(() => {
     if (detail) {
@@ -461,16 +789,46 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   }, [detail?.object.typeId, detail?.object.typeSlug, findObjType, typeUiConfigVersion]);
 
   const updateMeta = useCallback(
-    (patch: Parameters<typeof api.updateObjectMeta>[0], silentSync = false) => {
-      return enqueueObjectSave(patch.id, async () => {
+    async (patch: Parameters<typeof api.updateObjectMeta>[0], silentSync = false) => {
+      if (isDraftRef.current && draftSpecRef.current) {
+        const currentDraftId = draftSpecRef.current.draftId;
+        const alreadyInFlight = materializeRef.current?.draftId === currentDraftId;
+        if (!alreadyInFlight) {
+          return ensureMaterialized(
+            {
+              typeId: patch.typeId,
+              title: patch.title,
+              subtitle: patch.subtitle,
+              icon: patch.icon,
+              coverColor: patch.coverColor,
+              coverMediaId: patch.coverMediaId,
+              wideMode: patch.wideMode,
+              pinned: patch.pinned,
+              properties: patch.properties,
+              tagIds: patch.tagIds,
+              collectionIds: patch.collectionIds,
+            },
+            silentSync,
+          );
+        }
+        // Another operation (e.g. editor block save) is already materializing this draft;
+        // await its real ID and then apply this metadata patch on top!
+        const created = await ensureMaterialized(undefined, true);
+        if (!created) return null;
+        patch = { ...patch, id: created.object.id };
+      }
+
+      const targetId = persistedIdRef.current ?? patch.id;
+      return enqueueObjectSave(targetId, async () => {
         try {
           const liveRev =
-            detailRef.current?.object.id === patch.id
+            detailRef.current?.object.id === targetId
               ? detailRef.current.object.revision
               : undefined;
           const updated = await api.updateObjectMeta({
             expectedRevision: liveRev,
             ...patch,
+            id: targetId,
           });
           if (objectIdRef.current === updated.object.id) {
             detailRef.current = updated;
@@ -488,7 +846,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
         } catch (e) {
           if (extractErrorCode(e) === "CONFLICT") {
             onToast(extractErrorMessage(e, lang), "error");
-            if (objectIdRef.current === patch.id) void load();
+            if (objectIdRef.current === targetId) void load(targetId);
           } else {
             onToast(extractErrorMessage(e, lang), "error");
           }
@@ -496,10 +854,15 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
         }
       });
     },
-    [onDetailLoaded, onBootstrapRefresh, onToast, lang, load],
+    [ensureMaterialized, findObjType, onDetailLoaded, onBootstrapRefresh, onToast, lang, load],
   );
 
   // Stable callbacks & memoized lists for BlockEditor
+  const handleEditorEnsurePersisted = useCallback(
+    (blocks: BlockInput[]) => ensureMaterialized({ blocks }, true),
+    [ensureMaterialized],
+  );
+
   const handleEditorSaved = useCallback(
     (d: ObjectDetail) => {
       if (objectIdRef.current !== d.object.id) return;
@@ -626,6 +989,14 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
 
   const handleTitleChange = (val: string) => {
     setTitle(val);
+    if (isDraftRef.current && val.trim() === draftInitialTitleRef.current.trim()) {
+      if (titleSaveTimer.current) {
+        window.clearTimeout(titleSaveTimer.current);
+        titleSaveTimer.current = null;
+      }
+      clearPendingMetaField("title");
+      return;
+    }
     pendingMetaRef.current = {
       ...(pendingMetaRef.current || { id: obj.id }),
       id: obj.id,
@@ -635,7 +1006,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     titleSaveTimer.current = window.setTimeout(() => {
       titleSaveTimer.current = null;
       clearPendingMetaField("title");
-      updateMeta({ id: obj.id, title: val || t("common.untitled") }, true);
+      void updateMeta({ id: obj.id, title: val || t("common.untitled") }, true);
     }, 450);
   };
 
@@ -647,6 +1018,12 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     const hadPending = pendingMetaRef.current?.id === obj.id && pendingMetaRef.current.title !== undefined;
     const targetVal = hadPending ? pendingMetaRef.current!.title! : title;
     clearPendingMetaField("title");
+    if (isDraftRef.current) {
+      if (hadPending && targetVal.trim() !== draftInitialTitleRef.current.trim()) {
+        void updateMeta({ id: obj.id, title: targetVal.trim() || t("common.untitled") }, silentSync);
+      }
+      return;
+    }
     const finalTitle = targetVal || t("common.untitled");
     if (hadPending || finalTitle !== obj.title) {
       void updateMeta({ id: obj.id, title: finalTitle }, silentSync);
@@ -655,6 +1032,14 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
 
   const handleSubtitleChange = (val: string) => {
     setSubtitle(val);
+    if (isDraftRef.current && val === draftInitialSubtitleRef.current) {
+      if (subtitleSaveTimer.current) {
+        window.clearTimeout(subtitleSaveTimer.current);
+        subtitleSaveTimer.current = null;
+      }
+      clearPendingMetaField("subtitle");
+      return;
+    }
     pendingMetaRef.current = {
       ...(pendingMetaRef.current || { id: obj.id }),
       id: obj.id,
@@ -664,7 +1049,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     subtitleSaveTimer.current = window.setTimeout(() => {
       subtitleSaveTimer.current = null;
       clearPendingMetaField("subtitle");
-      updateMeta({ id: obj.id, subtitle: val }, true);
+      void updateMeta({ id: obj.id, subtitle: val }, true);
     }, 450);
   };
 
@@ -677,6 +1062,12 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
       pendingMetaRef.current?.id === obj.id && pendingMetaRef.current.subtitle !== undefined;
     const targetVal = hadPending ? pendingMetaRef.current!.subtitle! : subtitle;
     clearPendingMetaField("subtitle");
+    if (isDraftRef.current) {
+      if (hadPending && targetVal !== draftInitialSubtitleRef.current) {
+        void updateMeta({ id: obj.id, subtitle: targetVal }, silentSync);
+      }
+      return;
+    }
     if (hadPending || targetVal !== obj.subtitle) {
       void updateMeta({ id: obj.id, subtitle: targetVal }, silentSync);
     }
@@ -773,6 +1164,38 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     const targetId = obj.id;
     const hadContentBefore = !isObjectEmpty;
     try {
+      if (isDraftRef.current && draftSpecRef.current) {
+        const draftId = draftSpecRef.current.draftId;
+        clearPendingMetaTimers();
+        pendingMetaRef.current = null;
+        pendingPropsRef.current = null;
+        const titleOverride = titleRef.current.trim() || null;
+        const created = await api.createObjectFromTemplate(
+          tpl.id,
+          titleOverride,
+          detailRef.current?.object.dailyDate ?? null,
+        );
+        persistedIdRef.current = created.object.id;
+        isDraftRef.current = false;
+        objectIdRef.current = created.object.id;
+        detailRef.current = created;
+        setPersistedId(created.object.id);
+        setSourceTemplateId(null);
+        setDetail(created);
+        setTitle(created.object.title);
+        setSubtitle(created.object.subtitle);
+        setPropDrafts({});
+        setEditorRemountKey((k) => k + 1);
+        setActivePopover(null);
+        setApplyTplOpen(false);
+        onMaterializedRef.current?.(draftId, created);
+        onDetailLoaded(created);
+        notifyObjectUpdated(created);
+        onBootstrapRefresh();
+        onToast(t("object.toast.templateApplied", { name: tpl.name }), "success");
+        return;
+      }
+
       await flushPendingMeta();
       await editorRef.current?.flush();
       const updated = await api.applyTemplateToObject({
@@ -962,12 +1385,17 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
 
   const handleAttachOrReplacePrimaryFile = async () => {
     const targetId = obj.id;
+    const wasDraft = isDraftRef.current;
     try {
-      const ingested = await api.pickAndIngestFiles(obj.spaceId, targetId, false);
+      const ingested = await api.pickAndIngestFiles(
+        obj.spaceId,
+        wasDraft ? null : targetId,
+        false,
+      );
       const first = ingested[0]?.asset;
       if (!first || objectIdRef.current !== targetId) return;
       const liveObj = detailRef.current?.object.id === targetId ? detailRef.current.object : obj;
-      const shouldAdoptTitle = isUntitledTitle(liveObj.title);
+      const shouldAdoptTitle = !liveObj.title.trim() || isUntitledTitle(liveObj.title);
       const nextProps: Record<string, unknown> = {
         ...(liveObj.properties || {}),
         primaryAssetId: first.id,
@@ -1122,13 +1550,18 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   };
 
   const handleToggleConfidential = async () => {
-    const targetId = obj.id;
     setActivePopover(null);
     if (!passphraseEnabled) {
       onToast(t("object.toast.passphraseRequiredForConfidential"), "info");
       return;
     }
     try {
+      let targetId = obj.id;
+      if (isDraftRef.current) {
+        const created = await ensureMaterialized();
+        if (!created) return;
+        targetId = created.object.id;
+      }
       const updated = await api.setObjectConfidential(targetId, !obj.isConfidential);
       if (objectIdRef.current === targetId) {
         detailRef.current = updated;
@@ -1149,6 +1582,13 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
 
   const handleSoftDelete = async () => {
     setActivePopover(null);
+    if (isDraftRef.current && draftSpecRef.current) {
+      clearPendingMetaTimers();
+      pendingMetaRef.current = null;
+      pendingPropsRef.current = null;
+      onDiscardDraftRef.current?.(draftSpecRef.current.draftId);
+      return;
+    }
     try {
       await api.softDeleteObject(obj.id);
       clearPendingMetaTimers();
@@ -1271,6 +1711,10 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     );
   };
 
+  const coverScopeOwnerKind: "object" | "template" =
+    isDraft && sourceTemplateId ? "template" : "object";
+  const coverScopeOwnerId = isDraft && sourceTemplateId ? sourceTemplateId : obj.id;
+
   const renderCoverBanner = () => {
     if (isWeblink || pageLayout === "profile") return null;
     if (isFileObject && primaryFileAsset && obj.coverMediaId === primaryFileAsset.id) {
@@ -1287,12 +1731,12 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
             mediaId={obj.coverMediaId}
             scope={{
               spaceId: obj.spaceId,
-              ownerKind: "object",
-              ownerId: obj.id,
+              ownerKind: coverScopeOwnerKind,
+              ownerId: coverScopeOwnerId,
               assetId: obj.coverMediaId,
             }}
             sizeClass="view2048"
-            alt={obj.title}
+            alt={obj.title || t("common.untitled")}
           />
           <div className="object-cover-actions">
             <button className="cover-overlay-btn" onClick={handlePickCoverImage}>
@@ -1868,9 +2312,11 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
             {detail.backlinks.length}
           </span>
         </div>
-        <button className="btn btn-sm btn-ghost" onClick={() => onOpenLocalGraph(obj.id)}>
-          <Network size={13} /> {t("object.backlinks.localGraph")}
-        </button>
+        {!isDraft && (
+          <button className="btn btn-sm btn-ghost" onClick={() => onOpenLocalGraph(obj.id)}>
+            <Network size={13} /> {t("object.backlinks.localGraph")}
+          </button>
+        )}
       </div>
 
       {detail.backlinks.length === 0 ? (
@@ -2205,14 +2651,17 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     <>
       {renderFileObjectHero()}
       <BlockEditor
-        key={`${obj.id}:${editorRemountKey}`}
+        key={`${editorSessionKeyRef.current}:${editorRemountKey}`}
         ref={editorRef}
         objectId={obj.id}
         spaceId={obj.spaceId}
+        isDraft={isDraft}
+        assetOwnerKind={coverScopeOwnerKind}
+        assetOwnerId={coverScopeOwnerId}
         currentTypeId={obj.typeId}
         initialBlocks={detail.blocks}
         assetRefs={detail.assetRefs}
-        revision={obj.revision}
+        revision={isDraft ? undefined : obj.revision}
         objectTypes={bootstrap.objectTypes}
         templates={bootstrap.templates}
         tags={bootstrap.tags}
@@ -2223,6 +2672,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
         onBootstrapRefresh={onBootstrapRefresh}
         onFocusTitle={handleFocusTitleFromEditor}
         onOpenAddWeblink={onOpenAddWeblink}
+        onEnsurePersisted={handleEditorEnsurePersisted}
         onSaved={handleEditorSaved}
         onConflict={handleEditorConflict}
         onOpenObject={onOpenObject}
@@ -2322,7 +2772,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
               whiteSpace: "nowrap",
             }}
           >
-            {title || obj.title}
+            {title || obj.title || t("common.untitled")}
           </span>
         </div>
 
@@ -2346,13 +2796,15 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
           >
             <Pin size={14} />
           </button>
-          <button
-            className="icon-btn"
-            onClick={() => onOpenInSidePanel(obj.id)}
-            title={t("object.topbar.sidePanelTooltip")}
-          >
-            <PanelRight size={14} />
-          </button>
+          {!isDraft && (
+            <button
+              className="icon-btn"
+              onClick={() => onOpenInSidePanel(obj.id)}
+              title={t("object.topbar.sidePanelTooltip")}
+            >
+              <PanelRight size={14} />
+            </button>
+          )}
           <button
             className={`icon-btn ${activePopover === "more" ? "active" : ""}`}
             onClick={() => {
@@ -2542,16 +2994,18 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
                 }}
               />
               <div className="floating-popover topbar-popover" style={{ top: 36, right: 0, minWidth: 248 }}>
-                <button
-                  className="popover-item"
-                  onClick={() => {
-                    setActivePopover(null);
-                    onOpenInSidePanel(obj.id);
-                  }}
-                >
-                  <PanelRight size={14} />
-                  <span>{t("object.more.openSidePanel")}</span>
-                </button>
+                {!isDraft && (
+                  <button
+                    className="popover-item"
+                    onClick={() => {
+                      setActivePopover(null);
+                      onOpenInSidePanel(obj.id);
+                    }}
+                  >
+                    <PanelRight size={14} />
+                    <span>{t("object.more.openSidePanel")}</span>
+                  </button>
+                )}
                 <button
                   className="popover-item"
                   onClick={() => {
@@ -2619,14 +3073,18 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
 
                 <div className="popover-sep" />
 
-                <button className="popover-item" onClick={handleDuplicate}>
-                  <Copy size={14} />
-                  <span>{t("object.more.duplicate")}</span>
-                </button>
-                <button className="popover-item" onClick={handleOpenHistory}>
-                  <History size={14} />
-                  <span>{t("object.more.revisions")}</span>
-                </button>
+                {!isDraft && (
+                  <>
+                    <button className="popover-item" onClick={handleDuplicate}>
+                      <Copy size={14} />
+                      <span>{t("object.more.duplicate")}</span>
+                    </button>
+                    <button className="popover-item" onClick={handleOpenHistory}>
+                      <History size={14} />
+                      <span>{t("object.more.revisions")}</span>
+                    </button>
+                  </>
+                )}
                 {typeTemplates.length > 0 && (
                   <>
                     <button
@@ -2662,39 +3120,43 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
                     )}
                   </>
                 )}
-                <button
-                  className="popover-item"
-                  onClick={() => {
-                    setActivePopover(null);
-                    setApplyTplOpen(false);
-                    setTplName(t("object.templateModal.defaultName", { title: title || obj.title }));
-                    setTplDesc("");
-                    setTplDefaultTitle("");
-                    setTplIncludeProps(true);
-                    setTplIncludeTags(true);
-                    setTplIncludeCover(true);
-                    setTplSetAsDefault(false);
-                    setTplConfirmDeclassify(false);
-                    setSaveTplOpen(true);
-                  }}
-                >
-                  <BookmarkPlus size={14} />
-                  <span>{t("object.more.saveTemplate")}</span>
-                </button>
+                {!isDraft && (
+                  <button
+                    className="popover-item"
+                    onClick={() => {
+                      setActivePopover(null);
+                      setApplyTplOpen(false);
+                      setTplName(t("object.templateModal.defaultName", { title: title || obj.title }));
+                      setTplDesc("");
+                      setTplDefaultTitle("");
+                      setTplIncludeProps(true);
+                      setTplIncludeTags(true);
+                      setTplIncludeCover(true);
+                      setTplSetAsDefault(false);
+                      setTplConfirmDeclassify(false);
+                      setSaveTplOpen(true);
+                    }}
+                  >
+                    <BookmarkPlus size={14} />
+                    <span>{t("object.more.saveTemplate")}</span>
+                  </button>
+                )}
                 <button className="popover-item" onClick={handleCopyMarkdown}>
                   <FileCode2 size={14} />
                   <span>{t("object.more.copyMarkdown")}</span>
                 </button>
-                <button
-                  className="popover-item"
-                  onClick={() => {
-                    setActivePopover(null);
-                    onOpenLocalGraph(obj.id);
-                  }}
-                >
-                  <Network size={14} />
-                  <span>{t("object.more.localGraph")}</span>
-                </button>
+                {!isDraft && (
+                  <button
+                    className="popover-item"
+                    onClick={() => {
+                      setActivePopover(null);
+                      onOpenLocalGraph(obj.id);
+                    }}
+                  >
+                    <Network size={14} />
+                    <span>{t("object.more.localGraph")}</span>
+                  </button>
+                )}
                 <button className="popover-item" onClick={handleToggleConfidential}>
                   {obj.isConfidential ? (
                     <Lock size={14} style={{ color: "var(--success)" }} />
@@ -2736,7 +3198,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
                   onClick={handleSoftDelete}
                 >
                   <Trash2 size={14} />
-                  <span>{t("object.more.delete")}</span>
+                  <span>{isDraft ? t("object.more.discardDraft") : t("object.more.delete")}</span>
                 </button>
               </div>
             </>
@@ -2785,18 +3247,20 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
                     mediaId={obj.coverMediaId}
                     scope={{
                       spaceId: obj.spaceId,
-                      ownerKind: "object",
-                      ownerId: obj.id,
+                      ownerKind: coverScopeOwnerKind,
+                      ownerId: coverScopeOwnerId,
                       assetId: obj.coverMediaId,
                     }}
-                    alt={obj.title}
+                    alt={obj.title || t("common.untitled")}
                   />
                 ) : (
-                  obj.title.trim().slice(0, 1).toUpperCase() || "?"
+                  (title || obj.title).trim().slice(0, 1).toUpperCase() || "?"
                 )}
               </div>
               <div style={{ textAlign: "center", marginBottom: 12 }}>
-                <div style={{ fontWeight: 700, fontSize: 16 }}>{title || obj.title}</div>
+                <div style={{ fontWeight: 700, fontSize: 16 }}>
+                  {title || obj.title || t("common.untitled")}
+                </div>
                 {subtitle && (
                   <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 4 }}>
                     {subtitle}

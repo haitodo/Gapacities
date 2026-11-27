@@ -56,6 +56,7 @@ interface TemplateEditorViewProps {
   editorPrefs?: EditorPreferences;
   onBootstrapRefresh: () => void;
   onOpenObject: (objectId: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => void;
+  onCreateFromTemplate?: (templateId: string) => void;
   onOpenType: (typeId: string) => void;
   onOpenTypeSettings: (typeId: string) => void;
   onOpenTemplate: (templateId: string) => void;
@@ -127,6 +128,7 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
   editorPrefs,
   onBootstrapRefresh,
   onOpenObject,
+  onCreateFromTemplate,
   onOpenType,
   onOpenTypeSettings,
   onOpenTemplate,
@@ -462,6 +464,10 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
   const handleCreateObjectNow = async () => {
     try {
       await flushAllTemplateEdits();
+      if (onCreateFromTemplate) {
+        onCreateFromTemplate(tpl.id);
+        return;
+      }
       const fallbackTitle = defaultTitle.trim() ? null : t("common.untitled");
       const created = await api.createObjectFromTemplate(tpl.id, fallbackTitle, null);
       onBootstrapRefresh();

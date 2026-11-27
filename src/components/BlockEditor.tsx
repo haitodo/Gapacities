@@ -168,6 +168,7 @@ import {
 export interface BlockEditorHandle {
   focusFirstBlock: () => void;
   insertTextAtCursor: (text: string) => void;
+  getCurrentBlocks: () => BlockInput[];
   flush: () => Promise<void>;
   undo: () => void;
   redo: () => void;
@@ -177,6 +178,9 @@ interface BlockEditorProps {
   objectId: string;
   spaceId: string;
   ownerKind?: "object" | "template";
+  isDraft?: boolean;
+  assetOwnerKind?: "object" | "template";
+  assetOwnerId?: string;
   readOnly?: boolean;
   currentTypeId?: string;
   initialBlocks: Block[];
@@ -195,6 +199,7 @@ interface BlockEditorProps {
   onEditorFocus?: () => void;
   onSavingChange?: (saving: boolean) => void;
   onOpenAddWeblink?: (initialUrl?: string) => void;
+  onEnsurePersisted?: (blocks: BlockInput[]) => Promise<ObjectDetail | null>;
   onSaved?: (detail: ObjectDetail) => void;
   onTemplateSaved?: (template: ObjectTemplate) => void;
   onCustomSaveBlocks?: (blocks: BlockInput[]) => Promise<Record<string, FileAssetSummary> | void>;
@@ -681,12 +686,48 @@ function buildSortKeyMap(blocks: readonly Block[]): Map<string, string> {
   return map;
 }
 
+function isSingleEmptyParagraphLocal(blocks: LocalBlock[]): boolean {
+  if (blocks.length === 0) return true;
+  if (blocks.length !== 1) return false;
+  const b = blocks[0];
+  if (b.blockType !== "paragraph" || b.content.trim() !== "") return false;
+  const props = b.props || {};
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "rich") continue;
+    if (k === "width" && (v === "standard" || !v)) continue;
+    if (k === "indent" && (!v || v === 0)) continue;
+    if (v !== undefined && v !== null && v !== "" && v !== false) return false;
+  }
+  return true;
+}
+
+function areLocalBlocksContentEquivalent(a: LocalBlock[], b: LocalBlock[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const ba = a[i];
+    const bb = b[i];
+    if (ba.blockType !== bb.blockType || ba.content !== bb.content) return false;
+    if (JSON.stringify(ba.props || {}) !== JSON.stringify(bb.props || {})) return false;
+  }
+  return true;
+}
+
+function isDraftBlocksUnchanged(current: LocalBlock[], baseline: LocalBlock[]): boolean {
+  if (isSingleEmptyParagraphLocal(baseline) && isSingleEmptyParagraphLocal(current)) {
+    return true;
+  }
+  return areLocalBlocksContentEquivalent(current, baseline);
+}
+
 export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
   (
     {
       objectId,
       spaceId,
       ownerKind = "object",
+      isDraft = false,
+      assetOwnerKind,
+      assetOwnerId,
       readOnly = false,
       currentTypeId,
       initialBlocks,
@@ -705,6 +746,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       onEditorFocus,
       onSavingChange,
       onOpenAddWeblink,
+      onEnsurePersisted,
       onSaved,
       onTemplateSaved,
       onCustomSaveBlocks,
@@ -799,6 +841,9 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     const revisionRef = useRef<number | undefined>(revision);
     const knownSortKeysRef = useRef<Map<string, string>>(buildSortKeyMap(initialBlocks));
     const mountedObjectIdRef = useRef<string>(objectId);
+    const isDraftRef = useRef<boolean>(isDraft);
+    const prevIsDraftRef = useRef<boolean>(isDraft);
+    const draftBaselineBlocksRef = useRef<LocalBlock[]>(initialLocalBlocks);
     const dirtyTargetRef = useRef<{ objectId: string; blocks: LocalBlock[]; revision?: number } | null>(null);
     const saveTimerRef = useRef<number | null>(null);
     const inFlightSaveRef = useRef<Promise<void>>(Promise.resolve());
@@ -812,6 +857,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     const tagsRef = useRef<Tag[]>(tags);
     const objectTypesRef = useRef<ObjectType[]>(objectTypes);
     const editorPrefsRef = useRef<EditorPreferences | undefined>(editorPrefs);
+    const onEnsurePersistedRef = useRef(onEnsurePersisted);
     const onSavedRef = useRef(onSaved);
     const onTemplateSavedRef = useRef(onTemplateSaved);
     const onCustomSaveBlocksRef = useRef(onCustomSaveBlocks);
@@ -831,6 +877,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     tagsRef.current = tags;
     objectTypesRef.current = objectTypes;
     editorPrefsRef.current = editorPrefs;
+    onEnsurePersistedRef.current = onEnsurePersisted;
     onSavedRef.current = onSaved;
     onTemplateSavedRef.current = onTemplateSaved;
     onCustomSaveBlocksRef.current = onCustomSaveBlocks;
@@ -882,12 +929,141 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     }, [assetRefs]);
 
     // ---------- Persistence & Optimistic Concurrency Queue ----------
+    const adoptPersistedObject = useCallback((created: ObjectDetail, prevTargetId: string) => {
+      const wasSameSession =
+        objectIdRef.current === prevTargetId || objectIdRef.current === created.object.id;
+      if (!wasSameSession) return;
+      isDraftRef.current = false;
+      prevIsDraftRef.current = false;
+      objectIdRef.current = created.object.id;
+      mountedObjectIdRef.current = created.object.id;
+      ownSavedRevisionsRef.current.add(created.object.revision);
+      revisionRef.current = created.object.revision;
+      knownSortKeysRef.current = buildSortKeyMap(created.blocks);
+      if (created.assetRefs) {
+        setLocalAssetMap((prev) => ({ ...prev, ...created.assetRefs }));
+      }
+      if (dirtyTargetRef.current && dirtyTargetRef.current.objectId === prevTargetId) {
+        dirtyTargetRef.current = {
+          ...dirtyTargetRef.current,
+          objectId: created.object.id,
+          revision: created.object.revision,
+        };
+      }
+      onSavedRef.current?.(created);
+    }, []);
+
+    const resolveLiveObjectIdForAction = useCallback(async (): Promise<string | null> => {
+      if (!isDraftRef.current) return objectIdRef.current;
+      const ensureFn = onEnsurePersistedRef.current;
+      if (!ensureFn) return null;
+      const prevTargetId = objectIdRef.current;
+      const payload = localBlocksToBlockInputs(latestBlocksRef.current, knownSortKeysRef.current);
+      const created = await ensureFn(payload);
+      if (!created) return null;
+      adoptPersistedObject(created, prevTargetId);
+      notifyObjectUpdated(created);
+      return created.object.id;
+    }, [adoptPersistedObject]);
+
     const executeSave = useCallback(
       (targetId: string, snapBlocks: LocalBlock[], fallbackRev?: number): Promise<void> => {
         if (readOnlyRef.current) return Promise.resolve();
         const sortMap = objectIdRef.current === targetId ? knownSortKeysRef.current : undefined;
         const payload = localBlocksToBlockInputs(snapBlocks, sortMap);
         const customSave = onCustomSaveBlocksRef.current;
+
+        if (isDraftRef.current && ownerKindRef.current === "object" && !customSave) {
+          if (isDraftBlocksUnchanged(snapBlocks, draftBaselineBlocksRef.current)) {
+            return Promise.resolve();
+          }
+          // Avoid materializing an otherwise empty draft purely because the user typed `/` to inspect the slash menu
+          if (
+            popoverRef.current?.kind === "slash" &&
+            isSingleEmptyParagraphLocal(draftBaselineBlocksRef.current) &&
+            snapBlocks.length === 1 &&
+            snapBlocks[0].blockType === "paragraph" &&
+            snapBlocks[0].content.startsWith("/")
+          ) {
+            return Promise.resolve();
+          }
+          const ensureFn = onEnsurePersistedRef.current;
+          if (!ensureFn) return Promise.resolve();
+          const queued = enqueueObjectSave(targetId, async () => {
+            // Another concurrent operation (e.g. title edit or attachment) may have already materialized this draft
+            if (!isDraftRef.current && objectIdRef.current !== targetId) {
+              const liveId = objectIdRef.current;
+              const liveRev = revisionRef.current;
+              try {
+                const detail = await api.saveObjectBlocks(liveId, payload, liveRev);
+                if (objectIdRef.current === liveId) {
+                  ownSavedRevisionsRef.current.add(detail.object.revision);
+                  revisionRef.current = detail.object.revision;
+                  knownSortKeysRef.current = buildSortKeyMap(detail.blocks);
+                  if (detail.assetRefs) {
+                    setLocalAssetMap((prev) => ({ ...prev, ...detail.assetRefs }));
+                  }
+                  onSavedRef.current?.(detail);
+                }
+                notifyObjectUpdated(detail);
+              } catch (e) {
+                onToastRef.current(
+                  translate(langRef.current, "editor.saveFailed", { error: extractErrorMessage(e) }),
+                  "error",
+                );
+              }
+              return;
+            }
+            try {
+              const created = await ensureFn(payload);
+              if (!created) return;
+              adoptPersistedObject(created, targetId);
+              notifyObjectUpdated(created);
+              // If an earlier in-flight materialization (e.g. triggered by a title edit)
+              // persisted older blocks before these blocks were typed, persist the newer blocks now.
+              const view = viewRef.current;
+              if (
+                objectIdRef.current === created.object.id &&
+                view &&
+                blocksDifferFromDoc(view.state.doc, created.blocks)
+              ) {
+                const latestPayload = localBlocksToBlockInputs(
+                  latestBlocksRef.current,
+                  knownSortKeysRef.current,
+                );
+                const synced = await api.saveObjectBlocks(
+                  created.object.id,
+                  latestPayload,
+                  created.object.revision,
+                );
+                if (objectIdRef.current === synced.object.id) {
+                  ownSavedRevisionsRef.current.add(synced.object.revision);
+                  revisionRef.current = synced.object.revision;
+                  knownSortKeysRef.current = buildSortKeyMap(synced.blocks);
+                  if (synced.assetRefs) {
+                    setLocalAssetMap((prev) => ({ ...prev, ...synced.assetRefs }));
+                  }
+                  onSavedRef.current?.(synced);
+                }
+                notifyObjectUpdated(synced);
+              }
+            } catch (e) {
+              if (objectIdRef.current === targetId && !dirtyTargetRef.current) {
+                dirtyTargetRef.current = {
+                  objectId: targetId,
+                  blocks: snapBlocks,
+                  revision: fallbackRev,
+                };
+              }
+              onToastRef.current(
+                translate(langRef.current, "editor.saveFailed", { error: extractErrorMessage(e) }),
+                "error",
+              );
+            }
+          });
+          inFlightSaveRef.current = queued;
+          return queued;
+        }
 
         if (ownerKindRef.current === "template" && !customSave) {
           const queued = enqueueObjectSave(`tpl:${targetId}`, async () => {
@@ -986,7 +1162,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         inFlightSaveRef.current = queued;
         return queued;
       },
-      [],
+      [adoptPersistedObject],
     );
 
     const registerTableFlusher = useCallback((fn: () => void) => {
@@ -1290,8 +1466,13 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
 
     const insertImageFile = useCallback(
       async (blockId: string, file: File) => {
-        const targetId = objectIdRef.current;
+        const initialId = objectIdRef.current;
         try {
+          const targetId =
+            ownerKindRef.current === "object" && isDraftRef.current
+              ? await resolveLiveObjectIdForAction()
+              : initialId;
+          if (!targetId) return;
           const b64 = await fileToBase64(file);
           const filename = file.name || `clipboard_${Date.now()}.png`;
           const summary = await api.storeClipboardImage(
@@ -1328,7 +1509,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           onToastRef.current(extractErrorMessage(err), "error");
         }
       },
-      [insertAssetsAsBlocks],
+      [insertAssetsAsBlocks, resolveLiveObjectIdForAction],
     );
 
     // Register Native Tauri File Drop Target when active in main editor sheet
@@ -1382,10 +1563,15 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         },
         onDropFiles: async (payload: FileDropTicketPayload) => {
           setExternalDropBar(null);
-          const targetObjId = objectIdRef.current;
+          const initialObjId = objectIdRef.current;
           const targetSpaceId = spaceIdRef.current;
           const dropGeo = computeDropGeometry(payload.logicalY);
           try {
+            const targetObjId =
+              ownerKindRef.current === "object" && isDraftRef.current
+                ? await resolveLiveObjectIdForAction()
+                : initialObjId;
+            if (!targetObjId) return true;
             const ingested = await api.ingestDroppedFiles(
               payload.ticketId,
               targetSpaceId,
@@ -1412,7 +1598,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           }
         },
       });
-    }, [enableNativeDrop, insertAssetsAsBlocks]);
+    }, [enableNativeDrop, insertAssetsAsBlocks, resolveLiveObjectIdForAction]);
 
     const handleConvertPastedUrlToWeblink = useCallback(async () => {
       const prompt = urlPastePromptRef.current;
@@ -1739,10 +1925,22 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           runImmediateStructuralAction((v) => {
             v.dispatch(v.state.tr.delete(pop.from, pop.to));
           });
-          const targetId = objectIdRef.current;
+          const initialId = objectIdRef.current;
+          const wasDraftAtStart = ownerKindRef.current === "object" && isDraftRef.current;
           try {
-            const ingested = await api.pickAndIngestFiles(spaceIdRef.current, targetId, false);
-            if (ingested.length === 0 || objectIdRef.current !== targetId) return;
+            const ingested = await api.pickAndIngestFiles(
+              spaceIdRef.current,
+              wasDraftAtStart ? null : initialId,
+              false,
+            );
+            if (ingested.length === 0) return;
+            if (wasDraftAtStart && isDraftRef.current) {
+              if (objectIdRef.current !== initialId) return;
+              const liveId = await resolveLiveObjectIdForAction();
+              if (!liveId || objectIdRef.current !== liveId) return;
+            } else if (objectIdRef.current !== initialId) {
+              return;
+            }
             insertAssetsAsBlocks(
               ingested.map((r) => r.asset),
               { replaceBlockId: pop.blockId },
@@ -1761,10 +1959,22 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           runImmediateStructuralAction((v) => {
             v.dispatch(v.state.tr.delete(pop.from, pop.to));
           });
-          const targetId = objectIdRef.current;
+          const initialId = objectIdRef.current;
+          const wasDraftAtStart = ownerKindRef.current === "object" && isDraftRef.current;
           try {
-            const ingested = await api.pickAndIngestFiles(spaceIdRef.current, targetId, false);
-            if (ingested.length === 0 || objectIdRef.current !== targetId) return;
+            const ingested = await api.pickAndIngestFiles(
+              spaceIdRef.current,
+              wasDraftAtStart ? null : initialId,
+              false,
+            );
+            if (ingested.length === 0) return;
+            if (wasDraftAtStart && isDraftRef.current) {
+              if (objectIdRef.current !== initialId) return;
+              const liveId = await resolveLiveObjectIdForAction();
+              if (!liveId || objectIdRef.current !== liveId) return;
+            } else if (objectIdRef.current !== initialId) {
+              return;
+            }
             insertAssetsAsBlocks(
               ingested.map((r) => r.asset),
               { replaceBlockId: pop.blockId },
@@ -1815,7 +2025,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           focusBlockById(v, pop.blockId, "start");
         });
       },
-      [insertAssetsAsBlocks, runImmediateStructuralAction],
+      [insertAssetsAsBlocks, resolveLiveObjectIdForAction, runImmediateStructuralAction],
     );
 
     const applyMentionPick = useCallback(
@@ -1983,7 +2193,10 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
 
         const targetId = objectIdRef.current;
         try {
-          const expanded = await api.expandTemplateForEditor(tpl.id, targetId);
+          const expanded = await api.expandTemplateForEditor(
+            tpl.id,
+            isDraftRef.current ? null : targetId,
+          );
           if (objectIdRef.current !== targetId) return;
           if (expanded.assetRefs && Object.keys(expanded.assetRefs).length > 0) {
             setLocalAssetMap((prev) => ({ ...prev, ...expanded.assetRefs }));
@@ -2755,6 +2968,8 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             insertPlainTextAtSelection(v, text);
           });
         },
+        getCurrentBlocks: () =>
+          localBlocksToBlockInputs(latestBlocksRef.current, knownSortKeysRef.current),
         flush: flushPending,
         undo: handleUndo,
         redo: handleRedo,
@@ -2794,7 +3009,36 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     );
 
     useEffect(() => {
-      if (mountedObjectIdRef.current === objectId) return;
+      const prevWasDraft = prevIsDraftRef.current;
+      prevIsDraftRef.current = isDraft;
+      isDraftRef.current = isDraft;
+
+      if (mountedObjectIdRef.current === objectId) {
+        return;
+      }
+
+      // Seamless in-place promotion from draft -> persisted object (e.g. triggered by title/meta edit):
+      // keep the live ProseMirror EditorView, caret, IME composition, and undo stack completely intact!
+      if (prevWasDraft && !isDraft) {
+        const prevId = mountedObjectIdRef.current;
+        mountedObjectIdRef.current = objectId;
+        objectIdRef.current = objectId;
+        revisionRef.current = revision;
+        knownSortKeysRef.current = buildSortKeyMap(initialBlocks);
+        if (revision !== undefined) {
+          ownSavedRevisionsRef.current.add(revision);
+        }
+        if (dirtyTargetRef.current && dirtyTargetRef.current.objectId === prevId) {
+          dirtyTargetRef.current = {
+            ...dirtyTargetRef.current,
+            objectId,
+            revision,
+          };
+        }
+        setLocalAssetMap((prev) => ({ ...prev, ...assetRefs }));
+        return;
+      }
+
       mountedObjectIdRef.current = objectId;
       dragCleanupRef.current?.();
       void flushPending();
@@ -2803,6 +3047,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       ownSavedRevisionsRef.current.clear();
       setLocalAssetMap({ ...assetRefs });
       resetDocInView(initialBlocks);
+      draftBaselineBlocksRef.current = latestBlocksRef.current;
       setFocusedBlockId(null);
       setSelectedIds(new Set());
       setPopover(null);
@@ -2814,7 +3059,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       setToolbarSnap(null);
       setLinkEditState(null);
       setCollapsedLinkPill(null);
-    }, [objectId, revision, initialBlocks, flushPending, resetDocInView]);
+    }, [objectId, isDraft, revision, initialBlocks, assetRefs, flushPending, resetDocInView]);
 
     // Sync external updates (revision restore, SidePanel edit, TasksView toggle)
     useEffect(() => {
@@ -3427,13 +3672,15 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         );
       } else if (entry.kind === "image") {
         const mediaId = String(entry.node.attrs.mediaId || "");
+        const effectiveAssetOwnerKind = assetOwnerKind ?? ownerKind;
+        const effectiveAssetOwnerId = assetOwnerId ?? objectId;
         portalElements.push(
           createPortal(
             <ScopedImageBlock
               key={entry.key}
               spaceId={spaceId}
-              ownerKind={ownerKind}
-              objectId={objectId}
+              ownerKind={effectiveAssetOwnerKind}
+              objectId={effectiveAssetOwnerId}
               mediaId={mediaId}
               summary={localAssetMap[mediaId] ?? null}
               caption={String(entry.node.attrs.caption || "")}
@@ -3457,13 +3704,15 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         );
       } else if (entry.kind === "attachment") {
         const assetId = String(entry.node.attrs.assetId || "");
+        const effectiveAssetOwnerKind = assetOwnerKind ?? ownerKind;
+        const effectiveAssetOwnerId = assetOwnerId ?? objectId;
         portalElements.push(
           createPortal(
             <FileAttachmentCard
               key={entry.key}
               spaceId={spaceId}
-              ownerKind={ownerKind}
-              ownerId={objectId}
+              ownerKind={effectiveAssetOwnerKind}
+              ownerId={effectiveAssetOwnerId}
               assetId={assetId}
               summary={localAssetMap[assetId] ?? null}
               caption={String(entry.node.attrs.caption || "")}

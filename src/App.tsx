@@ -29,8 +29,11 @@ import { getActiveEditorFileDropHandler } from "./utils/fileDropBus";
 import { clearImageAssetCache } from "./utils/mediaCache";
 import {
   canStepTabHistory,
+  pushRouteToActiveTab,
   registerSideButtonHistoryNavigation,
   removeDeletedObjectFromTabs,
+  removeDraftObjectFromTabs,
+  replaceDraftObjectInTabs,
   stepTabHistory,
   type HistoryDirection,
 } from "./utils/tabHistory";
@@ -140,6 +143,10 @@ function makeTabId(): string {
   return `tab_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
+function makeDraftId(): string {
+  return `draft_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
 function describeRoute(
   route: AppRoute,
   boot: SpaceBootstrap | null,
@@ -184,6 +191,20 @@ function describeRoute(
     const c = boot.collections.find((x) => x.id === route.collectionId);
     return { title: c?.name || translate(lang, "app.route.collection"), icon: c?.icon || "layers", color: c?.color };
   }
+  if (route.kind === "draft_object") {
+    const ot = boot?.objectTypes.find((t) => t.id === route.typeId);
+    const tpl = route.templateId
+      ? boot?.templates?.find((x) => x.id === route.templateId)
+      : undefined;
+    return {
+      title:
+        route.titleOverride?.trim() ||
+        tpl?.defaultTitle?.trim() ||
+        translate(lang, "common.untitled"),
+      icon: tpl?.icon || ot?.icon || "file-text",
+      color: tpl?.coverColor || ot?.color,
+    };
+  }
   if (route.kind === "object" && boot) {
     const p =
       boot.pinnedObjects.find((o) => o.id === route.objectId) ||
@@ -214,6 +235,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   const [editorPrefs, setEditorPrefs] = useState<EditorPreferences>(() => loadEditorPreferences());
   const [homePrefs, setHomePrefs] = useState<HomePreferences>(() => loadHomePreferences());
   const [typeUiConfigVersion, setTypeUiConfigVersion] = useState(0);
+  const [calendarJumpTick, setCalendarJumpTick] = useState(0);
 
   const handleChangeHomePrefs = useCallback((patch: Partial<HomePreferences>) => {
     setHomePrefs((cur) => {
@@ -570,7 +592,14 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           sess.tabs.length > 0
         ) {
           const restoredTabs: WorkspaceTab[] = sess.tabs
-            .filter((t) => t && typeof t.id === "string" && t.route && typeof t.route.kind === "string")
+            .filter(
+              (t) =>
+                t &&
+                typeof t.id === "string" &&
+                t.route &&
+                typeof t.route.kind === "string" &&
+                t.route.kind !== "draft_object",
+            )
             .slice(0, 12)
             .map((t) => ({
               id: t.id,
@@ -820,6 +849,9 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
       // Kick off flushing any pending debounced writes before changing active route/tab
       void flushAllPendingSaves(1500);
       setBootObjectDetail(null);
+      if (route.kind === "draft_object") {
+        setActiveObjectDetail(null);
+      }
 
       const meta = describeRoute(route, bootstrap, lang);
       if (opts?.newTab) {
@@ -832,21 +864,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         return;
       }
 
-      setTabs((prev) =>
-        prev.map((t) => {
-          if (t.id !== activeTabId) return t;
-          const sliced = t.history.slice(0, t.historyIndex + 1);
-          sliced.push(route);
-          return {
-            ...t,
-            title: meta.title,
-            icon: meta.icon,
-            color: meta.color,
-            history: sliced,
-            historyIndex: sliced.length - 1,
-          };
-        }),
-      );
+      setTabs((prev) => pushRouteToActiveTab(prev, activeTabId, route, meta));
     },
     [activeTabId, bootstrap, lang, addToSidePanel],
   );
@@ -858,6 +876,31 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     [navigate],
   );
 
+  const openDraftObject = useCallback(
+    (
+      spec: {
+        typeId: string;
+        templateId?: string;
+        skipDefaultTemplate?: boolean;
+        titleOverride?: string;
+      },
+      opts?: { newTab?: boolean },
+    ) => {
+      navigate(
+        {
+          kind: "draft_object",
+          draftId: makeDraftId(),
+          typeId: spec.typeId,
+          templateId: spec.templateId,
+          skipDefaultTemplate: spec.skipDefaultTemplate,
+          titleOverride: spec.titleOverride,
+        },
+        opts,
+      );
+    },
+    [navigate],
+  );
+
   const openTemplateEditor = useCallback(
     (templateId: string, opts?: { newTab?: boolean }) => {
       navigate({ kind: "template", templateId }, opts);
@@ -865,9 +908,11 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     [navigate],
   );
 
-  // Capacities 1-Click Object Creation:
+  // Capacities 1-Click Object Creation (Draft-First):
   // - Weblink -> Opens dedicated Add Weblink dialog (auto URL parser & thumbnail preview!)
-  // - All other types -> Instantly creates & opens with Title focused! Zero intermediate modal!
+  // - File -> Opens native file picker
+  // - Daily Note -> Opens Today's Calendar Day view lazily (no empty DB record!)
+  // - All other types -> Opens an ephemeral in-memory draft with Title focused; persists only on first edit!
   const handleInstantCreateType = useCallback(
     async (ot: ObjectType) => {
       if (!bootstrap) return;
@@ -894,57 +939,35 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         return;
       }
       if (ot.slug === "daily_note") {
-        const today = getLocalTodayYmd();
-        try {
-          const daily = await api.getOrCreateDailyNote(bootstrap.activeSpace.id, today);
-          void refreshBootstrap(bootstrap.activeSpace.id);
-          openObject(daily.object.id);
-        } catch (e) {
-          pushToast(extractErrorMessage(e), "error");
-        }
+        setCalendarJumpTick((n) => n + 1);
+        navigate({ kind: "calendar", date: getLocalTodayYmd(), view: "day" });
         return;
       }
-      try {
-        const detail = await api.createObject({
-          spaceId: bootstrap.activeSpace.id,
-          typeId: ot.id,
-          title: translate(lang, "common.untitled"),
-        });
-        void refreshBootstrap(bootstrap.activeSpace.id);
-        openObject(detail.object.id);
-      } catch (e) {
-        pushToast(extractErrorMessage(e), "error");
-      }
+      openDraftObject({ typeId: ot.id });
     },
-    [bootstrap, lang, refreshBootstrap, openObject, pushToast],
+    [bootstrap, lang, refreshBootstrap, openObject, openDraftObject, navigate, pushToast],
   );
 
   const handleInstantCreateBlankType = useCallback(
     async (ot: ObjectType) => {
       if (!bootstrap) return;
-      try {
-        const detail = await api.createObject(
-          {
-            spaceId: bootstrap.activeSpace.id,
-            typeId: ot.id,
-            title: translate(lang, "common.untitled"),
-          },
-          { skipDefaultTemplate: true },
-        );
-        void refreshBootstrap(bootstrap.activeSpace.id);
-        openObject(detail.object.id);
-      } catch (e) {
-        pushToast(extractErrorMessage(e), "error");
-      }
+      openDraftObject({ typeId: ot.id, skipDefaultTemplate: true });
     },
-    [bootstrap, lang, refreshBootstrap, openObject, pushToast],
+    [bootstrap, openDraftObject],
   );
 
   const handleCreateFromTemplateId = useCallback(
     async (templateId: string) => {
       if (!bootstrap) return;
+      const tpl = (bootstrap.templates || []).find((x) => x.id === templateId);
+      if (tpl) {
+        const ot = bootstrap.objectTypes.find((x) => x.id === tpl.typeId);
+        if (ot?.slug !== "daily_note") {
+          openDraftObject({ typeId: tpl.typeId, templateId });
+          return;
+        }
+      }
       try {
-        const tpl = (bootstrap.templates || []).find((x) => x.id === templateId);
         const fallbackTitle =
           tpl && !tpl.defaultTitle.trim() ? translate(lang, "common.untitled") : null;
         const detail = await api.createObjectFromTemplate(templateId, fallbackTitle, null);
@@ -960,7 +983,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         pushToast(extractErrorMessage(e), "error");
       }
     },
-    [bootstrap, lang, refreshBootstrap, openObject, pushToast],
+    [bootstrap, lang, refreshBootstrap, openObject, openDraftObject, pushToast],
   );
 
   const handleCreateNewTemplateForType = useCallback(
@@ -1019,11 +1042,16 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   const handleCreateWithTitle = useCallback(
     async (typeId: string, title: string) => {
       if (!bootstrap) return;
+      const trimmed = title.trim();
+      if (!trimmed) {
+        openDraftObject({ typeId });
+        return;
+      }
       try {
         const detail = await api.createObject({
           spaceId: bootstrap.activeSpace.id,
           typeId,
-          title: title.trim() || translate(lang, "common.untitled"),
+          title: trimmed,
         });
         void refreshBootstrap(bootstrap.activeSpace.id);
         openObject(detail.object.id);
@@ -1031,7 +1059,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         pushToast(extractErrorMessage(e), "error");
       }
     },
-    [bootstrap, lang, refreshBootstrap, openObject, pushToast],
+    [bootstrap, refreshBootstrap, openObject, openDraftObject, pushToast],
   );
 
   const canNavigateHistory = Boolean(
@@ -1104,17 +1132,11 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     });
   }, [pushToast, lang]);
 
-  const jumpToday = useCallback(async () => {
+  const jumpToday = useCallback(() => {
     if (!bootstrap) return;
-    const today = getLocalTodayYmd();
-    try {
-      const daily = await api.getOrCreateDailyNote(bootstrap.activeSpace.id, today);
-      void refreshBootstrap(bootstrap.activeSpace.id);
-      openObject(daily.object.id);
-    } catch (e) {
-      pushToast(extractErrorMessage(e), "error");
-    }
-  }, [bootstrap, refreshBootstrap, openObject, pushToast]);
+    setCalendarJumpTick((n) => n + 1);
+    navigate({ kind: "calendar", date: getLocalTodayYmd(), view: "day" });
+  }, [bootstrap, navigate]);
 
   const handleLockVault = useCallback(async () => {
     try {
@@ -1607,6 +1629,32 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     [lang, refreshBootstrap],
   );
 
+  const handleDraftMaterialized = useCallback(
+    (draftId: string, detail: ObjectDetail) => {
+      setActiveObjectDetail(detail);
+      setTabs((prev) =>
+        replaceDraftObjectInTabs(prev, draftId, detail.object.id, {
+          title: detail.object.title,
+          icon: detail.object.icon || detail.object.typeIcon,
+          color: detail.object.typeColor,
+        }),
+      );
+    },
+    [],
+  );
+
+  const handleDiscardDraft = useCallback(
+    (draftId: string) => {
+      setActiveObjectDetail(null);
+      setTabs((prev) =>
+        removeDraftObjectFromTabs(prev, draftId, (route) =>
+          describeRoute(route, bootstrap, lang),
+        ),
+      );
+    },
+    [bootstrap, lang],
+  );
+
   const handleObjectDeleted = useCallback(
     (deletedObjectId: string) => {
       setBootObjectDetail((prev) => (prev?.object.id === deletedObjectId ? null : prev));
@@ -1779,11 +1827,27 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
             />
           )}
 
-          {currentRoute.kind === "object" && (
+          {(currentRoute.kind === "object" || currentRoute.kind === "draft_object") && (
             <ObjectView
-              key={currentRoute.objectId}
-              objectId={currentRoute.objectId}
-              initialDetail={bootObjectDetail}
+              key={
+                currentRoute.kind === "draft_object"
+                  ? currentRoute.draftId
+                  : (currentRoute.sessionKey ?? currentRoute.objectId)
+              }
+              objectId={currentRoute.kind === "object" ? currentRoute.objectId : null}
+              draftSpec={
+                currentRoute.kind === "draft_object"
+                  ? {
+                      draftId: currentRoute.draftId,
+                      spaceId: bootstrap.activeSpace.id,
+                      typeId: currentRoute.typeId,
+                      templateId: currentRoute.templateId,
+                      skipDefaultTemplate: currentRoute.skipDefaultTemplate,
+                      titleOverride: currentRoute.titleOverride,
+                    }
+                  : null
+              }
+              initialDetail={currentRoute.kind === "object" ? bootObjectDetail : null}
               bootstrap={bootstrap}
               passphraseEnabled={securityStatus.passphraseEnabled}
               editorPrefs={editorPrefs}
@@ -1791,6 +1855,8 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               onTypeUiConfigChanged={() => setTypeUiConfigVersion((v) => v + 1)}
               onChangeTypeLayout={handleUpdateObjectTypeLayout}
               onDetailLoaded={syncActiveTabTitle}
+              onMaterialized={handleDraftMaterialized}
+              onDiscardDraft={handleDiscardDraft}
               onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
               onOpenObject={openObject}
               onOpenType={(tid) => navigate({ kind: "object_type", typeId: tid })}
@@ -1817,6 +1883,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               editorPrefs={editorPrefs}
               onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
               onOpenObject={openObject}
+              onCreateFromTemplate={(tid) => void handleCreateFromTemplateId(tid)}
               onOpenType={(tid) => navigate({ kind: "object_type", typeId: tid })}
               onOpenTypeSettings={(tid) => openSettings("object_types", tid)}
               onOpenTemplate={(tid) => openTemplateEditor(tid)}
@@ -1843,6 +1910,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
                 onConfigureType={() => openSettings("object_types", ot.id)}
                 onCreateNew={() => handleInstantCreateType(ot)}
                 onCreateBlank={() => void handleInstantCreateBlankType(ot)}
+                onCreateFromTemplate={(tid) => void handleCreateFromTemplateId(tid)}
                 onOpenTemplateEditor={(tid) => openTemplateEditor(tid)}
                 onCreateNewTemplate={() => void handleCreateNewTemplateForType(ot)}
                 onOpenAddWeblink={() => setAddWeblinkState({ open: true })}
@@ -1927,6 +1995,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               initialDate={currentRoute.date}
               initialView={currentRoute.view}
               initialSubTab={currentRoute.subTab}
+              jumpTick={calendarJumpTick}
               editorPrefs={editorPrefs}
               onOpenObject={openObject}
               onOpenTypeSettings={(tid) => openSettings("object_types", tid)}
@@ -2123,6 +2192,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
             void refreshBootstrap(bootstrap.activeSpace.id);
             openObject(oid);
           }}
+          onOpenDraft={(spec) => openDraftObject(spec)}
           onSwitchToWeblink={(initialUrl) => {
             setQuickCreateTypeId(undefined);
             setAddWeblinkState({ open: true, initialUrl });

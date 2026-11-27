@@ -808,6 +808,7 @@ export const en = {
   "object.more.statsChars": "{count} chars",
   "object.more.statsBlocks": "{count} blocks",
   "object.more.delete": "Delete Object",
+  "object.more.discardDraft": "Discard Draft",
   "object.props.collapse": "Hide properties",
   "object.props.expand": "Show properties",
   "object.profile.avatarTooltip": "Click to set profile image",

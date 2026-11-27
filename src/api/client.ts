@@ -17,6 +17,7 @@ import type {
   IngestedFileResult,
   MediaAssetPayload,
   ObjectDetail,
+  ObjectDraftPreview,
   ObjectRevision,
   ObjectSummary,
   ObjectTemplate,
@@ -180,12 +181,23 @@ export const api = {
       collectionIds?: string[];
       initialBlocks?: BlockInput[];
     },
-    options?: { skipDefaultTemplate?: boolean },
+    options?: { skipDefaultTemplate?: boolean; wideMode?: boolean; pinned?: boolean },
   ) =>
     invoke<ObjectDetail>("create_object", {
       input,
       skipDefaultTemplate: options?.skipDefaultTemplate ?? null,
+      wideMode: options?.wideMode ?? null,
+      pinned: options?.pinned ?? null,
     }),
+
+  previewObjectDraft: (input: {
+    spaceId: string;
+    typeId?: string | null;
+    templateId?: string | null;
+    dailyDate?: string | null;
+    skipDefaultTemplate?: boolean;
+    titleOverride?: string | null;
+  }) => invoke<ObjectDraftPreview>("preview_object_draft", { input }),
 
   updateObjectMeta: (input: {
     id: string;

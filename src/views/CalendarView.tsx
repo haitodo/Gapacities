@@ -12,9 +12,11 @@ import {
 } from "lucide-react";
 import { api, extractErrorMessage } from "../api/client";
 import type {
+  BlockInput,
   CalendarDayDetail,
   CalendarDaySummary,
   ObjectDetail,
+  ObjectDraftPreview,
   ObjectTemplateSummary,
   SpaceBootstrap,
 } from "../types/models";
@@ -37,6 +39,7 @@ interface CalendarViewProps {
   initialDate?: string;
   initialView?: "day" | "three_days" | "week" | "month";
   initialSubTab?: "daily_note" | "date_references" | "created_today";
+  jumpTick?: number;
   editorPrefs?: EditorPreferences;
   onOpenObject: (objectId: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => void;
   onOpenTypeSettings?: (typeId: string) => void;
@@ -62,6 +65,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   initialDate,
   initialView = "day",
   initialSubTab = "daily_note",
+  jumpTick = 0,
   editorPrefs,
   onOpenObject,
   onOpenTypeSettings,
@@ -80,11 +84,11 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
   useEffect(() => {
     if (initialDate) setSelectedDate(initialDate);
-  }, [initialDate]);
+  }, [initialDate, jumpTick]);
 
   useEffect(() => {
     if (initialView) setMode(initialView);
-  }, [initialView]);
+  }, [initialView, jumpTick]);
 
   useEffect(() => {
     if (initialSubTab) setDaySubTab(initialSubTab);
@@ -98,14 +102,19 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
   const [rangeSummaries, setRangeSummaries] = useState<Map<string, CalendarDaySummary>>(new Map());
   const [dayDetail, setDayDetail] = useState<CalendarDayDetail | null>(null);
+  const [dailyDraftPreview, setDailyDraftPreview] = useState<ObjectDraftPreview | null>(null);
   const [loadingDay, setLoadingDay] = useState(false);
-  const [ghostDraft, setGhostDraft] = useState("");
   const [dailyRemountKey, setDailyRemountKey] = useState(0);
-  const ghostDraftRef = useRef("");
-  const creatingDailyRef = useRef(false);
   const selectedDateRef = useRef(selectedDate);
   selectedDateRef.current = selectedDate;
-  const ghostComposingRef = useRef(false);
+  const dayDetailRef = useRef<CalendarDayDetail | null>(dayDetail);
+  dayDetailRef.current = dayDetail;
+  const dailyDraftPreviewRef = useRef<ObjectDraftPreview | null>(dailyDraftPreview);
+  dailyDraftPreviewRef.current = dailyDraftPreview;
+  const dailyMaterializeRef = useRef<{
+    date: string;
+    promise: Promise<ObjectDetail | null>;
+  } | null>(null);
   const dailyEditorRef = useRef<BlockEditorHandle | null>(null);
   const rangeSeqRef = useRef(0);
   const daySeqRef = useRef(0);
@@ -161,33 +170,39 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       .catch(() => {});
   }, [bootstrap.activeSpace.id, rangeBounds.start, rangeBounds.end]);
 
-  // Load detailed day view — automatically prepares Today's Daily Note with zero friction!
+  // Load detailed day view — never writes to DB until the user actually edits (Draft-First for Today & all dates!)
   useEffect(() => {
     if (mode !== "day") return;
     const seq = ++daySeqRef.current;
     const targetDate = selectedDate;
+    const spaceId = bootstrap.activeSpace.id;
     setLoadingDay(true);
-    setGhostDraft("");
-    ghostDraftRef.current = "";
+    setDailyDraftPreview(null);
     api
-      .getCalendarDay(bootstrap.activeSpace.id, targetDate)
+      .getCalendarDay(spaceId, targetDate)
       .then(async (d) => {
         if (daySeqRef.current !== seq) return;
-        if (!d.dailyNote && targetDate === todayStr) {
-          try {
-            const created = await api.getOrCreateDailyNote(bootstrap.activeSpace.id, targetDate);
-            if (daySeqRef.current !== seq) return;
-            const merged = { ...d, dailyNote: created };
-            setDayDetail(merged);
-            onDailyDetailLoaded(created);
-            onBootstrapRefresh();
-            return;
-          } catch {
-            // fall through to ghost box
-          }
+        if (d.dailyNote) {
+          setDayDetail(d);
+          setDailyDraftPreview(null);
+          onDailyDetailLoaded(d.dailyNote);
+          return;
         }
-        setDayDetail(d);
-        onDailyDetailLoaded(d.dailyNote);
+        try {
+          const preview = await api.previewObjectDraft({
+            spaceId,
+            dailyDate: targetDate,
+          });
+          if (daySeqRef.current !== seq) return;
+          setDayDetail(d);
+          setDailyDraftPreview(preview);
+          onDailyDetailLoaded(null);
+        } catch {
+          if (daySeqRef.current !== seq) return;
+          setDayDetail(d);
+          setDailyDraftPreview(null);
+          onDailyDetailLoaded(null);
+        }
       })
       .catch((e) => {
         if (daySeqRef.current === seq) onToast(extractErrorMessage(e), "error");
@@ -197,50 +212,108 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       });
   }, [bootstrap.activeSpace.id, selectedDate, mode]);
 
-  // Capacities Signature: Lazy creation on first committed keystroke (Japanese IME & rapid typing safe!)
-  const commitGhostDraft = async (val: string) => {
-    if (!val.trim() || creatingDailyRef.current) return;
-    const targetDate = selectedDateRef.current;
-    const spaceId = bootstrap.activeSpace.id;
-    creatingDailyRef.current = true;
-    try {
-      const created = await api.getOrCreateDailyNote(spaceId, targetDate);
-      // Read the latest draft typed while getOrCreateDailyNote was in flight so no keystrokes are lost
-      const latestText =
-        selectedDateRef.current === targetDate && ghostDraftRef.current.length >= val.length
-          ? ghostDraftRef.current
-          : val;
-      const updated = await api.saveObjectBlocks(created.object.id, [
-        { blockType: "paragraph", content: latestText, props: {} },
-      ]);
-      if (selectedDateRef.current === targetDate) {
-        setDayDetail((prev) =>
-          prev
-            ? { ...prev, dailyNote: updated }
-            : { date: targetDate, dailyNote: updated, createdToday: [], dateReferences: [] },
-        );
-        onDailyDetailLoaded(updated);
-        setGhostDraft("");
-        ghostDraftRef.current = "";
-        requestAnimationFrame(() => dailyEditorRef.current?.focusFirstBlock());
-      }
-      onBootstrapRefresh();
-    } catch (e) {
-      if (selectedDateRef.current === targetDate) {
-        onToast(extractErrorMessage(e), "error");
-      }
-    } finally {
-      creatingDailyRef.current = false;
-    }
-  };
+  const dailyType = useMemo(
+    () => bootstrap.objectTypes.find((ot) => ot.slug === "daily_note") ?? null,
+    [bootstrap.objectTypes],
+  );
+  const dailyTypeRef = useRef(dailyType);
+  dailyTypeRef.current = dailyType;
 
-  const handleGhostChange = (val: string) => {
-    setGhostDraft(val);
-    ghostDraftRef.current = val;
-    if (!ghostComposingRef.current) {
-      void commitGhostDraft(val);
-    }
-  };
+  // Single-flight lazy persistence: creates the Daily Note in SQLite on first real edit inside BlockEditor
+  const ensureDailyNotePersisted = useCallback(
+    async (blocks: BlockInput[]): Promise<ObjectDetail | null> => {
+      const targetDate = selectedDateRef.current;
+      const spaceId = bootstrap.activeSpace.id;
+
+      if (dayDetailRef.current?.date === targetDate && dayDetailRef.current.dailyNote) {
+        return dayDetailRef.current.dailyNote;
+      }
+      if (dailyMaterializeRef.current?.date === targetDate) {
+        return dailyMaterializeRef.current.promise;
+      }
+
+      const preview = dailyDraftPreviewRef.current;
+      const previewObj =
+        preview && preview.detail.object.dailyDate === targetDate ? preview.detail.object : null;
+      const typeId = previewObj?.typeId || dailyTypeRef.current?.id;
+      if (!typeId) return null;
+
+      const work = (async (): Promise<ObjectDetail | null> => {
+        const applyPersisted = (persisted: ObjectDetail) => {
+          if (selectedDateRef.current === targetDate) {
+            setDayDetail((prev) =>
+              prev
+                ? { ...prev, dailyNote: persisted }
+                : { date: targetDate, dailyNote: persisted, createdToday: [], dateReferences: [] },
+            );
+            setDailyDraftPreview(null);
+            onDailyDetailLoaded(persisted);
+          }
+          setRangeSummaries((prev) => {
+            const next = new Map(prev);
+            const existing = next.get(targetDate);
+            next.set(targetDate, {
+              date: targetDate,
+              dailyNoteId: persisted.object.id,
+              hasDailyContent: persisted.object.wordCount > 0,
+              createdCount: existing?.createdCount ?? 0,
+              referenceCount: existing?.referenceCount ?? 0,
+              openTaskCount: existing?.openTaskCount ?? 0,
+            });
+            return next;
+          });
+          onBootstrapRefresh();
+        };
+
+        try {
+          const created = await api.createObject(
+            {
+              spaceId,
+              typeId,
+              title: previewObj?.title || formatPaddedDailyHeading(parseYmd(targetDate), lang),
+              subtitle: previewObj?.subtitle || undefined,
+              icon: previewObj?.icon || "calendar",
+              coverColor: previewObj?.coverColor || "#D97706",
+              coverMediaId: previewObj?.coverMediaId || undefined,
+              dailyDate: targetDate,
+              properties: previewObj?.properties || {},
+              tagIds: previewObj?.tagIds || [],
+              collectionIds: previewObj?.collectionIds || [],
+              initialBlocks: blocks,
+            },
+            {
+              skipDefaultTemplate: true,
+              wideMode: previewObj?.wideMode ?? false,
+            },
+          );
+          applyPersisted(created);
+          return created;
+        } catch (err) {
+          // Graceful fallback if another tab/panel concurrently created this day's Daily Note
+          try {
+            const existing = await api.getOrCreateDailyNote(spaceId, targetDate);
+            const updated = await api.saveObjectBlocks(
+              existing.object.id,
+              blocks,
+              existing.object.revision,
+            );
+            applyPersisted(updated);
+            return updated;
+          } catch {
+            throw err;
+          }
+        } finally {
+          if (dailyMaterializeRef.current?.date === targetDate) {
+            dailyMaterializeRef.current = null;
+          }
+        }
+      })();
+
+      dailyMaterializeRef.current = { date: targetDate, promise: work };
+      return work;
+    },
+    [bootstrap.activeSpace.id, lang, onDailyDetailLoaded, onBootstrapRefresh],
+  );
 
   const stepPeriod = (dir: -1 | 1) => {
     if (mode === "month") {
@@ -309,20 +382,32 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
   const handleDailySaved = useCallback(
     (updated: ObjectDetail) => {
+      const targetDate = updated.object.dailyDate ?? selectedDateRef.current;
       setDayDetail((prev) =>
-        prev && prev.dailyNote?.object.id === updated.object.id
+        prev &&
+        (prev.dailyNote?.object.id === updated.object.id || prev.date === targetDate)
           ? { ...prev, dailyNote: updated }
           : prev,
       );
+      setDailyDraftPreview(null);
+      setRangeSummaries((prev) => {
+        const next = new Map(prev);
+        const existing = next.get(targetDate);
+        next.set(targetDate, {
+          date: targetDate,
+          dailyNoteId: updated.object.id,
+          hasDailyContent: updated.object.wordCount > 0,
+          createdCount: existing?.createdCount ?? 0,
+          referenceCount: existing?.referenceCount ?? 0,
+          openTaskCount: existing?.openTaskCount ?? 0,
+        });
+        return next;
+      });
       onDailyDetailLoaded(updated);
     },
     [onDailyDetailLoaded],
   );
 
-  const dailyType = useMemo(
-    () => bootstrap.objectTypes.find((ot) => ot.slug === "daily_note") ?? null,
-    [bootstrap.objectTypes],
-  );
   const dailyTemplates = useMemo(
     () =>
       dailyType
@@ -345,12 +430,13 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     return null;
   }, [dailyType, dailyTemplates, baseDate]);
 
-  const isDailyEmpty = dayDetail?.dailyNote
-    ? dayDetail.dailyNote.blocks.length === 0 ||
-      (dayDetail.dailyNote.blocks.length === 1 &&
-        dayDetail.dailyNote.blocks[0].blockType === "paragraph" &&
-        dayDetail.dailyNote.blocks[0].content.trim() === "")
-    : !ghostDraft.trim();
+  const activeDailyBlocks =
+    dayDetail?.dailyNote?.blocks ?? dailyDraftPreview?.detail.blocks ?? [];
+  const isDailyEmpty =
+    activeDailyBlocks.length === 0 ||
+    (activeDailyBlocks.length === 1 &&
+      activeDailyBlocks[0].blockType === "paragraph" &&
+      activeDailyBlocks[0].content.trim() === "");
 
   const handleApplyDailyTemplate = async (tpl: ObjectTemplateSummary) => {
     const targetDate = selectedDate;
@@ -372,9 +458,23 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             ? { ...prev, dailyNote: updated }
             : { date: targetDate, dailyNote: updated, createdToday: [], dateReferences: [] },
         );
+        setDailyDraftPreview(null);
         setDailyRemountKey((k) => k + 1);
         onDailyDetailLoaded(updated);
       }
+      setRangeSummaries((prev) => {
+        const next = new Map(prev);
+        const existing = next.get(targetDate);
+        next.set(targetDate, {
+          date: targetDate,
+          dailyNoteId: updated.object.id,
+          hasDailyContent: updated.object.wordCount > 0,
+          createdCount: existing?.createdCount ?? 0,
+          referenceCount: existing?.referenceCount ?? 0,
+          openTaskCount: existing?.openTaskCount ?? 0,
+        });
+        return next;
+      });
       onBootstrapRefresh();
       onToast(t("object.toast.templateApplied", { name: tpl.name }), "success");
     } catch (e) {
@@ -493,45 +593,59 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                   <div className="empty-state">{t("common.loading")}</div>
                 ) : daySubTab === "daily_note" ? (
                   <>
-                    {dayDetail?.dailyNote ? (
-                      <BlockEditor
-                        key={`${dayDetail.dailyNote.object.id}:${dailyRemountKey}`}
-                        ref={dailyEditorRef}
-                        objectId={dayDetail.dailyNote.object.id}
-                        spaceId={bootstrap.activeSpace.id}
-                        currentTypeId={dailyType?.id}
-                        initialBlocks={dayDetail.dailyNote.blocks}
-                        assetRefs={dayDetail.dailyNote.assetRefs}
-                        revision={dayDetail.dailyNote.object.revision}
-                        objectTypes={bootstrap.objectTypes}
-                        templates={bootstrap.templates}
-                        tags={bootstrap.tags}
-                        editorPrefs={editorPrefs}
-                        knownObjects={knownObjectsForDaily}
-                        onBootstrapRefresh={onBootstrapRefresh}
-                        onOpenAddWeblink={onOpenAddWeblink}
-                        onSaved={handleDailySaved}
-                        onOpenObject={onOpenObject}
-                        onToast={onToast}
-                      />
-                    ) : (
-                      /* Zero-friction ghost editor: start typing directly without clicking a create button! */
-                      <textarea
-                        rows={5}
-                        className="block-textarea"
-                        value={ghostDraft}
-                        onCompositionStart={() => {
-                          ghostComposingRef.current = true;
-                        }}
-                        onCompositionEnd={(e) => {
-                          ghostComposingRef.current = false;
-                          commitGhostDraft(e.currentTarget.value);
-                        }}
-                        onChange={(e) => handleGhostChange(e.target.value)}
-                        placeholder={t("calendar.ghostPlaceholder")}
-                        style={{ minHeight: 140 }}
-                      />
-                    )}
+                    {(() => {
+                      const persistedDaily = dayDetail?.dailyNote ?? null;
+                      const isDailyDraft = !persistedDaily;
+                      const editorObjectId = persistedDaily
+                        ? persistedDaily.object.id
+                        : `draft:daily:${selectedDate}`;
+                      const editorBlocks = persistedDaily
+                        ? persistedDaily.blocks
+                        : dailyDraftPreview?.detail.blocks ?? [
+                            {
+                              id: `draft_blk_${selectedDate}`,
+                              objectId: editorObjectId,
+                              position: 0,
+                              blockType: "paragraph" as const,
+                              content: "",
+                              props: {},
+                              createdAt: "",
+                              updatedAt: "",
+                            },
+                          ];
+                      const editorAssetRefs = persistedDaily
+                        ? persistedDaily.assetRefs
+                        : dailyDraftPreview?.detail.assetRefs;
+                      const draftTplId = isDailyDraft
+                        ? dailyDraftPreview?.sourceTemplateId ?? null
+                        : null;
+                      return (
+                        <BlockEditor
+                          key={`${selectedDate}:${dailyRemountKey}`}
+                          ref={dailyEditorRef}
+                          objectId={editorObjectId}
+                          spaceId={bootstrap.activeSpace.id}
+                          isDraft={isDailyDraft}
+                          assetOwnerKind={draftTplId ? "template" : "object"}
+                          assetOwnerId={draftTplId ?? editorObjectId}
+                          currentTypeId={dailyType?.id}
+                          initialBlocks={editorBlocks}
+                          assetRefs={editorAssetRefs}
+                          revision={persistedDaily?.object.revision}
+                          objectTypes={bootstrap.objectTypes}
+                          templates={bootstrap.templates}
+                          tags={bootstrap.tags}
+                          editorPrefs={editorPrefs}
+                          knownObjects={knownObjectsForDaily}
+                          onBootstrapRefresh={onBootstrapRefresh}
+                          onOpenAddWeblink={onOpenAddWeblink}
+                          onEnsurePersisted={ensureDailyNotePersisted}
+                          onSaved={handleDailySaved}
+                          onOpenObject={onOpenObject}
+                          onToast={onToast}
+                        />
+                      );
+                    })()}
 
                     {isDailyEmpty && dailyTemplates.length > 0 && (
                       <div className="template-starter-bar">

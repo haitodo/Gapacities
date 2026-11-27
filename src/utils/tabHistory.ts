@@ -41,8 +41,9 @@ export function canStepTabHistory(
 
 /**
  * Step the active tab backward or forward by one entry in its history stack,
- * updating route metadata via `describe`. Returns the original array reference
- * when no step is possible.
+ * updating route metadata via `describe`. Any unmaterialized `draft_object`
+ * route that is left behind is pruned from history so forward/back never
+ * resurrects an abandoned empty draft.
  */
 export function stepTabHistory(
   tabs: WorkspaceTab[],
@@ -57,21 +58,153 @@ export function stepTabHistory(
   const nextIndex = targetTab.historyIndex + delta;
   if (nextIndex < 0 || nextIndex >= targetTab.history.length) return tabs;
 
+  const leavingRoute = targetTab.history[targetTab.historyIndex];
   const nextRoute = targetTab.history[nextIndex];
   if (!nextRoute) return tabs;
 
-  const meta = describe(nextRoute);
+  let nextHistory = targetTab.history;
+  let adjustedIndex = nextIndex;
+  if (leavingRoute?.kind === "draft_object") {
+    const leavingIdx = targetTab.historyIndex;
+    nextHistory = targetTab.history.filter((_, idx) => idx !== leavingIdx);
+    adjustedIndex = leavingIdx < nextIndex ? nextIndex - 1 : nextIndex;
+  }
+
+  const resolvedRoute = nextHistory[adjustedIndex] ?? { kind: "home" as const };
+  const meta = describe(resolvedRoute);
   return tabs.map((tab) =>
     tab.id === targetTab.id
       ? {
           ...tab,
-          historyIndex: nextIndex,
+          history: nextHistory,
+          historyIndex: adjustedIndex,
           title: meta.title,
           icon: meta.icon,
           color: meta.color,
         }
       : tab,
   );
+}
+
+/**
+ * Push a new route onto the active tab's history stack, pruning any abandoned
+ * unmaterialized `draft_object` routes from the preceding stack so navigating
+ * away from an untouched draft leaves no empty-draft residue in history.
+ */
+export function pushRouteToActiveTab(
+  tabs: WorkspaceTab[],
+  activeTabId: string,
+  route: AppRoute,
+  meta: TabRouteMeta,
+): WorkspaceTab[] {
+  return tabs.map((tab) => {
+    if (tab.id !== activeTabId) return tab;
+    const base: AppRoute[] = tab.history
+      .slice(0, tab.historyIndex + 1)
+      .filter((r) => r.kind !== "draft_object");
+    base.push(route);
+    return {
+      ...tab,
+      title: meta.title,
+      icon: meta.icon,
+      color: meta.color,
+      history: base,
+      historyIndex: base.length - 1,
+    };
+  });
+}
+
+/**
+ * Replace an in-memory `draft_object` route with its persisted `object` route
+ * in-place, preserving `sessionKey: draftId` so React keeps the mounted
+ * `ObjectView` and ProseMirror `BlockEditor` alive without losing focus/IME.
+ */
+export function replaceDraftObjectInTabs(
+  tabs: WorkspaceTab[],
+  draftId: string,
+  objectId: string,
+  meta: TabRouteMeta,
+): WorkspaceTab[] {
+  let changed = false;
+  const nextTabs = tabs.map((tab) => {
+    const hasDraft = tab.history.some(
+      (r) => r.kind === "draft_object" && r.draftId === draftId,
+    );
+    if (!hasDraft) return tab;
+    changed = true;
+    const nextHistory = tab.history.map((r) =>
+      r.kind === "draft_object" && r.draftId === draftId
+        ? ({ kind: "object", objectId, sessionKey: draftId } as AppRoute)
+        : r,
+    );
+    const cur = nextHistory[tab.historyIndex];
+    if (cur && cur.kind === "object" && cur.objectId === objectId) {
+      return {
+        ...tab,
+        title: meta.title,
+        icon: meta.icon,
+        color: meta.color,
+        history: nextHistory,
+      };
+    }
+    return { ...tab, history: nextHistory };
+  });
+  return changed ? nextTabs : tabs;
+}
+
+function isDraftObjectRoute(route: AppRoute, draftId: string): boolean {
+  return route.kind === "draft_object" && route.draftId === draftId;
+}
+
+/**
+ * Discard an unmaterialized draft route from every tab's navigation history,
+ * stepping back to the nearest preceding route (or Home) if currently active.
+ */
+export function removeDraftObjectFromTabs(
+  tabs: WorkspaceTab[],
+  draftId: string,
+  describe: (route: AppRoute) => TabRouteMeta,
+): WorkspaceTab[] {
+  let changed = false;
+  const nextTabs = tabs.map((tab) => {
+    const hasDraft = tab.history.some((r) => isDraftObjectRoute(r, draftId));
+    if (!hasDraft) return tab;
+    changed = true;
+    const safeIndex = Math.max(0, Math.min(tab.historyIndex, tab.history.length - 1));
+    const currentRoute = tab.history[safeIndex];
+    const currentWasDraft = currentRoute ? isDraftObjectRoute(currentRoute, draftId) : true;
+
+    const beforeAndCurrent = tab.history
+      .slice(0, safeIndex + 1)
+      .filter((r) => !isDraftObjectRoute(r, draftId));
+    const after = tab.history
+      .slice(safeIndex + 1)
+      .filter((r) => !isDraftObjectRoute(r, draftId));
+
+    let nextHistory: AppRoute[];
+    let nextIndex: number;
+    if (beforeAndCurrent.length === 0) {
+      nextHistory = [{ kind: "home" }, ...after];
+      nextIndex = 0;
+    } else {
+      nextHistory = [...beforeAndCurrent, ...after];
+      nextIndex = beforeAndCurrent.length - 1;
+    }
+
+    if (currentWasDraft) {
+      const meta = describe(nextHistory[nextIndex]);
+      return {
+        ...tab,
+        title: meta.title,
+        icon: meta.icon,
+        color: meta.color,
+        history: nextHistory,
+        historyIndex: nextIndex,
+      };
+    }
+    return { ...tab, history: nextHistory, historyIndex: nextIndex };
+  });
+  return changed ? nextTabs : tabs;
 }
 
 export interface MouseEventLike {

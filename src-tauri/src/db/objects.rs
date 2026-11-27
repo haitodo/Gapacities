@@ -84,12 +84,35 @@ impl Database {
         skip_default_template: bool,
         dek: Option<&[u8; 32]>,
     ) -> AppResult<ObjectDetail> {
-        let id = self.create_object_id_with_options(
+        self.create_object_with_initial_state(
             input,
             is_confidential,
             skip_default_template,
             false,
+            false,
             dek,
+        )
+    }
+
+    pub fn create_object_with_initial_state(
+        &mut self,
+        input: CreateObjectInput,
+        is_confidential: bool,
+        skip_default_template: bool,
+        initial_wide_mode: bool,
+        initial_pinned: bool,
+        dek: Option<&[u8; 32]>,
+    ) -> AppResult<ObjectDetail> {
+        let id = self.create_object_id_with_timestamps_and_pin(
+            None,
+            input,
+            skip_default_template,
+            is_confidential,
+            initial_wide_mode,
+            initial_pinned,
+            dek,
+            None,
+            None,
         )?;
         self.get_object_detail(&id, dek)
     }
@@ -129,10 +152,36 @@ impl Database {
     pub fn create_object_id_with_timestamps(
         &mut self,
         override_id: Option<String>,
+        input: CreateObjectInput,
+        skip_default_template: bool,
+        is_confidential: bool,
+        initial_wide_mode: bool,
+        dek: Option<&[u8; 32]>,
+        created_at_override: Option<&str>,
+        updated_at_override: Option<&str>,
+    ) -> AppResult<String> {
+        self.create_object_id_with_timestamps_and_pin(
+            override_id,
+            input,
+            skip_default_template,
+            is_confidential,
+            initial_wide_mode,
+            false,
+            dek,
+            created_at_override,
+            updated_at_override,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_object_id_with_timestamps_and_pin(
+        &mut self,
+        override_id: Option<String>,
         mut input: CreateObjectInput,
         skip_default_template: bool,
         is_confidential: bool,
         mut initial_wide_mode: bool,
+        initial_pinned: bool,
         dek: Option<&[u8; 32]>,
         created_at_override: Option<&str>,
         updated_at_override: Option<&str>,
@@ -299,7 +348,7 @@ impl Database {
             "INSERT INTO objects
              (id, space_id, type_id, title, subtitle, icon, cover_color, cover_media_id, wide_mode, daily_date,
               properties_json, prop_hlcs_json, excerpt, pinned, is_confidential, word_count, revision, hlc, created_day, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, ?14, ?15, 1, ?16, ?17, ?18, ?19)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1, ?17, ?18, ?19, ?20)",
         )?
         .execute(params![
             id,
@@ -315,6 +364,7 @@ impl Database {
             stored_props,
             prop_hlcs_str,
             prepared.excerpt,
+            if initial_pinned { 1 } else { 0 },
             if is_confidential { 1 } else { 0 },
             prepared.word_count,
             &hlc,
