@@ -9,6 +9,7 @@ import {
   Download,
   FileOutput,
   FileText,
+  FolderInput,
   FolderOpen,
   HardDrive,
   KeyRound,
@@ -70,7 +71,8 @@ export type SettingsSection =
   | "object_types"
   | "tags_collections"
   | "security"
-  | "backup";
+  | "backup"
+  | "migration";
 
 interface SettingsModalProps {
   bootstrap: SpaceBootstrap;
@@ -166,7 +168,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [capNewSpaceName, setCapNewSpaceName] = useState("Capacities");
   const [capSkipBoilerplate, setCapSkipBoilerplate] = useState(true);
   const [capMergeWeblinkThumbs, setCapMergeWeblinkThumbs] = useState(true);
-  const [capImporting, setCapImporting] = useState(false);
+  const [capImportSource, setCapImportSource] = useState<"zip" | "folder" | null>(null);
+  const capImporting = capImportSource !== null;
   const [weblinkAutoFetch, setWeblinkAutoFetch] = useState(() => isWeblinkAutoFetchEnabled());
 
   // Space Settings form
@@ -585,6 +588,53 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const handleImportCapacities = async (sourceKind: "zip" | "folder") => {
+    setBusy(true);
+    setCapImportSource(sourceKind);
+    try {
+      await flushAllPendingSaves(2500);
+      const report = await api.importCapacitiesDialog({
+        spaceId: bootstrap.activeSpace.id,
+        createNewSpace: capDestMode === "new",
+        newSpaceName: capNewSpaceName.trim() || "Capacities",
+        sourceKind,
+        skipBoilerplateAndEmptyLogs: capSkipBoilerplate,
+        mergeWeblinkPreviewImages: capMergeWeblinkThumbs,
+      });
+      if (!report) return;
+      if (
+        report.targetSpaceId &&
+        report.targetSpaceId !== bootstrap.activeSpace.id &&
+        onSwitchSpace
+      ) {
+        onSwitchSpace(report.targetSpaceId);
+      } else {
+        onBootstrapRefresh();
+      }
+      loadedBackupDiagRef.current = false;
+      const skippedSuffix =
+        report.skipped > 0
+          ? t("settings.backup.toast.importedSkipped", {
+              skipped: report.skipped,
+            })
+          : "";
+      onToast(
+        t("settings.capacities.toast.imported", {
+          objects: report.importedObjects,
+          media: report.importedMedia,
+          types: report.createdTypes ?? 0,
+          links: report.resolvedLinks ?? 0,
+        }) + skippedSuffix,
+        "success",
+      );
+    } catch (err) {
+      onToast(extractErrorMessage(err, lang), "error");
+    } finally {
+      setCapImportSource(null);
+      setBusy(false);
+    }
+  };
+
   const navGroups: {
     group: string;
     items: {
@@ -656,9 +706,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         {
           id: "backup",
           label: t("settings.nav.backup"),
-          keywords: "snapshot sqlite markdown export import バックアップ",
+          keywords: "snapshot sqlite markdown json gcap export import backup restore バックアップ 復元 スナップショット エクスポート 入出力",
           icon: <DatabaseBackup size={14} />,
           badge: { text: t("settings.badge.local"), tone: "info" },
+        },
+        {
+          id: "migration",
+          label: t("settings.nav.migration"),
+          keywords: "capacities migration import zip folder migrate 移行 インポート 取り込み キャパシティーズ",
+          icon: <FolderInput size={14} />,
         },
       ],
     },
@@ -3143,194 +3199,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
 
-                {/* Capacities Official Export (.zip / Folder) Streaming Migration Card */}
-                <div
-                  style={{
-                    background: "var(--bg-front)",
-                    border: "1px solid var(--border-base)",
-                    borderRadius: "var(--radius-md)",
-                    padding: 14,
-                    marginBottom: 16,
-                  }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 650, fontSize: 13.5, marginBottom: 4 }}>
-                    <Sparkles size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                    <span>{t("settings.capacities.title")}</span>
-                  </div>
-                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.55, marginBottom: 12 }}>
-                    {t("settings.capacities.desc")}
-                  </div>
-
-                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: 10 }}>
-                    <span style={{ fontSize: 12, fontWeight: 550, color: "var(--text-secondary)" }}>
-                      {t("settings.capacities.destLabel")}:
-                    </span>
-                    <div className="segmented">
-                      <button
-                        type="button"
-                        className={`seg-btn ${capDestMode === "new" ? "active" : ""}`}
-                        style={{ fontSize: 11.5 }}
-                        onClick={() => setCapDestMode("new")}
-                      >
-                        {t("settings.capacities.destNew")}
-                      </button>
-                      <button
-                        type="button"
-                        className={`seg-btn ${capDestMode === "current" ? "active" : ""}`}
-                        style={{ fontSize: 11.5 }}
-                        onClick={() => setCapDestMode("current")}
-                      >
-                        {t("settings.capacities.destCurrent", { name: bootstrap.activeSpace.name })}
-                      </button>
-                    </div>
-                    {capDestMode === "new" && (
-                      <input
-                        type="text"
-                        className="form-input"
-                        style={{ width: 196, height: 28, fontSize: 12.5 }}
-                        value={capNewSpaceName}
-                        onChange={(e) => setCapNewSpaceName(e.target.value)}
-                        placeholder={t("settings.capacities.newSpacePlaceholder")}
-                      />
-                    )}
-                  </div>
-
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 12, fontSize: 12, color: "var(--text-secondary)" }}>
-                    <label style={{ display: "inline-flex", alignItems: "center", gap: 7, cursor: "pointer" }}>
-                      <input
-                        type="checkbox"
-                        checked={capSkipBoilerplate}
-                        onChange={(e) => setCapSkipBoilerplate(e.target.checked)}
-                      />
-                      <span>{t("settings.capacities.optSkipBoilerplate")}</span>
-                    </label>
-                    <label style={{ display: "inline-flex", alignItems: "center", gap: 7, cursor: "pointer" }}>
-                      <input
-                        type="checkbox"
-                        checked={capMergeWeblinkThumbs}
-                        onChange={(e) => setCapMergeWeblinkThumbs(e.target.checked)}
-                      />
-                      <span>{t("settings.capacities.optMergeWeblinkThumbs")}</span>
-                    </label>
-                  </div>
-
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-primary"
-                      disabled={busy || capImporting}
-                      onClick={async () => {
-                        setBusy(true);
-                        setCapImporting(true);
-                        try {
-                          await flushAllPendingSaves(2500);
-                          const report = await api.importCapacitiesDialog({
-                            spaceId: bootstrap.activeSpace.id,
-                            createNewSpace: capDestMode === "new",
-                            newSpaceName: capNewSpaceName.trim() || "Capacities",
-                            sourceKind: "zip",
-                            skipBoilerplateAndEmptyLogs: capSkipBoilerplate,
-                            mergeWeblinkPreviewImages: capMergeWeblinkThumbs,
-                          });
-                          if (!report) return;
-                          if (
-                            report.targetSpaceId &&
-                            report.targetSpaceId !== bootstrap.activeSpace.id &&
-                            onSwitchSpace
-                          ) {
-                            onSwitchSpace(report.targetSpaceId);
-                          } else {
-                            onBootstrapRefresh();
-                          }
-                          void refreshDiagnostics(false);
-                          const skippedSuffix =
-                            report.skipped > 0
-                              ? t("settings.backup.toast.importedSkipped", {
-                                  skipped: report.skipped,
-                                })
-                              : "";
-                          onToast(
-                            t("settings.capacities.toast.imported", {
-                              objects: report.importedObjects,
-                              media: report.importedMedia,
-                              types: report.createdTypes ?? 0,
-                              links: report.resolvedLinks ?? 0,
-                            }) + skippedSuffix,
-                            "success",
-                          );
-                        } catch (err) {
-                          onToast(extractErrorMessage(err, lang), "error");
-                        } finally {
-                          setCapImporting(false);
-                          setBusy(false);
-                        }
-                      }}
-                    >
-                      {capImporting ? <Loader2 size={13} className="spin" /> : <Upload size={13} />}
-                      <span>
-                        {capImporting
-                          ? t("settings.capacities.importingBtn")
-                          : t("settings.capacities.importZipBtn")}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={busy || capImporting}
-                      onClick={async () => {
-                        setBusy(true);
-                        setCapImporting(true);
-                        try {
-                          await flushAllPendingSaves(2500);
-                          const report = await api.importCapacitiesDialog({
-                            spaceId: bootstrap.activeSpace.id,
-                            createNewSpace: capDestMode === "new",
-                            newSpaceName: capNewSpaceName.trim() || "Capacities",
-                            sourceKind: "folder",
-                            skipBoilerplateAndEmptyLogs: capSkipBoilerplate,
-                            mergeWeblinkPreviewImages: capMergeWeblinkThumbs,
-                          });
-                          if (!report) return;
-                          if (
-                            report.targetSpaceId &&
-                            report.targetSpaceId !== bootstrap.activeSpace.id &&
-                            onSwitchSpace
-                          ) {
-                            onSwitchSpace(report.targetSpaceId);
-                          } else {
-                            onBootstrapRefresh();
-                          }
-                          void refreshDiagnostics(false);
-                          const skippedSuffix =
-                            report.skipped > 0
-                              ? t("settings.backup.toast.importedSkipped", {
-                                  skipped: report.skipped,
-                                })
-                              : "";
-                          onToast(
-                            t("settings.capacities.toast.imported", {
-                              objects: report.importedObjects,
-                              media: report.importedMedia,
-                              types: report.createdTypes ?? 0,
-                              links: report.resolvedLinks ?? 0,
-                            }) + skippedSuffix,
-                            "success",
-                          );
-                        } catch (err) {
-                          onToast(extractErrorMessage(err, lang), "error");
-                        } finally {
-                          setCapImporting(false);
-                          setBusy(false);
-                        }
-                      }}
-                    >
-                      <FolderOpen size={13} />
-                      <span>{t("settings.capacities.importFolderBtn")}</span>
-                    </button>
-                  </div>
-                </div>
-
                 <div
                   style={{
                     background: "var(--bg-front)",
@@ -3460,6 +3328,198 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                       </div>
                     ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* ==================== CAPACITIES MIGRATION ==================== */}
+            {section === "migration" && (
+              <div>
+                <div className="settings-pane-header">
+                  <div className="settings-pane-icon" style={getTypeBadgeStyle("#4F46E5")}>
+                    <FolderInput size={20} />
+                  </div>
+                  <div>
+                    <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>
+                      {t("settings.capacities.paneTitle")}
+                    </h2>
+                    <p style={{ margin: "3px 0 0", fontSize: 13, color: "var(--text-muted)" }}>
+                      {t("settings.capacities.desc")}
+                    </p>
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "1fr 1fr",
+                    gap: 10,
+                    background: "var(--bg-front)",
+                    padding: 14,
+                    borderRadius: "var(--radius-md)",
+                    border: "1px solid var(--border-base)",
+                    marginBottom: 18,
+                  }}
+                >
+                  {[
+                    [
+                      t("settings.capacities.highlightZeroPlaintextTitle"),
+                      t("settings.capacities.highlightZeroPlaintextDesc"),
+                    ],
+                    [
+                      t("settings.capacities.highlightFidelityTitle"),
+                      t("settings.capacities.highlightFidelityDesc"),
+                    ],
+                    [
+                      t("settings.capacities.highlightLinksTitle"),
+                      t("settings.capacities.highlightLinksDesc"),
+                    ],
+                    [
+                      t("settings.capacities.highlightSpaceTitle"),
+                      t("settings.capacities.highlightSpaceDesc"),
+                    ],
+                  ].map(([titleText, descText]) => (
+                    <div key={titleText} style={{ display: "flex", gap: 8, alignItems: "flex-start" }}>
+                      <CheckCircle2
+                        size={14}
+                        style={{ color: "var(--success)", marginTop: 2, flexShrink: 0 }}
+                      />
+                      <div>
+                        <div style={{ fontWeight: 600, fontSize: 12.5 }}>{titleText}</div>
+                        <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                          {descText}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div
+                  style={{
+                    background: "var(--bg-front)",
+                    border: "1px solid var(--border-base)",
+                    borderRadius: "var(--radius-md)",
+                    padding: 16,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 650, fontSize: 14, marginBottom: 4 }}>
+                    <FolderInput size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                    <span>{t("settings.capacities.title")}</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.55, marginBottom: 14 }}>
+                    {t("settings.capacities.actionHint")}
+                  </div>
+
+                  <div
+                    style={{
+                      paddingTop: 12,
+                      borderTop: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)", marginBottom: 8 }}>
+                      {t("settings.capacities.destLabel")}
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                      <div className="segmented">
+                        <button
+                          type="button"
+                          className={`seg-btn ${capDestMode === "new" ? "active" : ""}`}
+                          style={{ fontSize: 12 }}
+                          onClick={() => setCapDestMode("new")}
+                        >
+                          {t("settings.capacities.destNew")}
+                        </button>
+                        <button
+                          type="button"
+                          className={`seg-btn ${capDestMode === "current" ? "active" : ""}`}
+                          style={{ fontSize: 12 }}
+                          onClick={() => setCapDestMode("current")}
+                        >
+                          {t("settings.capacities.destCurrent", { name: bootstrap.activeSpace.name })}
+                        </button>
+                      </div>
+                      {capDestMode === "new" && (
+                        <input
+                          type="text"
+                          className="form-input"
+                          style={{ width: 220, height: 30, fontSize: 12.5 }}
+                          value={capNewSpaceName}
+                          onChange={(e) => setCapNewSpaceName(e.target.value)}
+                          placeholder={t("settings.capacities.newSpacePlaceholder")}
+                        />
+                      )}
+                    </div>
+                  </div>
+
+                  <div
+                    style={{
+                      marginTop: 14,
+                      paddingTop: 12,
+                      borderTop: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)", marginBottom: 8 }}>
+                      {t("settings.capacities.optionsLabel")}
+                    </div>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 7, fontSize: 12.5, color: "var(--text-secondary)" }}>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 7, cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={capSkipBoilerplate}
+                          onChange={(e) => setCapSkipBoilerplate(e.target.checked)}
+                        />
+                        <span>{t("settings.capacities.optSkipBoilerplate")}</span>
+                      </label>
+                      <label style={{ display: "inline-flex", alignItems: "center", gap: 7, cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={capMergeWeblinkThumbs}
+                          onChange={(e) => setCapMergeWeblinkThumbs(e.target.checked)}
+                        />
+                        <span>{t("settings.capacities.optMergeWeblinkThumbs")}</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      gap: 8,
+                      alignItems: "center",
+                      marginTop: 16,
+                      paddingTop: 14,
+                      borderTop: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={busy || capImporting}
+                      onClick={() => void handleImportCapacities("zip")}
+                    >
+                      {capImportSource === "zip" ? <Loader2 size={13} className="spin" /> : <Upload size={13} />}
+                      <span>
+                        {capImportSource === "zip"
+                          ? t("settings.capacities.importingBtn")
+                          : t("settings.capacities.importZipBtn")}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={busy || capImporting}
+                      onClick={() => void handleImportCapacities("folder")}
+                    >
+                      {capImportSource === "folder" ? <Loader2 size={13} className="spin" /> : <FolderOpen size={13} />}
+                      <span>
+                        {capImportSource === "folder"
+                          ? t("settings.capacities.importingBtn")
+                          : t("settings.capacities.importFolderBtn")}
+                      </span>
+                    </button>
                   </div>
                 </div>
               </div>
