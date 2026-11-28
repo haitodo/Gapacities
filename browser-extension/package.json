@@ -1,0 +1,10 @@
+{
+  "name": "gapacities-browser-extension",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "pnpm --dir .. build:extension",
+    "package": "node scripts/package.mjs"
+  }
+}

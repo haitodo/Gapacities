@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "Gapacities Clipper",
+  "version": "1.0.0",
+  "description": "Save Weblinks, Highlights, and images directly to your local encrypted Gapacities Studio (zero background overhead).",
+  "icons": {
+    "32": "icons/32x32.png",
+    "128": "icons/128x128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Save to Gapacities",
+    "default_icon": {
+      "32": "icons/32x32.png",
+      "128": "icons/128x128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "contextMenus",
+    "nativeMessaging",
+    "storage"
+  ],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+G"
+      },
+      "description": "Open Gapacities Clipper"
+    }
+  }
+}

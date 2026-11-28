@@ -786,6 +786,69 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     };
   }, [clearSensitiveCaches]);
 
+  // Listen for local Browser Clipper extension saves & "Open in Gapacities" requests
+  const openObjectRef = useRef<((objectId: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => void) | null>(null);
+  const handleSwitchSpaceRef = useRef<((spaceId: string) => Promise<void>) | null>(null);
+  const clipperSpaceIdRef = useRef<string | null>(activeSpaceId);
+  clipperSpaceIdRef.current = activeSpaceId;
+  const activeObjectDetailRef = useRef<ObjectDetail | null>(activeObjectDetail);
+  activeObjectDetailRef.current = activeObjectDetail;
+
+  useEffect(() => {
+    let alive = true;
+    const unlisteners: Array<() => void> = [];
+    try {
+      listen<{ spaceId?: string; objectId?: string; sourceObjectId?: string; kind?: string }>(
+        "clipper:changed",
+        (event) => {
+          if (!alive) return;
+          const p = event.payload || {};
+          void refreshBootstrap();
+          const curId = activeObjectDetailRef.current?.object.id;
+          const refreshTargets = [p.objectId, p.sourceObjectId].filter(
+            (id): id is string => Boolean(id && id === curId),
+          );
+          for (const tid of refreshTargets) {
+            api
+              .getObjectDetail(tid)
+              .then((fresh) => {
+                if (alive) notifyObjectUpdated(fresh);
+              })
+              .catch(() => {});
+          }
+        },
+      )
+        .then((fn) => {
+          if (alive) unlisteners.push(fn);
+          else fn();
+        })
+        .catch(() => {});
+
+      listen<{ spaceId?: string; objectId?: string }>("clipper:open-object", async (event) => {
+        if (!alive) return;
+        const { spaceId, objectId } = event.payload || {};
+        if (!objectId) return;
+        if (spaceId && spaceId !== clipperSpaceIdRef.current && handleSwitchSpaceRef.current) {
+          await handleSwitchSpaceRef.current(spaceId);
+        }
+        if (alive) {
+          openObjectRef.current?.(objectId);
+        }
+      })
+        .then((fn) => {
+          if (alive) unlisteners.push(fn);
+          else fn();
+        })
+        .catch(() => {});
+    } catch {
+      // ignore outside Tauri
+    }
+    return () => {
+      alive = false;
+      for (const fn of unlisteners) fn();
+    };
+  }, [refreshBootstrap]);
+
   // Low-frequency fallback idle auto-lock check (primary locking is push-notified via vault:locked)
   const needsIdlePoll = Boolean(
     securityStatus?.passphraseEnabled &&
@@ -876,6 +939,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     },
     [navigate],
   );
+  openObjectRef.current = openObject;
 
   const openDraftObject = useCallback(
     (
@@ -1497,6 +1561,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     },
     [clearSensitiveCaches, loadBootstrap, pushToast],
   );
+  handleSwitchSpaceRef.current = handleSwitchSpace;
   const handleSpaceDeleted = useCallback(
     async (result: DeleteSpaceResult, deletedSpaceName: string) => {
       const seq = ++spaceSwitchSeqRef.current;

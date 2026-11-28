@@ -5,6 +5,7 @@ import type {
   AssetOwnerScope,
   BackupSnapshotInfo,
   BlockInput,
+  BrowserExtensionStatus,
   CalendarDayDetail,
   CalendarDaySummary,
   CapacitiesImportOptions,
@@ -392,13 +393,28 @@ export const api = {
     centerObjectId: string | null,
     includeTags: boolean,
     includeDaily: boolean,
+    includeHighlights = true,
   ) =>
     invoke<GraphPayload>("get_graph", {
       spaceId,
       centerObjectId,
       includeTags,
       includeDaily,
+      includeHighlights,
     }),
+
+  findWeblinksByUrl: (spaceId: string, url: string) =>
+    invoke<ObjectSummary[]>("find_weblinks_by_url", { spaceId, url }),
+
+  // Browser Clipper Native Messaging Registration
+  getBrowserExtensionStatus: () =>
+    invoke<BrowserExtensionStatus>("get_browser_extension_status"),
+  registerBrowserExtension: (extensionIds: string[], browsers: string[]) =>
+    invoke<BrowserExtensionStatus>("register_browser_extension", { extensionIds, browsers }),
+  unregisterBrowserExtension: () =>
+    invoke<BrowserExtensionStatus>("unregister_browser_extension"),
+  openBrowserExtensionFolder: () =>
+    invoke<string>("open_browser_extension_folder"),
 
   // Storage Engine v2: Universal Encrypted File Assets, CDR Image Preview, Strict UTF-8 Preview & Export
   pickAndIngestFiles: (

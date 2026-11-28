@@ -12,6 +12,7 @@ import {
   FileText,
   FolderInput,
   FolderOpen,
+  Globe,
   HardDrive,
   KeyRound,
   Keyboard,
@@ -38,6 +39,7 @@ import { api, extractErrorMessage } from "../api/client";
 import { translate, useI18n, type Language } from "../i18n";
 import type {
   BackupSnapshotInfo,
+  BrowserExtensionStatus,
   DataViewMode,
   DeleteSpaceResult,
   ObjectType,
@@ -73,6 +75,7 @@ export type SettingsSection =
   | "space"
   | "object_types"
   | "tags_collections"
+  | "browser_clipper"
   | "security"
   | "backup"
   | "migration";
@@ -177,6 +180,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [capImportSource, setCapImportSource] = useState<"zip" | "folder" | null>(null);
   const capImporting = capImportSource !== null;
   const [weblinkAutoFetch, setWeblinkAutoFetch] = useState(() => isWeblinkAutoFetchEnabled());
+
+  // Browser Clipper Native Messaging state
+  const [clipperStatus, setClipperStatus] = useState<BrowserExtensionStatus | null>(null);
+  const [clipperLoading, setClipperLoading] = useState(false);
+  const [clipperBusy, setClipperBusy] = useState(false);
+  const [clipperExtIdsText, setClipperExtIdsText] = useState("");
+  const [clipperBrowsers, setClipperBrowsers] = useState<string[]>(["chrome", "edge"]);
 
   // Space Settings form
   const [spaceName, setSpaceName] = useState(bootstrap.activeSpace.name);
@@ -301,8 +311,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       return () => {
         alive = false;
       };
+    } else if (section === "browser_clipper") {
+      let alive = true;
+      setClipperLoading(true);
+      api
+        .getBrowserExtensionStatus()
+        .then((st) => {
+          if (!alive) return;
+          setClipperStatus(st);
+          setClipperExtIdsText(st.allowedExtensionIds.join("\n"));
+          const active = st.browsers.filter((b) => b.registered).map((b) => b.browser);
+          if (active.length > 0) setClipperBrowsers(active);
+        })
+        .catch((err) => {
+          if (alive) onToast(extractErrorMessage(err), "error");
+        })
+        .finally(() => {
+          if (alive) setClipperLoading(false);
+        });
+      return () => {
+        alive = false;
+      };
     }
-  }, [section, refreshDiagnostics, onSecurityUpdated]);
+  }, [section, refreshDiagnostics, onSecurityUpdated, onToast]);
 
   // Handlers
   const handleSaveSpace = async (e: React.FormEvent) => {
@@ -733,6 +764,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           label: t("settings.nav.migration"),
           keywords: "capacities migration import zip folder migrate 移行 インポート 取り込み キャパシティーズ",
           icon: <FolderInput size={14} />,
+        },
+        {
+          id: "browser_clipper",
+          label: t("settings.nav.browserClipper"),
+          keywords: "browser extension chrome edge clipper weblink highlight native messaging ブラウザ 拡張 クリップ ハイライト",
+          icon: <Globe size={14} />,
+          badge: { text: t("settings.badge.local"), tone: "info" },
         },
       ],
     },
@@ -3590,6 +3628,213 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   </div>
                 </div>
+              </div>
+            )}
+
+            {/* ==================== BROWSER CLIPPER (NATIVE MESSAGING) ==================== */}
+            {section === "browser_clipper" && (
+              <div>
+                <div className="settings-pane-header">
+                  <div className="settings-pane-icon" style={getTypeBadgeStyle("#EC4899")}>
+                    <Globe size={20} />
+                  </div>
+                  <div>
+                    <div className="settings-pane-title">{t("settings.clipper.title")}</div>
+                    <div className="settings-pane-subtitle">{t("settings.clipper.subtitle")}</div>
+                  </div>
+                </div>
+
+                {clipperLoading ? (
+                  <div className="settings-card" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Loader2 size={15} className="spin" />
+                    <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>Loading...</span>
+                  </div>
+                ) : (
+                  <>
+                    <div className="settings-card">
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 12 }}>
+                        <span style={{ fontWeight: 600, fontSize: 13.5 }}>{t("settings.clipper.statusLabel")}</span>
+                        <span
+                          className="badge-pill"
+                          style={
+                            clipperStatus?.browsers.some((b) => b.registered)
+                              ? { background: "var(--success-soft)", color: "var(--success)" }
+                              : { background: "var(--bg-el-subtle)", color: "var(--text-muted)" }
+                          }
+                        >
+                          {clipperStatus?.browsers.some((b) => b.registered)
+                            ? t("settings.clipper.registered")
+                            : t("settings.clipper.notRegistered")}
+                        </span>
+                      </div>
+
+                      <div style={{ marginBottom: 14 }}>
+                        <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)", marginBottom: 6 }}>
+                          {t("settings.clipper.browsersLabel")}
+                        </div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 10 }}>
+                          {(clipperStatus?.browsers || [
+                            { browser: "chrome", label: "Google Chrome", registered: false, registryValue: null },
+                            { browser: "edge", label: "Microsoft Edge", registered: false, registryValue: null },
+                            { browser: "brave", label: "Brave", registered: false, registryValue: null },
+                          ]).map((b) => {
+                            const checked = clipperBrowsers.includes(b.browser);
+                            return (
+                              <label
+                                key={b.browser}
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 7,
+                                  padding: "6px 10px",
+                                  borderRadius: "var(--radius-sm)",
+                                  border: "1px solid var(--border-base)",
+                                  background: checked ? "var(--bg-el-subtle)" : "var(--bg-front)",
+                                  fontSize: 12.5,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={(e) =>
+                                    setClipperBrowsers((prev) =>
+                                      e.target.checked
+                                        ? [...prev, b.browser]
+                                        : prev.filter((x) => x !== b.browser),
+                                    )
+                                  }
+                                />
+                                <span>{b.label}</span>
+                                {b.registered && (
+                                  <CheckCircle2 size={13} style={{ color: "var(--success)" }} />
+                                )}
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="form-field">
+                        <label>{t("settings.clipper.extensionIdsLabel")}</label>
+                        <textarea
+                          rows={2}
+                          className="form-input"
+                          style={{ height: "auto", padding: "8px 10px", fontFamily: "var(--font-mono)", fontSize: 12 }}
+                          value={clipperExtIdsText}
+                          onChange={(e) => setClipperExtIdsText(e.target.value)}
+                          placeholder={clipperStatus?.detectedExtensionId || "abcdefghijklmnopabcdefghijklmnop"}
+                        />
+                        <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
+                          {clipperStatus?.detectedExtensionId
+                            ? t("settings.clipper.extensionIdsHintDetected", {
+                                detectedId: clipperStatus.detectedExtensionId,
+                              })
+                            : t("settings.clipper.extensionIdsHint")}
+                        </div>
+                      </div>
+
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={clipperBusy || clipperBrowsers.length === 0}
+                          onClick={async () => {
+                            setClipperBusy(true);
+                            try {
+                              const ids = clipperExtIdsText
+                                .split(/[\s,]+/)
+                                .map((s) => s.trim())
+                                .filter(Boolean);
+                              const next = await api.registerBrowserExtension(ids, clipperBrowsers);
+                              setClipperStatus(next);
+                              setClipperExtIdsText(next.allowedExtensionIds.join("\n"));
+                              onToast(t("settings.clipper.toast.registered"), "success");
+                            } catch (err) {
+                              onToast(extractErrorMessage(err), "error");
+                            } finally {
+                              setClipperBusy(false);
+                            }
+                          }}
+                        >
+                          {clipperBusy ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
+                          <span>{t("settings.clipper.registerBtn")}</span>
+                        </button>
+
+                        {clipperStatus?.manifestExists && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={clipperBusy}
+                            onClick={async () => {
+                              setClipperBusy(true);
+                              try {
+                                const next = await api.unregisterBrowserExtension();
+                                setClipperStatus(next);
+                                onToast(t("settings.clipper.toast.unregistered"), "info");
+                              } catch (err) {
+                                onToast(extractErrorMessage(err), "error");
+                              } finally {
+                                setClipperBusy(false);
+                              }
+                            }}
+                          >
+                            <Trash2 size={13} />
+                            <span>{t("settings.clipper.unregisterBtn")}</span>
+                          </button>
+                        )}
+
+                        {clipperStatus?.extensionDirHint && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            onClick={() => {
+                              api.openBrowserExtensionFolder().catch((err) => onToast(extractErrorMessage(err), "error"));
+                            }}
+                          >
+                            <FolderOpen size={13} />
+                            <span>{t("settings.clipper.openExtFolderBtn")}</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {clipperStatus && (
+                        <div
+                          style={{
+                            marginTop: 14,
+                            paddingTop: 12,
+                            borderTop: "1px solid var(--border-subtle)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 5,
+                            fontSize: 11.5,
+                            color: "var(--text-muted)",
+                          }}
+                        >
+                          <div>
+                            <strong>{t("settings.clipper.manifestPathLabel")}:</strong>{" "}
+                            <code className="selectable">{clipperStatus.manifestPath}</code>
+                          </div>
+                          <div>
+                            <strong>{t("settings.clipper.pipeNameLabel")}:</strong>{" "}
+                            <code className="selectable">{clipperStatus.pipeName}</code>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="settings-card" style={{ marginTop: 12 }}>
+                      <div style={{ fontWeight: 600, fontSize: 13.5, marginBottom: 8 }}>
+                        {t("settings.clipper.guideTitle")}
+                      </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+                        <div>{t("settings.clipper.guideStep1")}</div>
+                        <div>{t("settings.clipper.guideStep2")}</div>
+                        <div>{t("settings.clipper.guideStep3")}</div>
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
             )}
           </div>

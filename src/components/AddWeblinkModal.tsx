@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -26,18 +26,6 @@ import {
   normalizeDisplayUrl,
 } from "../utils/url";
 
-function canonicalCompareUrl(raw: string): string {
-  const norm = normalizeDisplayUrl(raw).trim();
-  if (!norm) return "";
-  try {
-    const u = new URL(norm);
-    const path = u.pathname.replace(/\/+$/, "");
-    return `${u.hostname.toLowerCase()}${path}${u.search}`;
-  } catch {
-    return norm.toLowerCase().replace(/\/+$/, "");
-  }
-}
-
 interface AddWeblinkModalProps {
   bootstrap: SpaceBootstrap;
   initialUrl?: string;
@@ -62,7 +50,7 @@ export const AddWeblinkModal: React.FC<AddWeblinkModalProps> = ({
   const [analyzing, setAnalyzing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [meta, setMeta] = useState<WeblinkMetadata | null>(null);
-  const [existingWeblinks, setExistingWeblinks] = useState<ObjectSummary[]>([]);
+  const [duplicateWeblink, setDuplicateWeblink] = useState<ObjectSummary | null>(null);
 
   // Editable fields populated automatically from background analysis
   const [title, setTitle] = useState("");
@@ -174,41 +162,29 @@ export const AddWeblinkModal: React.FC<AddWeblinkModalProps> = ({
     }
   };
 
-  // Load existing weblinks once per space/typeId and index canonical URLs in O(1) Map
-  const weblinkTypeId = useMemo(
-    () => bootstrap.objectTypes.find((ot) => ot.slug === "weblink")?.id ?? null,
-    [bootstrap.objectTypes],
-  );
+  // O(1) Rust-indexed canonical URL duplicate check (handles spaces with >500 Weblinks cleanly)
   useEffect(() => {
-    if (!weblinkTypeId) return;
+    const trimmed = urlInput.trim();
+    if (!looksLikeUrl(trimmed)) {
+      setDuplicateWeblink(null);
+      return;
+    }
     let alive = true;
-    api
-      .listObjects({ spaceId: bootstrap.activeSpace.id, typeId: weblinkTypeId, limit: 500 })
-      .then((list) => {
-        if (alive) setExistingWeblinks(list);
-      })
-      .catch(() => {});
+    const timer = window.setTimeout(() => {
+      api
+        .findWeblinksByUrl(bootstrap.activeSpace.id, normalizeDisplayUrl(trimmed))
+        .then((matches) => {
+          if (alive) setDuplicateWeblink(matches[0] ?? null);
+        })
+        .catch(() => {
+          if (alive) setDuplicateWeblink(null);
+        });
+    }, 180);
     return () => {
       alive = false;
+      window.clearTimeout(timer);
     };
-  }, [bootstrap.activeSpace.id, weblinkTypeId]);
-
-  const existingWeblinkMap = useMemo(() => {
-    const m = new Map<string, ObjectSummary>();
-    for (const item of existingWeblinks) {
-      const u = typeof item.properties?.url === "string" ? item.properties.url : "";
-      if (!u) continue;
-      const key = canonicalCompareUrl(u);
-      if (key && !m.has(key)) m.set(key, item);
-    }
-    return m;
-  }, [existingWeblinks]);
-
-  const duplicateWeblink = useMemo(() => {
-    if (!looksLikeUrl(urlInput) || existingWeblinkMap.size === 0) return null;
-    const target = canonicalCompareUrl(urlInput);
-    return target ? existingWeblinkMap.get(target) ?? null : null;
-  }, [urlInput, existingWeblinkMap]);
+  }, [bootstrap.activeSpace.id, urlInput]);
 
   // Auto-analyze initial URL if provided (e.g. from Command Palette or Paste)
   useEffect(() => {

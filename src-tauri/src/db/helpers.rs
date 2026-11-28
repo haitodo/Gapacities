@@ -19,7 +19,7 @@ pub(super) struct PreparedBlock {
     pub(super) plain_props: String,
 }
 
-type ExtractedLink = (String, Option<String>, String, String);
+pub(super) type ExtractedLink = (String, Option<String>, String, String);
 
 pub(super) struct PreparedBlocks {
     pub(super) blocks: Vec<PreparedBlock>,
@@ -217,6 +217,68 @@ pub(super) fn prepare_blocks_payload(
     })
 }
 
+pub(super) fn extract_property_links(
+    object_id: &str,
+    is_confidential: bool,
+    dek: Option<&[u8; 32]>,
+    props_val: &Value,
+    context_preview: &str,
+) -> AppResult<Vec<ExtractedLink>> {
+    let mut out = Vec::new();
+    let snippet_plain = truncate_snippet(context_preview.trim(), 180);
+
+    // 1. Structured source link (`sourceObjectId` -> e.g. Highlight / clipped File -> source Weblink)
+    if let Some(src_target) = props_val
+        .get("sourceObjectId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != object_id)
+    {
+        let stored_snip = encrypt_field_if_conf(
+            is_confidential,
+            dek,
+            object_id,
+            "link_snippet",
+            &snippet_plain,
+        )?;
+        out.push((
+            src_target.to_string(),
+            None,
+            "source".to_string(),
+            stored_snip,
+        ));
+    }
+
+    // 2. Explicit related object links (`relatedObjectIds` -> e.g. Link to Project / Daily Note)
+    if let Some(arr) = props_val.get("relatedObjectIds").and_then(|v| v.as_array()) {
+        let mut seen = HashSet::new();
+        for item in arr {
+            if let Some(rel_target) = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != object_id)
+                && seen.insert(rel_target)
+            {
+                let stored_snip = encrypt_field_if_conf(
+                    is_confidential,
+                    dek,
+                    object_id,
+                    "link_snippet",
+                    &snippet_plain,
+                )?;
+                out.push((
+                    rel_target.to_string(),
+                    None,
+                    "related".to_string(),
+                    stored_snip,
+                ));
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 pub(super) fn sync_object_links_conn(
     conn: &Connection,
     space_id: &str,
@@ -236,9 +298,10 @@ pub(super) fn sync_object_links_conn(
         "INSERT INTO object_links (id, space_id, source_object_id, target_object_id, source_block_id, link_kind, context_snippet, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
-    let mut seen_pairs: HashSet<(String, Option<String>)> = HashSet::with_capacity(extracted_links.len());
+    let mut seen_pairs: HashSet<(String, Option<String>, String)> =
+        HashSet::with_capacity(extracted_links.len());
     for (target_id, block_id, kind, snippet) in extracted_links {
-        if !seen_pairs.insert((target_id.clone(), block_id.clone())) {
+        if !seen_pairs.insert((target_id.clone(), block_id.clone(), kind.clone())) {
             continue;
         }
         let exists: bool = exists_stmt

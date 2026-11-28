@@ -2276,7 +2276,9 @@ pub async fn get_graph(
     center_object_id: Option<String>,
     include_tags: bool,
     include_daily: bool,
+    include_highlights: Option<bool>,
 ) -> AppResult<GraphPayload> {
+    let inc_hl = include_highlights.unwrap_or(true);
     run_read_query(&state, move |db, dek, _, _| {
         graph::build_graph(
             db,
@@ -2284,10 +2286,71 @@ pub async fn get_graph(
             center_object_id.as_deref(),
             include_tags,
             include_daily,
+            inc_hl,
             dek,
         )
     })
     .await
+}
+
+#[tauri::command]
+pub async fn find_weblinks_by_url(
+    state: State<'_, AppState>,
+    space_id: String,
+    url: String,
+) -> AppResult<Vec<ObjectSummary>> {
+    run_read_query(&state, move |db, dek, _, _| {
+        db.find_weblinks_by_url(&space_id, &url, dek)
+    })
+    .await
+}
+
+// ---------- Browser Clipper Native Messaging Registration ----------
+
+#[tauri::command]
+pub async fn get_browser_extension_status(
+    state: State<'_, AppState>,
+) -> AppResult<crate::browser_clipper::BrowserExtensionStatus> {
+    let dir = state.app_data_dir.clone();
+    spawn_io(move || Ok(crate::browser_clipper::get_extension_status(&dir))).await
+}
+
+#[tauri::command]
+pub async fn register_browser_extension(
+    state: State<'_, AppState>,
+    extension_ids: Vec<String>,
+    browsers: Vec<String>,
+) -> AppResult<crate::browser_clipper::BrowserExtensionStatus> {
+    let dir = state.app_data_dir.clone();
+    spawn_io(move || {
+        crate::browser_clipper::register_extension_host(&dir, extension_ids, browsers)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn unregister_browser_extension(
+    state: State<'_, AppState>,
+) -> AppResult<crate::browser_clipper::BrowserExtensionStatus> {
+    let dir = state.app_data_dir.clone();
+    spawn_io(move || crate::browser_clipper::unregister_extension_host(&dir)).await
+}
+
+#[tauri::command]
+pub async fn open_browser_extension_folder(state: State<'_, AppState>) -> AppResult<String> {
+    let status = crate::browser_clipper::get_extension_status(&state.app_data_dir);
+    let folder = status.extension_dir_hint.ok_or_else(|| {
+        AppError::NotFound(
+            "browser-extension フォルダが見つかりません。プロジェクトの browser-extension/dist を確認してください。".into(),
+        )
+    })?;
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(&folder)
+            .spawn();
+    }
+    Ok(folder)
 }
 
 // ---------- Storage Engine v2: File Ingestion, CDR Image Preview, Text Preview, & Export ----------

@@ -13,29 +13,40 @@ pub fn build_graph(
     center_object_id: Option<&str>,
     include_tags: bool,
     include_daily: bool,
+    include_highlights: bool,
     dek: Option<&[u8; 32]>,
 ) -> AppResult<GraphPayload> {
     if let Some(center) = center_object_id {
-        return build_local_graph(db, space_id, center, include_tags, include_daily, dek);
+        return build_local_graph(
+            db,
+            space_id,
+            center,
+            include_tags,
+            include_daily,
+            include_highlights,
+            dek,
+        );
     }
 
     let mut nodes: HashMap<String, GraphNode> = HashMap::new();
     let mut edges: Vec<GraphEdge> = Vec::new();
 
-    // 1. Load active objects (filter daily notes directly in SQL when excluded)
+    // 1. Load active objects (filter daily notes / highlights directly in SQL when excluded)
     {
-        let sql = if include_daily {
+        let mut where_extra = String::new();
+        if !include_daily {
+            where_extra.push_str(" AND ot.slug != 'daily_note'");
+        }
+        if !include_highlights {
+            where_extra.push_str(" AND ot.slug != 'highlight'");
+        }
+        let sql = format!(
             "SELECT o.id, o.title, o.type_id, ot.name, ot.color, o.created_at, o.daily_date, o.is_confidential
              FROM objects o
              JOIN object_types ot ON ot.id = o.type_id
-             WHERE o.space_id = ?1 AND o.deleted_at IS NULL"
-        } else {
-            "SELECT o.id, o.title, o.type_id, ot.name, ot.color, o.created_at, o.daily_date, o.is_confidential
-             FROM objects o
-             JOIN object_types ot ON ot.id = o.type_id
-             WHERE o.space_id = ?1 AND o.deleted_at IS NULL AND ot.slug != 'daily_note'"
-        };
-        let mut stmt = db.conn.prepare_cached(sql)?;
+             WHERE o.space_id = ?1 AND o.deleted_at IS NULL{where_extra}"
+        );
+        let mut stmt = db.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![space_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -162,6 +173,7 @@ fn build_local_graph(
     center: &str,
     include_tags: bool,
     include_daily: bool,
+    include_highlights: bool,
     dek: Option<&[u8; 32]>,
 ) -> AppResult<GraphPayload> {
     const CHUNK_SIZE: usize = 450;
@@ -213,6 +225,9 @@ fn build_local_graph(
         for r in rows {
             let (id, raw_title, type_id, type_name, color, slug, created_at, daily_date, is_conf) = r?;
             if !include_daily && slug == "daily_note" && id != center {
+                continue;
+            }
+            if !include_highlights && slug == "highlight" && id != center {
                 continue;
             }
             let title = decode_graph_title(dek, &id, raw_title, is_conf);

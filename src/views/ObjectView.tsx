@@ -155,6 +155,21 @@ function renderPropTypeIcon(propType: PropertyDefinition["propType"]): React.Rea
   }
 }
 
+function getHighlightAccentColor(colorName?: string | null): string {
+  switch ((colorName || "").toLowerCase()) {
+    case "green":
+      return "#10B981";
+    case "blue":
+      return "#3B82F6";
+    case "pink":
+      return "#EC4899";
+    case "gray":
+      return "#64748B";
+    default:
+      return "#EAB308";
+  }
+}
+
 function getOptionBadgeStyle(value: string): { bg: string; color: string } {
   const v = value.toLowerCase();
   if (["done", "completed", "read", "evergreen", "active"].includes(v)) {
@@ -931,6 +946,24 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   const displayTypePlural = objType ? typePlural(objType) : displayTypeName;
   const accentColor = obj.coverColor || obj.typeColor;
   const isWeblink = obj.typeSlug === "weblink";
+  const isHighlight = obj.typeSlug === "highlight";
+  const sourceObjectId =
+    typeof obj.properties?.sourceObjectId === "string" && obj.properties.sourceObjectId.trim()
+      ? obj.properties.sourceObjectId.trim()
+      : null;
+  const sourceUrl =
+    typeof obj.properties?.sourceUrl === "string" && obj.properties.sourceUrl.trim()
+      ? obj.properties.sourceUrl.trim()
+      : "";
+  const sourceTitle =
+    typeof obj.properties?.sourceTitle === "string" && obj.properties.sourceTitle.trim()
+      ? obj.properties.sourceTitle.trim()
+      : sourceUrl
+        ? extractHostname(sourceUrl)
+        : "";
+  const highlightColorName =
+    typeof obj.properties?.highlightColor === "string" ? obj.properties.highlightColor : null;
+  const highlightAccent = getHighlightAccentColor(highlightColorName);
   const primaryFileAsset: FileAssetSummary | null = (() => {
     const refs = detail.assetRefs || {};
     if (refs["primary_file"]) return refs["primary_file"];
@@ -2299,69 +2332,138 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     </div>
   );
 
-  const renderBacklinks = () => (
-    <section className="backlinks-section">
-      <div className="backlinks-header">
-        <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 13.5 }}>
-          <Link2 size={14} style={{ color: "var(--text-muted)" }} />
-          <span>{t("object.backlinks.title")}</span>
-          <span
-            className="badge-pill"
-            style={{ background: "var(--bg-el-subtle)", color: "var(--text-secondary)" }}
-          >
-            {detail.backlinks.length}
-          </span>
-        </div>
-        {!isDraft && (
-          <button className="btn btn-sm btn-ghost" onClick={() => onOpenLocalGraph(obj.id)}>
-            <Network size={13} /> {t("object.backlinks.localGraph")}
-          </button>
-        )}
-      </div>
+  const sourceBacklinks = isWeblink
+    ? detail.backlinks.filter((bl) => bl.linkKind === "source")
+    : [];
+  const regularBacklinks = isWeblink
+    ? detail.backlinks.filter((bl) => bl.linkKind !== "source")
+    : detail.backlinks;
 
-      {detail.backlinks.length === 0 ? (
-        <div style={{ fontSize: 12.5, color: "var(--text-muted)", padding: "6px 0" }}>
-          {t("object.backlinks.emptyBefore")}
-          <code>@</code>
-          {t("object.backlinks.emptyOr")}
-          <code>[[</code>
-          {t("object.backlinks.emptyAfter")}
-        </div>
-      ) : (
-        detail.backlinks.map((bl, idx) => (
-          <div
-            key={`${bl.sourceObjectId}-${idx}`}
-            className={`backlink-card ${editorPrefs?.compactBacklinks ? "compact" : ""}`}
-            onClick={(e) =>
-              onOpenObject(bl.sourceObjectId, {
-                newTab: e.ctrlKey || e.metaKey,
-                sidePanel: e.shiftKey,
-              })
-            }
-          >
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 7,
-                marginBottom: editorPrefs?.compactBacklinks ? 0 : 4,
-              }}
+  const renderWeblinkHighlights = () => {
+    if (!isWeblink) return null;
+    return (
+      <section className="weblink-highlights-section">
+        <div className="backlinks-header">
+          <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 13.5 }}>
+            <StudioIcon name="quote" size={14} color="#EAB308" />
+            <span>{t("object.weblink.highlightsTitle")}</span>
+            <span
+              className="badge-pill"
+              style={{ background: "var(--bg-el-subtle)", color: "var(--text-secondary)" }}
             >
-              <StudioIcon name={bl.sourceTypeIcon} size={13} color={bl.sourceTypeColor} />
-              <span style={{ fontWeight: 600, fontSize: 13.5 }}>{bl.sourceTitle}</span>
-              <span className="badge-pill" style={getTypeBadgeStyle(bl.sourceTypeColor)}>
-                {typeName(bl.sourceTypeName)}
-              </span>
-            </div>
-            {!editorPrefs?.compactBacklinks && (
-              <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-                {bl.contextSnippet}
-              </div>
-            )}
+              {sourceBacklinks.length}
+            </span>
           </div>
-        ))
-      )}
-    </section>
+        </div>
+
+        {sourceBacklinks.length === 0 ? (
+          <div style={{ fontSize: 12.5, color: "var(--text-muted)", padding: "4px 0" }}>
+            {t("object.weblink.highlightsEmpty")}
+          </div>
+        ) : (
+          <div className="weblink-highlights-list">
+            {sourceBacklinks.map((hl, idx) => {
+              const barColor =
+                hl.sourceTypeSlug === "highlight"
+                  ? getHighlightAccentColor(hl.sourceHighlightColor)
+                  : hl.sourceTypeColor;
+              return (
+                <div
+                  key={`${hl.sourceObjectId}-${idx}`}
+                  className="weblink-highlight-card"
+                  style={{ borderLeftColor: barColor }}
+                  onClick={(e) =>
+                    onOpenObject(hl.sourceObjectId, {
+                      newTab: e.ctrlKey || e.metaKey,
+                      sidePanel: e.shiftKey,
+                    })
+                  }
+                >
+                  <div className="weblink-highlight-card-head">
+                    <StudioIcon name={hl.sourceTypeIcon} size={13} color={hl.sourceTypeColor} />
+                    <span className="weblink-highlight-card-title">{hl.sourceTitle}</span>
+                    <span className="badge-pill" style={getTypeBadgeStyle(hl.sourceTypeColor)}>
+                      {typeName(hl.sourceTypeName, hl.sourceTypeSlug)}
+                    </span>
+                  </div>
+                  {hl.contextSnippet && hl.contextSnippet !== hl.sourceTitle && (
+                    <div className="weblink-highlight-card-snippet">{hl.contextSnippet}</div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    );
+  };
+
+  const renderBacklinks = () => (
+    <>
+      {renderWeblinkHighlights()}
+      <section className="backlinks-section">
+        <div className="backlinks-header">
+          <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 13.5 }}>
+            <Link2 size={14} style={{ color: "var(--text-muted)" }} />
+            <span>{t("object.backlinks.title")}</span>
+            <span
+              className="badge-pill"
+              style={{ background: "var(--bg-el-subtle)", color: "var(--text-secondary)" }}
+            >
+              {regularBacklinks.length}
+            </span>
+          </div>
+          {!isDraft && (
+            <button className="btn btn-sm btn-ghost" onClick={() => onOpenLocalGraph(obj.id)}>
+              <Network size={13} /> {t("object.backlinks.localGraph")}
+            </button>
+          )}
+        </div>
+
+        {regularBacklinks.length === 0 ? (
+          <div style={{ fontSize: 12.5, color: "var(--text-muted)", padding: "6px 0" }}>
+            {t("object.backlinks.emptyBefore")}
+            <code>@</code>
+            {t("object.backlinks.emptyOr")}
+            <code>[[</code>
+            {t("object.backlinks.emptyAfter")}
+          </div>
+        ) : (
+          regularBacklinks.map((bl, idx) => (
+            <div
+              key={`${bl.sourceObjectId}-${idx}`}
+              className={`backlink-card ${editorPrefs?.compactBacklinks ? "compact" : ""}`}
+              onClick={(e) =>
+                onOpenObject(bl.sourceObjectId, {
+                  newTab: e.ctrlKey || e.metaKey,
+                  sidePanel: e.shiftKey,
+                })
+              }
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 7,
+                  marginBottom: editorPrefs?.compactBacklinks ? 0 : 4,
+                }}
+              >
+                <StudioIcon name={bl.sourceTypeIcon} size={13} color={bl.sourceTypeColor} />
+                <span style={{ fontWeight: 600, fontSize: 13.5 }}>{bl.sourceTitle}</span>
+                <span className="badge-pill" style={getTypeBadgeStyle(bl.sourceTypeColor)}>
+                  {typeName(bl.sourceTypeName, bl.sourceTypeSlug)}
+                </span>
+              </div>
+              {!editorPrefs?.compactBacklinks && (
+                <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+                  {bl.contextSnippet}
+                </div>
+              )}
+            </div>
+          ))
+        )}
+      </section>
+    </>
   );
 
   const renderEyebrowRow = () => (
@@ -2638,11 +2740,61 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     );
   };
 
+  const renderSourceBar = () => {
+    if (!sourceObjectId && !sourceUrl) return null;
+    if (isWeblink) return null;
+    return (
+      <div
+        className="source-context-bar"
+        style={isHighlight ? { borderLeftColor: highlightAccent } : undefined}
+      >
+        <div className="source-context-main">
+          {faviconDataUrl ? (
+            <img src={faviconDataUrl} alt="" className="weblink-favicon" style={{ width: 15, height: 15 }} />
+          ) : (
+            <Globe size={14} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+          )}
+          <span className="source-context-label">{t("object.sourceBar.label")}:</span>
+          {sourceObjectId ? (
+            <button
+              type="button"
+              className="source-context-link"
+              onClick={(e) =>
+                onOpenObject(sourceObjectId, {
+                  newTab: e.ctrlKey || e.metaKey,
+                  sidePanel: e.shiftKey,
+                })
+              }
+              title={t("object.sourceBar.openWeblink")}
+            >
+              {sourceTitle || sourceUrl}
+            </button>
+          ) : (
+            <span className="source-context-title">{sourceTitle || sourceUrl}</span>
+          )}
+        </div>
+        {sourceUrl && looksLikeUrl(sourceUrl) && (
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            style={{ height: 24, fontSize: 11.5, flexShrink: 0 }}
+            onClick={() => handleOpenExternal(sourceUrl)}
+            title={sourceUrl}
+          >
+            <ExternalLink size={11.5} />
+            <span>{t("object.sourceBar.openOriginal")}</span>
+          </button>
+        )}
+      </div>
+    );
+  };
+
   const renderHeaderBlock = () => (
     <div className="object-header-zone">
       {renderConflictBanner()}
       {renderEyebrowRow()}
       {isWeblink && renderWeblinkHero()}
+      {renderSourceBar()}
       {renderTitleAndSubtitle()}
     </div>
   );

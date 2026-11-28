@@ -50,6 +50,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
   const [payload, setPayload] = useState<GraphPayload>({ nodes: [], edges: [] });
   const [includeTags, setIncludeTags] = useState(true);
   const [includeDaily, setIncludeDaily] = useState(true);
+  const [includeHighlights, setIncludeHighlights] = useState(true);
   const [hiddenTypes, setHiddenTypes] = useState<Set<string>>(new Set());
   const [timelineProgress, setTimelineProgress] = useState(100);
   const [playing, setPlaying] = useState(false);
@@ -139,7 +140,13 @@ export const GraphView: React.FC<GraphViewProps> = ({
     const seq = ++graphSeqRef.current;
     const contextKey = `${bootstrap.activeSpace.id}::${centerObjectId ?? ""}`;
     api
-      .getGraph(bootstrap.activeSpace.id, centerObjectId ?? null, includeTags, includeDaily)
+      .getGraph(
+        bootstrap.activeSpace.id,
+        centerObjectId ?? null,
+        includeTags,
+        includeDaily,
+        includeHighlights,
+      )
       .then((g) => {
         if (graphSeqRef.current !== seq) return;
 
@@ -187,7 +194,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
       .catch((e) => {
         if (graphSeqRef.current === seq) onToast(extractErrorMessage(e), "error");
       });
-  }, [bootstrap.activeSpace.id, centerObjectId, includeTags, includeDaily, wake, onToast]);
+  }, [bootstrap.activeSpace.id, centerObjectId, includeTags, includeDaily, includeHighlights, wake, onToast]);
 
   // Grow-over-time timeline animation (Capacities signature feature)
   useEffect(() => {
@@ -689,6 +696,15 @@ export const GraphView: React.FC<GraphViewProps> = ({
               style={{ accentColor: "var(--text-primary)" }}
             />
             {t("graph.dailyNotes")}
+          </label>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12.5 }}>
+            <input
+              type="checkbox"
+              checked={includeHighlights}
+              onChange={(e) => setIncludeHighlights(e.target.checked)}
+              style={{ accentColor: "var(--text-primary)" }}
+            />
+            {t("graph.highlights")}
           </label>
           <button
             className="icon-btn"

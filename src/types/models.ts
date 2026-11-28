@@ -158,6 +158,7 @@ export interface ObjectSummary {
 export interface BacklinkItem {
   sourceObjectId: string;
   sourceTitle: string;
+  sourceTypeSlug?: string;
   sourceTypeName: string;
   sourceTypeIcon: string;
   sourceTypeColor: string;
@@ -165,7 +166,27 @@ export interface BacklinkItem {
   sourceBlockId: string | null;
   linkKind: string;
   contextSnippet: string;
+  sourceHighlightColor?: string | null;
   updatedAt: string;
+}
+
+export interface BrowserRegistrationItem {
+  browser: string;
+  label: string;
+  registered: boolean;
+  registryValue: string | null;
+}
+
+export interface BrowserExtensionStatus {
+  hostName: string;
+  detectedExtensionId: string | null;
+  manifestPath: string;
+  manifestExists: boolean;
+  executablePath: string;
+  pipeName: string;
+  allowedExtensionIds: string[];
+  browsers: BrowserRegistrationItem[];
+  extensionDirHint: string | null;
 }
 
 export interface FileAssetSummary {

@@ -1,5 +1,6 @@
 pub mod backup;
 pub mod blob_store;
+pub mod browser_clipper;
 pub mod capacities_import;
 pub mod commands;
 pub mod db;
@@ -345,6 +346,16 @@ pub fn run() {
                 }
             });
 
+            // Start local-only Windows Named Pipe server for the Gapacities Browser Clipper extension
+            browser_clipper::start_pipe_server(browser_clipper::ClipperServerContext {
+                app: app.handle().clone(),
+                app_data_dir: app_data_dir.clone(),
+                inner: Arc::clone(&shared),
+                sanitizer_pool: Arc::clone(&sanitizer_pool),
+                active_ingest_count: Arc::clone(&active_ingest_count),
+                init_gate: Arc::clone(&init_gate),
+            });
+
             // Defer automatic 12-hour encrypted safety snapshot by 5s and run on a detached read-only connection
             let snap_shared = Arc::clone(&shared);
             let snap_gate = Arc::clone(&init_gate);
@@ -443,6 +454,11 @@ pub fn run() {
             commands::upsert_saved_query,
             commands::delete_saved_query,
             commands::get_graph,
+            commands::find_weblinks_by_url,
+            commands::get_browser_extension_status,
+            commands::register_browser_extension,
+            commands::unregister_browser_extension,
+            commands::open_browser_extension_folder,
             commands::pick_and_store_image,
             commands::get_image_asset,
             commands::get_image_binary,

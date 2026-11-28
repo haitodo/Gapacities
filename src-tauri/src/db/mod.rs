@@ -32,7 +32,7 @@ use crate::error::{AppError, AppResult};
 use crate::sync_primitives::HlcClock;
 use crate::vault_crypto::{self, LockedKey};
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 pub struct Database {
     pub conn: Connection,
@@ -129,7 +129,11 @@ impl Database {
             return Ok(());
         }
         if user_ver == 2 {
-            return self.migrate_v2_to_v3();
+            self.migrate_v2_to_v3()?;
+            return self.migrate_v3_to_v4();
+        }
+        if user_ver == 3 {
+            return self.migrate_v3_to_v4();
         }
         if user_ver != 0 {
             return Err(AppError::Integrity(format!(
@@ -292,6 +296,7 @@ impl Database {
                 cover_media_id TEXT REFERENCES file_assets(id) ON DELETE SET NULL,
                 wide_mode INTEGER NOT NULL DEFAULT 0,
                 daily_date TEXT,
+                canonical_url TEXT,
                 properties_json TEXT NOT NULL DEFAULT '{}',
                 prop_hlcs_json TEXT NOT NULL DEFAULT '{}',
                 excerpt TEXT NOT NULL DEFAULT '',
@@ -341,6 +346,10 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_objects_confidential
                 ON objects(space_id)
                 WHERE is_confidential = 1 AND deleted_at IS NULL;
+
+            CREATE INDEX IF NOT EXISTS idx_objects_space_canonical_url
+                ON objects(space_id, canonical_url)
+                WHERE canonical_url IS NOT NULL AND deleted_at IS NULL AND is_confidential = 0;
 
             CREATE TABLE IF NOT EXISTS blocks (
                 id TEXT PRIMARY KEY,
@@ -589,7 +598,7 @@ impl Database {
                 tokenize = 'ascii'
             );
 
-            PRAGMA user_version = 3;
+            PRAGMA user_version = 4;
             COMMIT;
             ",
         )?;
@@ -615,5 +624,92 @@ impl Database {
             ",
         )?;
         Ok(())
+    }
+
+    fn migrate_v3_to_v4(&mut self) -> AppResult<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> AppResult<()> {
+            let has_col: bool = {
+                let mut stmt = self.conn.prepare("PRAGMA table_info(objects)")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                let mut found = false;
+                for name in rows {
+                    if name? == "canonical_url" {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !has_col {
+                self.conn
+                    .execute("ALTER TABLE objects ADD COLUMN canonical_url TEXT", [])?;
+            }
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_objects_space_canonical_url
+                 ON objects(space_id, canonical_url)
+                 WHERE canonical_url IS NOT NULL AND deleted_at IS NULL AND is_confidential = 0",
+                [],
+            )?;
+
+            // Ensure built-in `highlight` type exists in every space
+            let space_ids: Vec<String> = {
+                let mut stmt = self.conn.prepare("SELECT id FROM spaces")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                out
+            };
+            for sid in space_ids {
+                Self::ensure_highlight_type_for_space_conn(&self.conn, &sid)?;
+            }
+
+            // Backfill `canonical_url` for all existing non-confidential Weblinks
+            let weblinks: Vec<(String, String)> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT o.id, o.properties_json
+                     FROM objects o
+                     JOIN object_types ot ON ot.id = o.type_id
+                     WHERE ot.slug = 'weblink' AND o.is_confidential = 0",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                out
+            };
+            {
+                let mut upd = self
+                    .conn
+                    .prepare("UPDATE objects SET canonical_url = ?1 WHERE id = ?2")?;
+                for (oid, raw_props) in weblinks {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_props)
+                        && let Some(raw_url) = val.get("url").and_then(|v| v.as_str())
+                        && let Some(canon) = crate::weblink::canonical_compare_url(raw_url)
+                    {
+                        upd.execute(rusqlite::params![canon, oid])?;
+                    }
+                }
+            }
+
+            self.conn.execute_batch("PRAGMA user_version = 4;")?;
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
     }
 }

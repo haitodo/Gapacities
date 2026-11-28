@@ -1240,7 +1240,7 @@ pub fn stage_decrypted_gcap(
         let src_conn =
             vault_crypto::open_encrypted_connection(&staged_db, ephemeral_key.as_bytes(), true)?;
         let uver: i64 = src_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if uver != crate::db::CURRENT_SCHEMA_VERSION {
+        if !(2..=crate::db::CURRENT_SCHEMA_VERSION).contains(&uver) {
             return Err(AppError::Integrity(format!(
                 "Unsupported backup DB schema version: {uver}"
             )));

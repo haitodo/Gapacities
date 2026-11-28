@@ -696,6 +696,66 @@ pub fn extract_raw_http_url(raw: &str) -> Option<String> {
     None
 }
 
+/// Normalize an HTTP(S) URL for O(1) duplicate/revisit matching:
+/// - Lowercases scheme and host (default ports `:80`/`:443` stripped by `Url`)
+/// - Strips trailing slashes on non-root paths
+/// - Preserves path case, query parameters, and normal hash fragments
+/// - Strips browser text-fragment directives (`:~:text=...`) from fragments
+pub fn canonical_compare_url(raw: &str) -> Option<String> {
+    let unwrapped = extract_raw_http_url(raw)?;
+    let mut parsed = normalize_http_url(&unwrapped).ok()?;
+
+    // Strip browser Text Fragment directive (`#:~:text=...` or `#section:~:text=...`)
+    let clean_fragment = parsed.fragment().and_then(|frag| {
+        let before_directive = frag.split(":~:").next().unwrap_or("").trim();
+        if before_directive.is_empty() {
+            None
+        } else {
+            Some(before_directive.to_string())
+        }
+    });
+    parsed.set_fragment(clean_fragment.as_deref());
+
+    // Normalize path trailing slash (keep "/" for root)
+    let path = parsed.path().to_string();
+    if path.len() > 1 {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            parsed.set_path("/");
+        } else if trimmed.len() != path.len() {
+            parsed.set_path(trimmed);
+        }
+    }
+
+    Some(parsed.into())
+}
+
+/// Download a public image URL via the SSRF-hardened shared HTTP client and verify magic header.
+pub async fn download_public_image_bytes(url_str: &str) -> AppResult<Vec<u8>> {
+    let parsed = normalize_http_url(url_str)?;
+    let (_final_url, resp) = get_with_safe_redirects(
+        7,
+        OVERALL_ASSET_DEADLINE_SECS,
+        parsed,
+        "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5",
+    )
+    .await?;
+    if !resp.status().is_success() {
+        return Err(AppError::Io(format!(
+            "画像の取得に失敗しました (HTTP {})",
+            resp.status().as_u16()
+        )));
+    }
+    let bytes = read_capped_bytes(resp, MAX_THUMBNAIL_BYTES, true).await?;
+    security::sniff_safe_image_mime(&bytes)?;
+    Ok(bytes)
+}
+
+/// Download a public favicon URL via the SSRF-hardened shared HTTP client and encode as `data:` URL.
+pub async fn download_public_favicon_data_url(url_str: &str) -> Option<String> {
+    download_favicon(url_str).await
+}
+
 /// Returns true when a Weblink's current title is missing or a generic placeholder
 /// (`Untitled`, `Untitled (2)`, `無題`, the raw URL, or bare domain) so auto-fetched page
 /// titles can fill it without overwriting meaningful user-defined titles.

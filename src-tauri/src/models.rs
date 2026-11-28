@@ -156,6 +156,8 @@ pub struct ObjectSummary {
 pub struct BacklinkItem {
     pub source_object_id: String,
     pub source_title: String,
+    #[serde(default)]
+    pub source_type_slug: String,
     pub source_type_name: String,
     pub source_type_icon: String,
     pub source_type_color: String,
@@ -163,6 +165,8 @@ pub struct BacklinkItem {
     pub source_block_id: Option<String>,
     pub link_kind: String,
     pub context_snippet: String,
+    #[serde(default)]
+    pub source_highlight_color: Option<String>,
     pub updated_at: String,
 }
 

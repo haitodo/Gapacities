@@ -13,9 +13,10 @@ use crate::sync_primitives::{
 
 use super::helpers::{
     count_words_bilingual, decrypt_field_if_encrypted, decrypt_field_or_placeholder,
-    encrypt_field_if_conf, finalize_object_summary, iso_to_local_ymd, load_blocks_conn,
-    local_today_ymd, map_raw_object_summary, new_id, normalize_iso_timestamp, now_iso,
-    prepare_blocks_payload, strip_inline_markdown, sync_object_links_conn, truncate_snippet,
+    encrypt_field_if_conf, extract_property_links, finalize_object_summary, iso_to_local_ymd,
+    load_blocks_conn, local_today_ymd, map_raw_object_summary, new_id, normalize_iso_timestamp,
+    now_iso, prepare_blocks_payload, strip_inline_markdown, sync_object_links_conn,
+    truncate_snippet,
 };
 use super::media::{
     extract_object_asset_slots, sync_object_asset_refs_conn, sync_revision_asset_refs_conn,
@@ -64,6 +65,20 @@ fn mask_confidential_file_in_list(summary: &mut ObjectSummary) {
         summary.title = "機密ファイル".to_string();
         summary.subtitle.clear();
     }
+}
+
+fn compute_object_canonical_url(
+    type_slug: &str,
+    is_confidential: bool,
+    props_val: &Value,
+) -> Option<String> {
+    if is_confidential || type_slug != "weblink" {
+        return None;
+    }
+    props_val
+        .get("url")
+        .and_then(|v| v.as_str())
+        .and_then(crate::weblink::canonical_compare_url)
 }
 
 impl Database {
@@ -264,10 +279,12 @@ impl Database {
         let subtitle = input.subtitle.unwrap_or_default();
         security::validate_text_len(&subtitle, 500, "subtitle")?;
 
-        let type_color: String = self
+        let (type_color, type_slug): (String, String) = self
             .conn
-            .prepare_cached("SELECT color FROM object_types WHERE id = ?1 AND space_id = ?2")?
-            .query_row(params![input.type_id, input.space_id], |r| r.get(0))?;
+            .prepare_cached("SELECT color, slug FROM object_types WHERE id = ?1 AND space_id = ?2")?
+            .query_row(params![input.type_id, input.space_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
 
         if let Some(ref d) = input.daily_date {
             security::validate_date_yyyy_mm_dd(d)?;
@@ -277,6 +294,7 @@ impl Database {
             _ => Some(type_color),
         };
         let props_val = input.properties.unwrap_or_else(|| json!({}));
+        let canonical_url = compute_object_canonical_url(&type_slug, is_confidential, &props_val);
         let props_str = serde_json::to_string(&props_val)?;
         if is_confidential && dek.is_none() {
             return Err(AppError::VaultLocked);
@@ -347,8 +365,8 @@ impl Database {
         sp.prepare_cached(
             "INSERT INTO objects
              (id, space_id, type_id, title, subtitle, icon, cover_color, cover_media_id, wide_mode, daily_date,
-              properties_json, prop_hlcs_json, excerpt, pinned, is_confidential, word_count, revision, hlc, created_day, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 1, ?17, ?18, ?19, ?20)",
+              canonical_url, properties_json, prop_hlcs_json, excerpt, pinned, is_confidential, word_count, revision, hlc, created_day, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 1, ?18, ?19, ?20, ?21)",
         )?
         .execute(params![
             id,
@@ -361,6 +379,7 @@ impl Database {
             input.cover_media_id,
             if initial_wide_mode { 1 } else { 0 },
             input.daily_date,
+            canonical_url,
             stored_props,
             prop_hlcs_str,
             prepared.excerpt,
@@ -455,7 +474,20 @@ impl Database {
             &hlc,
         )?;
 
-        sync_object_links_conn(&sp, &input.space_id, &id, prepared.extracted_links, &now)?;
+        let mut all_links = prepared.extracted_links;
+        let link_ctx = if !prepared.fts_body.trim().is_empty() {
+            prepared.fts_body.as_str()
+        } else {
+            title.as_str()
+        };
+        all_links.extend(extract_property_links(
+            &id,
+            is_confidential,
+            dek,
+            &props_val,
+            link_ctx,
+        )?);
+        sync_object_links_conn(&sp, &input.space_id, &id, all_links, &now)?;
         write_object_fts_conn(
             &sp,
             &id,
@@ -516,20 +548,19 @@ impl Database {
         let mut prop_hlcs: BTreeMap<String, String> =
             serde_json::from_str(&raw_phlcs).unwrap_or_default();
 
-        let type_id = match input.type_id {
+        let (type_id, effective_type_slug) = match input.type_id {
             Some(ref tid) if tid != &existing.type_id => {
-                let exists: i64 = self
+                let slug: String = self
                     .conn
                     .prepare_cached(
-                        "SELECT COUNT(*) FROM object_types WHERE id = ?1 AND space_id = ?2",
+                        "SELECT slug FROM object_types WHERE id = ?1 AND space_id = ?2",
                     )?
-                    .query_row(params![tid, existing.space_id], |r| r.get(0))?;
-                if exists == 0 {
-                    return Err(AppError::NotFound("target object type".into()));
-                }
-                tid.clone()
+                    .query_row(params![tid, existing.space_id], |r| r.get(0))
+                    .optional()?
+                    .ok_or_else(|| AppError::NotFound("target object type".into()))?;
+                (tid.clone(), slug)
             }
-            _ => existing.type_id.clone(),
+            _ => (existing.type_id.clone(), existing.type_slug.clone()),
         };
 
         let title = match input.title {
@@ -566,6 +597,7 @@ impl Database {
         let wide_mode = input.wide_mode.unwrap_or(existing.wide_mode);
         let pinned = input.pinned.unwrap_or(existing.pinned);
 
+        let props_updated = input.properties.is_some();
         let next_props_val = match input.properties {
             Some(v) => {
                 // Update per-key HLC ONLY for keys whose value changed or were deleted!
@@ -590,6 +622,11 @@ impl Database {
             }
             None => existing.properties.clone(),
         };
+        let canonical_url = compute_object_canonical_url(
+            &effective_type_slug,
+            existing.is_confidential,
+            &next_props_val,
+        );
         let properties_plain = serde_json::to_string(&next_props_val)?;
         let prop_hlcs_str = serde_json::to_string(&prop_hlcs)?;
 
@@ -636,6 +673,36 @@ impl Database {
         let desired_slots =
             extract_object_asset_slots(cover_media_id.as_deref(), &next_props_val, &block_refs);
 
+        let updated_links_opt = if props_updated {
+            let block_inputs: Vec<BlockInput> = current_blocks
+                .iter()
+                .map(|b| BlockInput {
+                    id: Some(b.id.clone()),
+                    sort_key: Some(b.sort_key.clone()),
+                    block_type: b.block_type.clone(),
+                    content: b.content.clone(),
+                    props: b.props.clone(),
+                })
+                .collect();
+            let prep = prepare_blocks_payload(&input.id, existing.is_confidential, dek, block_inputs)?;
+            let mut merged = prep.extracted_links;
+            let link_ctx = if !prep.fts_body.trim().is_empty() {
+                prep.fts_body.as_str()
+            } else {
+                title.as_str()
+            };
+            merged.extend(extract_property_links(
+                &input.id,
+                existing.is_confidential,
+                dek,
+                &next_props_val,
+                link_ctx,
+            )?);
+            Some(merged)
+        } else {
+            None
+        };
+
         let tx = self.conn.transaction()?;
         // Validate asset refs BEFORE mutating `objects.cover_media_id` FK
         sync_object_asset_refs_conn(
@@ -650,9 +717,9 @@ impl Database {
         tx.prepare_cached(
             "UPDATE objects
              SET type_id = ?1, title = ?2, subtitle = ?3, icon = ?4, cover_color = ?5, cover_media_id = ?6,
-                 wide_mode = ?7, properties_json = ?8, prop_hlcs_json = ?9, pinned = ?10,
-                 revision = revision + 1, hlc = ?11, updated_at = ?12
-             WHERE id = ?13",
+                 wide_mode = ?7, canonical_url = ?8, properties_json = ?9, prop_hlcs_json = ?10, pinned = ?11,
+                 revision = revision + 1, hlc = ?12, updated_at = ?13
+             WHERE id = ?14",
         )?
         .execute(params![
             type_id,
@@ -662,6 +729,7 @@ impl Database {
             cover_color,
             cover_media_id,
             if wide_mode { 1 } else { 0 },
+            canonical_url,
             stored_props,
             prop_hlcs_str,
             if pinned { 1 } else { 0 },
@@ -669,6 +737,10 @@ impl Database {
             now,
             input.id
         ])?;
+
+        if let Some(merged_links) = updated_links_opt {
+            sync_object_links_conn(&tx, &existing.space_id, &input.id, merged_links, &now)?;
+        }
 
         // Pair-level differential update for `object_tags` (no full delete-and-reinsert churn!)
         if let Some(tag_ids) = input.tag_ids {
@@ -1289,18 +1361,24 @@ impl Database {
             out
         };
 
+        let canonical_url = compute_object_canonical_url(
+            &current_summary.type_slug,
+            confidential,
+            &current_summary.properties,
+        );
         let tx = self.conn.transaction()?;
         tx.prepare_cached(
             "UPDATE objects
-             SET is_confidential = ?1, title = ?2, subtitle = ?3, cover_media_id = ?4, properties_json = ?5,
-                 excerpt = ?6, word_count = ?7, revision = revision + 1, hlc = ?8, updated_at = ?9
-             WHERE id = ?10",
+             SET is_confidential = ?1, title = ?2, subtitle = ?3, cover_media_id = ?4, canonical_url = ?5, properties_json = ?6,
+                 excerpt = ?7, word_count = ?8, revision = revision + 1, hlc = ?9, updated_at = ?10
+             WHERE id = ?11",
         )?
         .execute(params![
             if confidential { 1 } else { 0 },
             stored_title,
             stored_subtitle,
             &current_summary.cover_media_id,
+            canonical_url,
             stored_props,
             excerpt,
             word_count,
@@ -1853,7 +1931,22 @@ impl Database {
             }
         }
 
-        sync_object_links_conn(&sp, &space_id, object_id, prepared.extracted_links, &now)?;
+        let mut all_links = prepared.extracted_links;
+        let plain_title_for_link =
+            decrypt_field_or_placeholder(dek, object_id, "title", &raw_title, "");
+        let link_ctx = if !prepared.fts_body.trim().is_empty() {
+            prepared.fts_body.as_str()
+        } else {
+            plain_title_for_link.as_str()
+        };
+        all_links.extend(extract_property_links(
+            object_id,
+            is_confidential,
+            dek,
+            &plain_props_val,
+            link_ctx,
+        )?);
+        sync_object_links_conn(&sp, &space_id, object_id, all_links, &now)?;
 
         sp.prepare_cached(
             "UPDATE objects
@@ -2084,7 +2177,7 @@ impl Database {
     ) -> AppResult<Vec<BacklinkItem>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT o.id, o.title, ot.name, ot.icon, ot.color, o.daily_date,
-                    l.source_block_id, l.link_kind, l.context_snippet, o.updated_at, o.is_confidential, ot.slug
+                    l.source_block_id, l.link_kind, l.context_snippet, o.updated_at, o.is_confidential, ot.slug, o.properties_json
              FROM object_links l
              JOIN objects o ON o.id = l.source_object_id
              JOIN object_types ot ON ot.id = o.type_id
@@ -2105,6 +2198,7 @@ impl Database {
                 row.get::<_, String>(9)?,
                 row.get::<_, i64>(10)? != 0,
                 row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -2122,6 +2216,7 @@ impl Database {
                 updated,
                 is_conf,
                 tslug,
+                raw_props,
             ) = r?;
             let source_title = if is_conf && tslug == "file" {
                 "機密ファイル".to_string()
@@ -2141,9 +2236,21 @@ impl Database {
             } else {
                 raw_snip
             };
+            let source_highlight_color = if tslug == "highlight" && !is_conf {
+                serde_json::from_str::<Value>(&raw_props)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("highlightColor")
+                            .and_then(|c| c.as_str())
+                            .map(String::from)
+                    })
+            } else {
+                None
+            };
             out.push(BacklinkItem {
                 source_object_id: src_id,
                 source_title,
+                source_type_slug: tslug,
                 source_type_name: tname,
                 source_type_icon: ticon,
                 source_type_color: tcolor,
@@ -2151,10 +2258,110 @@ impl Database {
                 source_block_id: sbid,
                 link_kind: kind,
                 context_snippet,
+                source_highlight_color,
                 updated_at: updated,
             });
         }
         Ok(out)
+    }
+
+    /// O(1) indexed lookup of non-confidential, non-deleted Weblinks matching the normalized URL.
+    pub fn find_weblinks_by_url(
+        &self,
+        space_id: &str,
+        raw_url: &str,
+        dek: Option<&[u8; 32]>,
+    ) -> AppResult<Vec<ObjectSummary>> {
+        let Some(canon) = crate::weblink::canonical_compare_url(raw_url) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT o.id, o.space_id, o.type_id, ot.slug, ot.name, ot.icon, ot.color,
+                    o.title, o.subtitle, o.icon, o.cover_color, o.cover_media_id,
+                    o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
+                    o.pinned, o.is_confidential, o.deleted_at, o.word_count,
+                    0 AS bl_cnt,
+                    o.revision, o.created_day, o.created_at, o.updated_at
+             FROM objects o
+             JOIN object_types ot ON ot.id = o.type_id
+             WHERE o.space_id = ?1 AND o.canonical_url = ?2
+               AND o.deleted_at IS NULL AND o.is_confidential = 0
+               AND ot.slug = 'weblink'
+             ORDER BY o.updated_at DESC
+             LIMIT 20",
+        )?;
+        let rows = stmt.query_map(params![space_id, canon], map_raw_object_summary)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(finalize_object_summary(r?, dek)?);
+        }
+        self.hydrate_object_summaries(&mut out)?;
+        Ok(out)
+    }
+
+    /// Lists Highlights and clipped Files linked to a source object (`link_kind = 'source'`).
+    pub fn list_source_children(
+        &self,
+        source_object_id: &str,
+        dek: Option<&[u8; 32]>,
+    ) -> AppResult<Vec<ObjectSummary>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT o.id, o.space_id, o.type_id, ot.slug, ot.name, ot.icon, ot.color,
+                    o.title, o.subtitle, o.icon, o.cover_color, o.cover_media_id,
+                    o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
+                    o.pinned, o.is_confidential, o.deleted_at, o.word_count,
+                    0 AS bl_cnt,
+                    o.revision, o.created_day, o.created_at, o.updated_at
+             FROM object_links l
+             JOIN objects o ON o.id = l.source_object_id
+             JOIN object_types ot ON ot.id = o.type_id
+             WHERE l.target_object_id = ?1 AND l.link_kind = 'source'
+               AND o.deleted_at IS NULL AND o.is_confidential = 0
+             ORDER BY o.created_at DESC
+             LIMIT 100",
+        )?;
+        let rows = stmt.query_map(params![source_object_id], map_raw_object_summary)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(finalize_object_summary(r?, dek)?);
+        }
+        self.hydrate_object_summaries(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn ensure_type_id_by_slug(&self, space_id: &str, slug: &str) -> AppResult<String> {
+        if let Some(id) = self
+            .conn
+            .prepare_cached("SELECT id FROM object_types WHERE space_id = ?1 AND slug = ?2 LIMIT 1")?
+            .query_row(params![space_id, slug], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            return Ok(id);
+        }
+        if slug == "highlight" {
+            return Self::ensure_highlight_type_for_space_conn(&self.conn, space_id);
+        }
+        Err(AppError::NotFound(format!("object type '{slug}'")))
+    }
+
+    pub fn get_persisted_active_space_id(&self) -> AppResult<Option<String>> {
+        let val: Option<String> = self
+            .conn
+            .prepare_cached("SELECT value_json FROM app_settings WHERE key = 'activeSpaceId'")?
+            .query_row([], |r| r.get(0))
+            .optional()?;
+        if let Some(raw) = val
+            && let Ok(Value::String(sid)) = serde_json::from_str::<Value>(&raw)
+            && !sid.trim().is_empty()
+        {
+            return Ok(Some(sid));
+        }
+        let first: Option<String> = self
+            .conn
+            .prepare_cached("SELECT id FROM spaces ORDER BY created_at ASC LIMIT 1")?
+            .query_row([], |r| r.get(0))
+            .optional()?;
+        Ok(first)
     }
 
     pub fn get_outgoing_links(

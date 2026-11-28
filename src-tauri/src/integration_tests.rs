@@ -1481,7 +1481,7 @@ fn clean_schema_v2_app_settings_ui_config_and_constraints() {
         .conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 3);
+    assert_eq!(ver, db::CURRENT_SCHEMA_VERSION);
 
     let boot = rt.db().unwrap().get_bootstrap(None, None).unwrap();
     let space_id = boot.active_space.id.clone();
@@ -2068,7 +2068,7 @@ fn object_type_layout_single_source_of_truth() {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, db::CURRENT_SCHEMA_VERSION);
 
         let mut stmt = db.conn.prepare("PRAGMA table_info(objects)").unwrap();
         let obj_cols: Vec<String> = stmt
@@ -5403,6 +5403,247 @@ fn dashboard_tracks_type_last_activities_and_object_type_created_at() {
         .expect("custom type must appear in type_last_activities");
     assert_eq!(rec.last_created_at.as_deref(), Some("2026-11-25T12:00:00Z"));
     assert_eq!(rec.last_updated_at.as_deref(), Some("2026-11-26T15:30:00Z"));
+
+    drop(rt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn browser_clipper_url_index_highlight_source_links_and_graph_filter() {
+    let dir = temp_vault("browser_clipper_core");
+    let mut rt = VaultRuntime::open(&dir).unwrap();
+
+    // 1. Canonical URL normalization rules
+    assert_eq!(
+        crate::weblink::canonical_compare_url("https://Example.COM:443/article/kyoto/#:~:text=morning"),
+        Some("https://example.com/article/kyoto".to_string())
+    );
+    assert_eq!(
+        crate::weblink::canonical_compare_url("https://example.com/article/kyoto#map:~:text=east"),
+        Some("https://example.com/article/kyoto#map".to_string())
+    );
+    assert_ne!(
+        crate::weblink::canonical_compare_url("https://example.com/article#map"),
+        crate::weblink::canonical_compare_url("https://example.com/article#access")
+    );
+    assert_eq!(
+        crate::weblink::canonical_compare_url("[Kyoto](https://EXAMPLE.com/kyoto/)"),
+        Some("https://example.com/kyoto".to_string())
+    );
+
+    // 2. Highlight built-in type seeded automatically
+    let boot = rt.db().unwrap().get_bootstrap(None, None).unwrap();
+    let space_id = boot.active_space.id.clone();
+    let weblink_type = boot
+        .object_types
+        .iter()
+        .find(|t| t.slug == "weblink")
+        .expect("weblink type must exist")
+        .id
+        .clone();
+    let highlight_type = boot
+        .object_types
+        .iter()
+        .find(|t| t.slug == "highlight")
+        .expect("highlight built-in type must exist")
+        .id
+        .clone();
+    let project_type = boot
+        .object_types
+        .iter()
+        .find(|t| t.slug == "project")
+        .expect("project type must exist")
+        .id
+        .clone();
+
+    let project = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id: space_id.clone(),
+                type_id: project_type,
+                title: "Kyoto Trip".into(),
+                subtitle: None,
+                icon: None,
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: None,
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    // 3. Weblink indexed by canonical_url; lookup works across case/slash/text-fragment variants
+    let wl = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id: space_id.clone(),
+                type_id: weblink_type,
+                title: "京都の庭園を朝から歩く".into(),
+                subtitle: Some("旅の手帖".into()),
+                icon: Some("globe".into()),
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: Some(json!({
+                    "url": "https://Travel.Example.jp/kyoto/garden/",
+                    "source": "旅の手帖",
+                    "readStatus": "Unread"
+                })),
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    let found = rt
+        .db()
+        .unwrap()
+        .find_weblinks_by_url(
+            &space_id,
+            "https://travel.example.jp:443/kyoto/garden#:~:text=9am",
+            None,
+        )
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, wl.object.id);
+
+    // 4. Create Highlight linked via `sourceObjectId` + `relatedObjectIds`
+    let literal_quote = "**庭園**は朝9時が空いている。\n#kyoto @[[fake|not_a_mention]]";
+    let rich_ast = crate::browser_clipper::build_literal_rich_ast(literal_quote);
+    let hl = rt
+        .db_mut()
+        .unwrap()
+        .create_object(
+            CreateObjectInput {
+                space_id: space_id.clone(),
+                type_id: highlight_type,
+                title: crate::browser_clipper::derive_highlight_title(literal_quote),
+                subtitle: Some("京都の庭園を朝から歩く · 旅の手帖".into()),
+                icon: Some("quote".into()),
+                cover_color: None,
+                cover_media_id: None,
+                daily_date: None,
+                properties: Some(json!({
+                    "sourceUrl": "https://travel.example.jp/kyoto/garden",
+                    "sourceTitle": "京都の庭園を朝から歩く",
+                    "highlightColor": "Green",
+                    "sourceObjectId": wl.object.id,
+                    "relatedObjectIds": [project.object.id],
+                })),
+                tag_ids: None,
+                collection_ids: None,
+                initial_blocks: Some(vec![
+                    BlockInput {
+                        id: None,
+                        sort_key: None,
+                        block_type: "quote".into(),
+                        content: literal_quote.into(),
+                        props: json!({ "rich": rich_ast }),
+                    },
+                    BlockInput {
+                        id: None,
+                        sort_key: None,
+                        block_type: "paragraph".into(),
+                        content: "初日の午前に行きたい。".into(),
+                        props: json!({}),
+                    },
+                ]),
+            },
+            None,
+        )
+        .unwrap();
+
+    // Source Weblink aggregates Highlight as a `source` backlink & child
+    let wl_detail = rt.db().unwrap().get_object_detail(&wl.object.id, None).unwrap();
+    let src_bl = wl_detail
+        .backlinks
+        .iter()
+        .find(|b| b.source_object_id == hl.object.id)
+        .expect("highlight must appear in source weblink backlinks");
+    assert_eq!(src_bl.link_kind, "source");
+    assert_eq!(src_bl.source_type_slug, "highlight");
+    assert_eq!(src_bl.source_highlight_color.as_deref(), Some("Green"));
+
+    let children = rt.db().unwrap().list_source_children(&wl.object.id, None).unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].id, hl.object.id);
+
+    // Related Project receives a non-destructive `related` backlink
+    let proj_detail = rt.db().unwrap().get_object_detail(&project.object.id, None).unwrap();
+    assert!(proj_detail
+        .backlinks
+        .iter()
+        .any(|b| b.source_object_id == hl.object.id && b.link_kind == "related"));
+
+    // Editing Highlight blocks preserves structured `source` and `related` links!
+    rt.db_mut()
+        .unwrap()
+        .save_object_blocks(
+            &hl.object.id,
+            vec![
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "quote".into(),
+                    content: literal_quote.into(),
+                    props: json!({ "rich": crate::browser_clipper::build_literal_rich_ast(literal_quote) }),
+                },
+                BlockInput {
+                    id: None,
+                    sort_key: None,
+                    block_type: "paragraph".into(),
+                    content: "編集後の感想メモ".into(),
+                    props: json!({}),
+                },
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+    let wl_after_edit = rt.db().unwrap().get_object_detail(&wl.object.id, None).unwrap();
+    assert!(wl_after_edit
+        .backlinks
+        .iter()
+        .any(|b| b.source_object_id == hl.object.id && b.link_kind == "source"));
+
+    // 5. Graph View highlight filter excludes/includes highlights cleanly
+    let graph_with_hl =
+        crate::graph::build_graph(rt.db().unwrap(), &space_id, None, false, true, true, None)
+            .unwrap();
+    assert!(graph_with_hl.nodes.iter().any(|n| n.id == hl.object.id));
+    let graph_without_hl =
+        crate::graph::build_graph(rt.db().unwrap(), &space_id, None, false, true, false, None)
+            .unwrap();
+    assert!(!graph_without_hl.nodes.iter().any(|n| n.id == hl.object.id));
+
+    // 6. Soft-deleted Weblinks are excluded from URL lookup
+    rt.db_mut().unwrap().soft_delete_object(&wl.object.id).unwrap();
+    let after_del = rt
+        .db()
+        .unwrap()
+        .find_weblinks_by_url(&space_id, "https://travel.example.jp/kyoto/garden", None)
+        .unwrap();
+    assert!(after_del.is_empty());
+
+    // 7. Extension ID validation
+    assert_eq!(
+        crate::browser_clipper::validate_extension_id(
+            "chrome-extension://ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP/"
+        )
+        .unwrap(),
+        "abcdefghijklmnopabcdefghijklmnop"
+    );
+    assert!(crate::browser_clipper::validate_extension_id("invalid-id-123").is_err());
 
     drop(rt);
     let _ = std::fs::remove_dir_all(&dir);

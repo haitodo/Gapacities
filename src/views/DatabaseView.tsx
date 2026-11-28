@@ -565,16 +565,29 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   const renderCard = (obj: ObjectSummary, masonry = false) => {
     const isWeblink = obj.typeSlug === "weblink";
     const isTask = obj.typeSlug === "task";
+    const isHighlight = obj.typeSlug === "highlight";
     const urlVal = typeof obj.properties?.url === "string" ? obj.properties.url : "";
     const displayUrl = urlVal.replace(/^https?:\/\//i, "").replace(/\/$/, "");
     const faviconDataUrl =
       typeof obj.properties?.faviconDataUrl === "string" ? obj.properties.faviconDataUrl : null;
     const readStatus = String(obj.properties?.readStatus || "");
+    const hlColorName = String(obj.properties?.highlightColor || "").toLowerCase();
+    const hlAccent =
+      hlColorName === "green"
+        ? "#10B981"
+        : hlColorName === "blue"
+          ? "#3B82F6"
+          : hlColorName === "pink"
+            ? "#EC4899"
+            : hlColorName === "gray"
+              ? "#64748B"
+              : "#EAB308";
 
     return (
       <div
         key={obj.id}
-        className={`studio-card ${masonry ? "wall-item" : ""}`}
+        className={`studio-card ${masonry ? "wall-item" : ""} ${isHighlight ? "is-highlight" : ""}`}
+        style={isHighlight ? { borderLeft: `3.5px solid ${hlAccent}` } : undefined}
         onClick={(e) => handleItemClick(e, obj.id)}
       >
         {/* Top Micro Type Eyebrow (Exact Capacities Card Header!) */}

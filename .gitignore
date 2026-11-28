@@ -15,6 +15,14 @@ target/
 src-tauri/target/
 src-tauri/gen/
 src-tauri/WixTools/
+browser-extension/dist/
+browser-extension/release/
+browser-extension/keys/
+*.crx
+extension-id.txt
+update.xml
+native-messaging/
+io.gapacities.clipper.json
 *.msi
 *.exe
 *.pdb
@@ -22,6 +30,8 @@ src-tauri/WixTools/
 *.AppImage
 *.deb
 *.rpm
+*.dmp
+*.reg
 
 # Secrets, environment variables, keys & certificates
 .env
@@ -29,6 +39,9 @@ src-tauri/WixTools/
 !.env.example
 *.pem
 *.key
+*.ppk
+*.p8
+*.jwk
 *.p12
 *.pfx
 *.jks
@@ -37,6 +50,8 @@ src-tauri/WixTools/
 *.cer
 *.der
 *.sig
+id_rsa*
+id_ed25519*
 secrets.json
 secrets.toml
 credentials.json

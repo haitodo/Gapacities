@@ -1005,6 +1005,22 @@ impl Database {
                     {"key":"dueDate","label":"Due Date","propType":"date","options":[],"showInCard":true}
                 ]),
             ),
+            (
+                "highlight",
+                "Highlight",
+                "Highlights",
+                "Webページや書籍から抜き出した印象的な引用・ハイライトカード",
+                "quote",
+                "#EAB308",
+                "index_card",
+                true,
+                10,
+                json!([
+                    {"key":"sourceUrl","label":"Source URL","propType":"url","options":[],"showInCard":false},
+                    {"key":"sourceTitle","label":"Source","propType":"text","options":[],"showInCard":true},
+                    {"key":"highlightColor","label":"Color","propType":"select","options":["Yellow","Green","Blue","Pink","Gray"],"showInCard":true}
+                ]),
+            ),
         ];
 
         let mut map = HashMap::new();
@@ -1067,6 +1083,46 @@ impl Database {
             "INSERT INTO collections (id, space_id, type_id, name, description, icon, color, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![id, space_id, type_id, name, desc, icon, color, now, now],
+        )?;
+        Ok(id)
+    }
+
+    pub(super) fn ensure_highlight_type_for_space_conn(
+        conn: &rusqlite::Connection,
+        space_id: &str,
+    ) -> AppResult<String> {
+        use rusqlite::OptionalExtension;
+        if let Some(existing_id) = conn
+            .prepare_cached("SELECT id FROM object_types WHERE space_id = ?1 AND slug = 'highlight' LIMIT 1")?
+            .query_row(params![space_id], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            return Ok(existing_id);
+        }
+        let max_order: i64 = conn
+            .prepare_cached("SELECT COALESCE(MAX(sort_order), 9) FROM object_types WHERE space_id = ?1")?
+            .query_row(params![space_id], |r| r.get(0))
+            .unwrap_or(9);
+        let id = new_id();
+        let now = now_iso();
+        let schema = json!([
+            {"key":"sourceUrl","label":"Source URL","propType":"url","options":[],"showInCard":false},
+            {"key":"sourceTitle","label":"Source","propType":"text","options":[],"showInCard":true},
+            {"key":"highlightColor","label":"Color","propType":"select","options":["Yellow","Green","Blue","Pink","Gray"],"showInCard":true}
+        ]);
+        conn.execute(
+            "INSERT INTO object_types
+             (id, space_id, slug, name, plural_name, description, icon, color, layout, is_builtin, sort_order, properties_schema, created_at, updated_at)
+             VALUES (?1, ?2, 'highlight', 'Highlight', 'Highlights', ?3, 'quote', '#EAB308', 'index_card', 1, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                space_id,
+                "Webページや書籍から抜き出した印象的な引用・ハイライトカード",
+                max_order + 1,
+                schema.to_string(),
+                now,
+                now
+            ],
         )?;
         Ok(id)
     }

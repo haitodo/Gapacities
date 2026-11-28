@@ -85,6 +85,7 @@ const BUILTIN_TYPE_LABELS: Record<
   pdf: { en: "PDF", enPlural: "PDFs", ja: "PDF", jaPlural: "PDF" },
   audio: { en: "Audio", enPlural: "Audios", ja: "音声", jaPlural: "音声" },
   task: { en: "Task", enPlural: "Tasks", ja: "タスク", jaPlural: "タスク" },
+  highlight: { en: "Highlight", enPlural: "Highlights", ja: "ハイライト", jaPlural: "ハイライト" },
 };
 
 const EN_NAME_TO_SLUG = new Map<string, string>(
@@ -110,7 +111,9 @@ const BUILTIN_PROPERTY_LABELS_JA: Record<string, string> = {
   "Meeting Date": "開催日",
   Attendees: "参加者",
   URL: "URL",
+  "Source URL": "出典 URL",
   Source: "ソース",
+  Color: "カラー",
   Format: "形式",
   Size: "サイズ",
   Completed: "完了",
@@ -144,6 +147,11 @@ const BUILTIN_OPTION_LABELS_JA: Record<string, string> = {
   Scheduled: "予定",
   Unread: "未読",
   Read: "既読",
+  Yellow: "イエロー",
+  Green: "グリーン",
+  Blue: "ブルー",
+  Pink: "ピンク",
+  Gray: "グレー",
 };
 
 const COLOR_LABELS_JA: Record<CapacitiesColorKey, string> = {

@@ -10,9 +10,9 @@ use crate::security;
 use crate::sync_primitives::{record_sync_change_conn, ChangeOp};
 
 use super::helpers::{
-    count_words_bilingual, encrypt_field_if_conf, format_daily_title, local_today_ymd, new_id,
-    now_iso, prepare_blocks_payload, strip_inline_markdown, strip_mention_markup,
-    sync_object_links_conn, truncate_snippet,
+    count_words_bilingual, encrypt_field_if_conf, extract_property_links, format_daily_title,
+    local_today_ymd, new_id, now_iso, prepare_blocks_payload, strip_inline_markdown,
+    strip_mention_markup, sync_object_links_conn, truncate_snippet,
 };
 use super::media::{
     extract_object_asset_slots, sync_object_asset_refs_conn, sync_revision_asset_refs_conn,
@@ -1942,7 +1942,20 @@ impl Database {
             }
         }
 
-        sync_object_links_conn(&tx, &existing.space_id, &existing.id, prepared.extracted_links, &now)?;
+        let mut all_links = prepared.extracted_links;
+        let link_ctx = if !prepared.fts_body.trim().is_empty() {
+            prepared.fts_body.as_str()
+        } else {
+            existing.title.as_str()
+        };
+        all_links.extend(extract_property_links(
+            &existing.id,
+            existing.is_confidential,
+            dek,
+            &existing.properties,
+            link_ctx,
+        )?);
+        sync_object_links_conn(&tx, &existing.space_id, &existing.id, all_links, &now)?;
         write_object_fts_conn(
             &tx,
             &existing.id,

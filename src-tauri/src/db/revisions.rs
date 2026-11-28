@@ -5,7 +5,7 @@ use crate::models::*;
 use crate::sync_primitives::{record_sync_change_conn, ChangeOp};
 
 use super::helpers::{
-    decrypt_field_if_encrypted, encrypt_field_if_conf, new_id, now_iso,
+    decrypt_field_if_encrypted, encrypt_field_if_conf, extract_property_links, new_id, now_iso,
     prepare_blocks_payload, strip_mention_markup, sync_object_links_conn, truncate_snippet,
 };
 use super::media::{
@@ -330,7 +330,20 @@ impl Database {
             &hlc,
         )?;
 
-        sync_object_links_conn(&tx, &space_id, object_id, prepared.extracted_links, &now)?;
+        let mut all_links = prepared.extracted_links;
+        let link_ctx = if !prepared.fts_body.trim().is_empty() {
+            prepared.fts_body.as_str()
+        } else {
+            target_title.as_str()
+        };
+        all_links.extend(extract_property_links(
+            object_id,
+            obj_conf,
+            dek,
+            &target_props_val,
+            link_ctx,
+        )?);
+        sync_object_links_conn(&tx, &space_id, object_id, all_links, &now)?;
         write_object_fts_conn(
             &tx,
             object_id,
