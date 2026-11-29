@@ -3,11 +3,10 @@
 $ExtDir = Split-Path -Parent $PSScriptRoot
 $ReleaseDir = Join-Path $ExtDir "release"
 $CrxPath = Join-Path $ReleaseDir "gapacities-clipper.crx"
-$UpdateXmlPath = Join-Path $ReleaseDir "update.xml"
 $IdFile = Join-Path $ReleaseDir "extension-id.txt"
 
 Write-Host "======================================================================"
-Write-Host "   Gapacities Clipper - ローカル CRX インストール / アンインストール"
+Write-Host "   Gapacities Clipper - ローカル CRX 手動インストールガイド"
 Write-Host "======================================================================"
 Write-Host ""
 
@@ -18,123 +17,40 @@ if (-not (Test-Path $CrxPath) -or -not (Test-Path $IdFile)) {
 }
 
 $ExtensionId = (Get-Content -Raw -Path $IdFile).Trim().ToLower()
-$UpdateXmlUrl = "file:///" + ($UpdateXmlPath -replace "\\", "/")
 
-# Check Administrator elevation (required for HKLM Chrome/Edge Extension policies)
-$CurrentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$Principal = New-Object Security.Principal.WindowsPrincipal($CurrentIdentity)
-if (-not $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    Write-Host "Chrome / Edge のローカル CRX インストールポリシー登録には管理者権限が必要です。"
-    Write-Host "管理者権限で再起動しています..."
-    Start-Process powershell.exe -Verb RunAs -ArgumentList @(
-        "-NoProfile",
-        "-ExecutionPolicy", "Bypass",
-        "-File", "`"$PSCommandPath`""
-    )
-    exit 0
-}
-
+Write-Host "このスクリプトはレジストリを変更しません。以下の手順で手動設定してください。" -ForegroundColor Cyan
+Write-Host ""
 Write-Host "Extension ID : $ExtensionId"
-Write-Host "CRX          : $CrxPath"
+Write-Host "CRX ファイル : $CrxPath"
 Write-Host ""
-Write-Host "実行する操作を選択してください:"
-Write-Host "  [1] Chrome と Edge にインストール"
-Write-Host "  [2] Chrome のみにインストール"
-Write-Host "  [3] Edge のみにインストール"
-Write-Host "  [4] アンインストール（ポリシー登録を削除）"
-$Choice = Read-Host "番号を入力 (1-4)"
-
-function Install-BrowserPolicy {
-    param([string]$PolicyRoot, [string]$BrowserLabel)
-
-    $AllowPath = Join-Path $PolicyRoot "ExtensionInstallAllowlist"
-    $ForcePath = Join-Path $PolicyRoot "ExtensionInstallForcelist"
-    $SourcesPath = Join-Path $PolicyRoot "ExtensionInstallSources"
-
-    New-Item -Path $AllowPath -Force | Out-Null
-    New-Item -Path $ForcePath -Force | Out-Null
-    New-Item -Path $SourcesPath -Force | Out-Null
-
-    $ForceValue = "$ExtensionId;$UpdateXmlUrl"
-
-    # Remove existing entries for this Extension ID before re-adding cleanly
-    foreach ($RegPath in @($AllowPath, $ForcePath)) {
-        $Props = Get-ItemProperty -Path $RegPath -ErrorAction SilentlyContinue
-        if ($Props) {
-            foreach ($p in $Props.PSObject.Properties) {
-                if ($p.Name -match '^\d+$' -and ($p.Value -eq $ExtensionId -or $p.Value -like "$ExtensionId;*")) {
-                    Remove-ItemProperty -Path $RegPath -Name $p.Name -ErrorAction SilentlyContinue
-                }
-            }
-        }
-    }
-
-    # Find next available numeric slot
-    function Get-NextSlot([string]$Path) {
-        $Props = Get-ItemProperty -Path $Path -ErrorAction SilentlyContinue
-        $Max = 0
-        if ($Props) {
-            foreach ($p in $Props.PSObject.Properties) {
-                if ($p.Name -match '^\d+$') {
-                    $n = [int]$p.Name
-                    if ($n -gt $Max) { $Max = $n }
-                }
-            }
-        }
-        return ($Max + 1).ToString()
-    }
-
-    $AllowSlot = Get-NextSlot $AllowPath
-    $ForceSlot = Get-NextSlot $ForcePath
-    Set-ItemProperty -Path $AllowPath -Name $AllowSlot -Value $ExtensionId -Type String
-    Set-ItemProperty -Path $ForcePath -Name $ForceSlot -Value $ForceValue -Type String
-
-    Write-Host "[OK] $BrowserLabel にローカル CRX ポリシーを登録しました。" -ForegroundColor Green
-}
-
-function Uninstall-BrowserPolicy {
-    param([string]$PolicyRoot, [string]$BrowserLabel)
-
-    foreach ($Sub in @("ExtensionInstallAllowlist", "ExtensionInstallForcelist")) {
-        $RegPath = Join-Path $PolicyRoot $Sub
-        $Props = Get-ItemProperty -Path $RegPath -ErrorAction SilentlyContinue
-        if ($Props) {
-            foreach ($p in $Props.PSObject.Properties) {
-                if ($p.Name -match '^\d+$' -and ($p.Value -eq $ExtensionId -or $p.Value -like "$ExtensionId;*")) {
-                    Remove-ItemProperty -Path $RegPath -Name $p.Name -ErrorAction SilentlyContinue
-                }
-            }
-        }
-    }
-    Write-Host "[OK] $BrowserLabel のポリシー登録を削除しました。" -ForegroundColor Yellow
-}
-
-$ChromeRoot = "HKLM:\SOFTWARE\Policies\Google\Chrome"
-$EdgeRoot = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"
-
-switch ($Choice) {
-    "1" {
-        Install-BrowserPolicy $ChromeRoot "Google Chrome"
-        Install-BrowserPolicy $EdgeRoot "Microsoft Edge"
-    }
-    "2" {
-        Install-BrowserPolicy $ChromeRoot "Google Chrome"
-    }
-    "3" {
-        Install-BrowserPolicy $EdgeRoot "Microsoft Edge"
-    }
-    "4" {
-        Uninstall-BrowserPolicy $ChromeRoot "Google Chrome"
-        Uninstall-BrowserPolicy $EdgeRoot "Microsoft Edge"
-    }
-    default {
-        Write-Host "キャンセルしました。"
-        exit 0
-    }
-}
-
+Write-Host "----------------------------------------------------------------------"
+Write-Host "手順 1: レジストリの ExtensionInstallAllowlist に Extension ID を手動追加"
+Write-Host "----------------------------------------------------------------------"
+Write-Host "レジストリエディタ (regedit) を管理者として開き、利用するブラウザの"
+Write-Host "以下のキーに文字列値 (REG_SZ) を追加してください（既存の番号と重複しない連番）:"
 Write-Host ""
-Write-Host "ブラウザを再起動すると反映されます。"
-Write-Host "※ Gapacities 本体の「設定 → ブラウザ拡張」で Extension ID ($ExtensionId) を登録してください。"
+Write-Host "  [Chrome]"
+Write-Host "    HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionInstallAllowlist"
+Write-Host ""
+Write-Host "  [Edge]"
+Write-Host "    HKLM\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallAllowlist"
+Write-Host ""
+Write-Host "  追加する値:"
+Write-Host "    名前 : 空いている連番（例: 1, 2, 3 ...）"
+Write-Host "    種類 : REG_SZ"
+Write-Host "    データ: $ExtensionId"
+Write-Host ""
+Write-Host "----------------------------------------------------------------------"
+Write-Host "手順 2: ブラウザへ CRX をインストール"
+Write-Host "----------------------------------------------------------------------"
+Write-Host "1. ブラウザを再起動してポリシーを反映します。"
+Write-Host "2. chrome://extensions または edge://extensions を開き、デベロッパーモードを ON にします。"
+Write-Host "3. 以下の CRX ファイルを画面にドラッグ＆ドロップしてインストールします:"
+Write-Host "   $CrxPath"
+Write-Host ""
+Write-Host "----------------------------------------------------------------------"
+Write-Host "手順 3: Gapacities 本体の設定"
+Write-Host "----------------------------------------------------------------------"
+Write-Host "Gapacities 本体の「設定 → ブラウザ拡張」で Extension ID ($ExtensionId) を登録してください。"
 Write-Host ""
 Read-Host "Enter キーで終了します"
