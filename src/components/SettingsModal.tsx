@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Copy,
   DatabaseBackup,
   Download,
@@ -50,6 +51,7 @@ import type {
   VaultHealthReport,
 } from "../types/models";
 import { DeleteSpaceConfirmModal } from "./DeleteSpaceConfirmModal";
+import { SyncSettingsPanel } from "./SyncSettingsPanel";
 import { AVAILABLE_ICONS, StudioIcon } from "./Icon";
 import { CAPACITIES_PALETTE, getTagBadgeStyle, getTypeBadgeStyle } from "../utils/palette";
 import {
@@ -76,6 +78,7 @@ export type SettingsSection =
   | "object_types"
   | "tags_collections"
   | "browser_clipper"
+  | "sync"
   | "security"
   | "backup"
   | "migration";
@@ -91,6 +94,8 @@ interface SettingsModalProps {
   editorPrefs: EditorPreferences;
   homePrefs: HomePreferences;
   securityStatus: SecurityStatus;
+  autoSyncEnabled?: boolean;
+  onToggleAutoSync?: (enabled: boolean) => void;
   onChangeTheme: (t: ThemeId) => void;
   onChangeUiFontPreset: (f: UiFontPreset) => void;
   onChangeFontPreset: (f: FontPreset) => void;
@@ -126,6 +131,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   editorPrefs,
   homePrefs,
   securityStatus,
+  autoSyncEnabled,
+  onToggleAutoSync,
   onChangeTheme,
   onChangeUiFontPreset,
   onChangeFontPreset,
@@ -445,9 +452,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleDisablePassphrase = async (e: React.FormEvent) => {
     e.preventDefault();
+    let confirmDeclassify = false;
+    if (securityStatus.confidentialObjectCount > 0) {
+      confirmDeclassify = window.confirm(
+        `機密オブジェクトが ${securityStatus.confidentialObjectCount} 件存在します。パスフレーズを解除すると機密オブジェクトは通常領域へ降格されます。続行しますか？`,
+      );
+      if (!confirmDeclassify) return;
+    }
     setBusy(true);
     try {
-      const sec = await api.disablePassphrase(disablePass);
+      const sec = await api.disablePassphrase(disablePass, confirmDeclassify);
       onSecurityUpdated(sec);
       setDisablePass("");
       onToast(t("settings.security.toast.disabled"), "info");
@@ -743,6 +757,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     {
       group: t("settings.group.securityData"),
       items: [
+        {
+          id: "sync",
+          label: t("settings.nav.sync"),
+          keywords: "cloud sync r2 cloudflare android mobile pair qr shamir e2ee クラウド 同期 スマホ ペアリング 復旧",
+          icon: <Cloud size={14} />,
+          badge: { text: t("settings.badge.e2ee"), tone: "success" },
+        },
         {
           id: "security",
           label: t("settings.nav.security"),
@@ -3836,6 +3857,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </>
                 )}
               </div>
+            )}
+
+            {/* ==================== CLOUDFLARE R2 POST-QUANTUM E2EE SYNC ==================== */}
+            {section === "sync" && (
+              <SyncSettingsPanel
+                autoSyncEnabled={autoSyncEnabled ?? true}
+                onToggleAutoSync={(enabled) => onToggleAutoSync?.(enabled)}
+                onWorkspaceMutated={onBootstrapRefresh}
+                onVaultReplaced={onVaultRestored}
+                onToast={onToast}
+              />
             )}
           </div>
         </div>

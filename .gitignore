@@ -3,7 +3,7 @@ node_modules/
 .pnpm-store/
 .npmrc
 
-# Build & generated outputs
+# Build & generated outputs (Desktop, Web, Rust, Browser Extension)
 dist/
 dist-ssr/
 build/
@@ -15,6 +15,8 @@ target/
 src-tauri/target/
 src-tauri/gen/
 src-tauri/WixTools/
+src-tauri/Cargo.lock
+.cargo/config.local.toml
 browser-extension/dist/
 browser-extension/release/
 browser-extension/keys/
@@ -33,7 +35,36 @@ io.gapacities.clipper.json
 *.dmp
 *.reg
 
-# Secrets, environment variables, keys & certificates
+# Android / Gradle / Kotlin / NDK local configs, caches & binaries
+local.properties
+.gradle/
+.kotlin/
+.cxx/
+.externalNativeBuild/
+.navigation/
+captures/
+android/app/src/main/jniLibs/
+android/app/release/
+android/app/debug/
+*.so
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+*.hprof
+*.iml
+
+# Cloudflare Workers / Wrangler local state & secrets
+.wrangler/
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+wrangler.local.toml
+wrangler.*.local.toml
+workers/*/dist/
+
+# Secrets, environment variables, signing keys & certificates
 .env
 .env.*
 !.env.example
@@ -46,6 +77,11 @@ io.gapacities.clipper.json
 *.pfx
 *.jks
 *.keystore
+keystore.properties
+signing.properties
+release.properties
+google-services.json
+service-account*.json
 *.crt
 *.cer
 *.der
@@ -60,7 +96,7 @@ credentials.json
 .netrc
 .pypirc
 
-# Gapacities vault, personal data, backups & runtime state
+# Gapacities vault, sync recovery kits, personal data, backups & runtime state
 vault/
 vault-v2/
 vaults/
@@ -79,6 +115,8 @@ window_state.json
 space_export.json
 *export*.json
 gapacities-*.json
+gapacities-recovery*
+gapacities-shamir*
 *.gcap
 *.gcpack
 *.gkey
@@ -92,10 +130,23 @@ gapacities-*.json
 *.db-journal
 *.db.sha256
 *.sqlite
+*.sqlite-*
 *.sqlite3
 *.sqlite3-*
 *recovery-key*
 *recovery_key*
+*recovery-kit*
+*recovery_kit*
+*recovery-sheet*
+*recovery_sheet*
+*shamir*.txt
+*shamir*.json
+*shamir*.md
+*shamir*.pdf
+*pairing-invite*
+*pairing_invite*
+*invite-code*
+*invite_code*
 
 # Personal imports, external PKM archives & user document/media files
 [Cc]apacities/
@@ -110,7 +161,10 @@ backups/
 *.rar
 *.7z
 *.tgz
+*.tar
 *.tar.gz
+*.tar.xz
+*.tar.zst
 *.pdf
 *.oga
 *.ogg
@@ -119,14 +173,25 @@ backups/
 *.wav
 *.mp4
 *.mov
+*.webm
+*.mkv
+*.avi
 *.docx
 *.xlsx
 *.pptx
 *.csv
+*.tsv
+*.rtf
 *.jpg
 *.jpeg
 *.webp
 *.gif
+*.heic
+*.heif
+*.avif
+*.bmp
+*.tif
+*.tiff
 
 # Logs & temporary files
 *.log
@@ -157,10 +222,16 @@ $RECYCLE.BIN/
 *~
 *.local
 AGENTS.md
+AGENTS.local.md
 CLAUDE.md
+CLAUDE.local.md
 GEMINI.md
+.mcp.json
 .claude/
 .cursor/
 .gemini/
 .codex/
 .antigravity/
+.serena/
+.windsurf/
+.aider*

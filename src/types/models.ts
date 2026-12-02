@@ -654,3 +654,105 @@ export type SidePanelItem =
   | { id: string; kind: "object"; objectId: string }
   | { id: string; kind: "inspector" }
   | { id: string; kind: "local_graph"; objectId: string };
+
+// ---------- Cloudflare R2 Post-Quantum E2EE Sync ----------
+
+export interface SyncMember {
+  deviceId: string;
+  displayName: string;
+  platform: string;
+  writerOrd: number;
+  signPubkeyB64: string;
+  adminPubkeyB64: string;
+  kemPubkeyB64: string;
+  status: "active" | "revoked" | string;
+  addedAtSeq: number;
+  revokedAtSeq: number | null;
+}
+
+export interface SyncStatusSummary {
+  initialized: boolean;
+  syncVaultIdHex: string | null;
+  localDeviceId: string;
+  currentKeyEpoch: number;
+  recoveryEpoch: number;
+  lastVerifiedHeadSeq: number;
+  pendingOutboxOps: number;
+  pendingConfidentialInboxPacks: number;
+  remoteOnlyBlobCount: number;
+  quarantinedReason: string | null;
+  workerEndpoint: string;
+  members: SyncMember[];
+  hasPendingInvite: boolean;
+  hasPendingJoin: boolean;
+  pendingJoinSas: string | null;
+}
+
+export interface SyncCycleReport {
+  pulledCommits: number;
+  appliedNormalOps: number;
+  appliedConfidentialOps: number;
+  deferredConfidentialPacks: number;
+  pushedCommitSeq: number | null;
+  rescuedObjects: number;
+  conflictBackupsCreated: number;
+  headSeq: number;
+}
+
+export interface WorkerPingStatus {
+  ok: boolean;
+  service: string;
+  version: number;
+  bootstrapProtected: boolean;
+  vaultAllowlistActive: boolean;
+  latencyMs: number;
+}
+
+export interface PairingInviteToken {
+  version: number;
+  inviteId?: string | null;
+  syncVaultIdHex: string;
+  rootTrustPubkeyB64: string;
+  workerEndpoint: string;
+  pairingPskB64: string;
+  expiresAtEpoch: number;
+}
+
+export interface PairingInviteBundle {
+  invite: PairingInviteToken;
+  compactCode: string;
+  relayRegistered: boolean;
+}
+
+export interface PairingJoinRequest {
+  syncVaultIdHex: string;
+  deviceId: string;
+  displayName: string;
+  platform: string;
+  signPubkeyB64: string;
+  adminPubkeyB64: string;
+  kemPubkeyB64: string;
+  pskMacHex: string;
+  signatureB64: string;
+}
+
+export interface PairingJoinPrepared {
+  request: PairingJoinRequest;
+  sasCode: string;
+  relaySubmitted: boolean;
+  workerEndpoint: string;
+}
+
+export interface PendingJoinCandidate {
+  request: PairingJoinRequest;
+  sasCode: string;
+}
+
+export interface SyncStateEventPayload {
+  phase: "syncing" | "synced" | "offline" | "quarantined";
+  headSeq?: number;
+  pendingOps?: number;
+  pulledCommits?: number;
+  conflictBackupsCreated?: number;
+  error?: string;
+}

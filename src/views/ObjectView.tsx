@@ -777,14 +777,28 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     }
   }, [objectId, draftSpec?.draftId]);
 
-  // Live cross-pane sync: update revision & state when RightSidePanel or TasksView mutates this object
+  // Live cross-pane & remote-sync update: refresh revision, metadata, and idle editor blocks
   useEffect(() => {
     if (!activeObjectId) return;
     return subscribeObjectUpdated((updated) => {
       if (updated.object.id !== activeObjectId) return;
-      if (detailRef.current && updated.object.revision <= detailRef.current.object.revision) {
+      const prev = detailRef.current;
+      if (prev && updated.object.revision <= prev.object.revision) {
         return;
       }
+      const blocksChanged =
+        !prev ||
+        prev.blocks.length !== updated.blocks.length ||
+        updated.blocks.some((b, idx) => {
+          const pb = prev.blocks[idx];
+          return (
+            !pb ||
+            pb.id !== b.id ||
+            pb.blockType !== b.blockType ||
+            pb.content !== b.content ||
+            JSON.stringify(pb.props) !== JSON.stringify(b.props)
+          );
+        });
       detailRef.current = updated;
       setDetail(updated);
       if (!pendingMetaRef.current?.title) {
@@ -792,6 +806,9 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
       }
       if (!pendingMetaRef.current?.subtitle) {
         setSubtitle(updated.object.subtitle);
+      }
+      if (blocksChanged && !document.activeElement?.closest(".block-editor")) {
+        setEditorRemountKey((k) => k + 1);
       }
       onDetailLoaded(updated);
     });

@@ -33,6 +33,7 @@ const MARKDOWN_SENSITIVE_RE = /[*_~`=<[\]@#\n]/;
 export function stripInlineFormattingToPlainText(input: string): string {
   if (!input) return "";
   let out = input.replace(/@\[\[[^|\]]+\|([^\]]+)\]\]/g, "@$1");
+  out = out.replace(/#\[\[[^|\]]+\|([^\]]+)\]\]/g, "#$1");
   out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1");
   out = out.replace(/<\/?u>/gi, "");
   out = out.replace(/`([^`\n]+)`/g, "$1");
@@ -123,8 +124,9 @@ function serializeInlineNodeArray(nodes: PMNode[], activeOuter: readonly Mark[])
       continue;
     }
     if (node.type.name === "tag") {
+      const tagId = String(node.attrs.tagId || "");
       const name = String(node.attrs.name || "").replace(/^#/, "");
-      out += name ? `#${name}` : "";
+      out += name ? (tagId ? `#[[${tagId}|${name}]]` : `#${name}`) : "";
       i += 1;
       continue;
     }
@@ -229,7 +231,7 @@ function deserializeVerifiedRichFragment(rawRich: unknown, expectedContent: stri
 }
 
 const INLINE_PARSE_RE =
-  /(\n|@\[\[([^|\]]+)\|([^\]]+)\]\]|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"'`)\]]+|`` ([^`\n]+?) ``|`([^`\n]+)`|<u>((?:(?!<\/u>)[^\n])+)<\/u>|\*\*\*((?:(?!\*\*\*)[^\n])+)\*\*\*|\*\*((?:(?!\*\*)[^\n])+)\*\*|~~((?:(?!~~)[^\n])+)~~|==((?:(?!==)[^\n])+)==|(?<!\*)\*((?:(?!\*)[^\n])+)\*(?!\*)|(?:^|(?<=[\s。、！？（）()\[\]「」『』【】〈〉《》]))#([a-zA-Z0-9_\-\u3040-\u30ff\u3400-\u9fff]+))/g;
+  /(\n|@\[\[([^|\]]+)\|([^\]]+)\]\]|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"'`)\]]+|`` ([^`\n]+?) ``|`([^`\n]+)`|<u>((?:(?!<\/u>)[^\n])+)<\/u>|\*\*\*((?:(?!\*\*\*)[^\n])+)\*\*\*|\*\*((?:(?!\*\*)[^\n])+)\*\*|~~((?:(?!~~)[^\n])+)~~|==((?:(?!==)[^\n])+)==|(?<!\*)\*((?:(?!\*)[^\n])+)\*(?!\*)|(?:^|(?<=[\s。、！？（）()\[\]「」『』【】〈〉《》]))#([a-zA-Z0-9_\-\u3040-\u30ff\u3400-\u9fff]+)|#\[\[([^|\]]+)\|([^\]]+)\]\])/g;
 
 export interface InlineParseOptions {
   /**
@@ -382,6 +384,9 @@ export function parseInlineMarkdownToNodes(
       } else {
         pushText(token, inheritedMarks);
       }
+    } else if (match[15] && match[16]) {
+      // #[[tagId|name]]
+      nodes.push(schema.nodes.tag.create({ tagId: match[15], name: match[16] }));
     } else {
       pushText(token, inheritedMarks);
     }

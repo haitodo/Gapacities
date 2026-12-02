@@ -10,14 +10,14 @@
     "build:extension": "tsc -p browser-extension/tsconfig.json --noEmit && vite build --config browser-extension/vite.config.ts",
     "typecheck": "tsc --noEmit && tsc -p browser-extension/tsconfig.json --noEmit",
     "test": "vitest run",
-    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "test:rust": "cargo test --workspace",
     "test:all": "pnpm test && pnpm test:rust",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.12.5",
+    "@tauri-apps/api": "^2.13.0",
     "lucide-react": "^1.78.0",
     "prosemirror-commands": "^1.7.2",
     "prosemirror-gapcursor": "^1.4.1",
@@ -32,7 +32,7 @@
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.12.6",
+    "@tauri-apps/cli": "^2.13.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",

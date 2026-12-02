@@ -1,2 +1,13 @@
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "control-flow-guard=yes"]
+
+[target.aarch64-linux-android]
+# Machine-specific Android NDK linker/CC paths must NOT be committed here.
+# Configure them via environment variables (CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER,
+# CC_aarch64_linux_android, CXX_aarch64_linux_android, AR_aarch64_linux_android)
+# or in your user-level ~/.cargo/config.toml outside this repository.
+rustflags = [
+  "-C", "link-arg=-Wl,-z,max-page-size=16384",
+  "-C", "link-arg=-Wl,-z,relro,-z,now",
+  "-C", "link-arg=-Wl,-z,noexecstack",
+]

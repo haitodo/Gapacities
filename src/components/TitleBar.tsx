@@ -1,12 +1,15 @@
 import React, { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Cloud,
   Minus,
   PanelLeft,
   PanelRight,
   Plus,
+  RefreshCw,
   Square,
   Copy,
   Timer,
@@ -16,6 +19,13 @@ import type { WorkspaceTab } from "../types/models";
 import { useI18n } from "../i18n";
 import { StudioIcon } from "./Icon";
 
+export interface TitleBarSyncIndicator {
+  initialized: boolean;
+  phase: "idle" | "syncing" | "synced" | "offline" | "quarantined";
+  headSeq: number;
+  pendingOps: number;
+}
+
 interface TitleBarProps {
   tabs: WorkspaceTab[];
   activeTabId: string;
@@ -24,6 +34,9 @@ interface TitleBarProps {
   focusMode: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
+  syncIndicator?: TitleBarSyncIndicator;
+  onClickSync?: () => void;
+  onOpenSyncSettings?: () => void;
   onToggleSidebar: () => void;
   onToggleSidePanel: () => void;
   onGoBack: () => void;
@@ -91,6 +104,9 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   focusMode,
   canGoBack,
   canGoForward,
+  syncIndicator,
+  onClickSync,
+  onOpenSyncSettings,
   onToggleSidebar,
   onToggleSidePanel,
   onGoBack,
@@ -228,6 +244,68 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
             onToggleFocusMode={onToggleFocusMode}
             onFocusComplete={onFocusComplete}
           />
+        )}
+        {!focusMode && syncIndicator && (
+          syncIndicator.initialized ? (
+            <button
+              type="button"
+              className={`sync-pill ${syncIndicator.phase === "quarantined" ? "quarantined" : ""}`}
+              onClick={() => {
+                if (syncIndicator.phase === "quarantined") {
+                  onOpenSyncSettings?.();
+                } else {
+                  onClickSync?.();
+                }
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                onOpenSyncSettings?.();
+              }}
+              title={
+                syncIndicator.phase === "quarantined"
+                  ? t("titlebar.sync.quarantined")
+                  : syncIndicator.phase === "syncing"
+                    ? t("titlebar.sync.syncing")
+                    : syncIndicator.phase === "offline"
+                      ? t("titlebar.sync.offline")
+                      : syncIndicator.pendingOps > 0
+                        ? t("titlebar.sync.pending", { count: syncIndicator.pendingOps })
+                        : t("titlebar.sync.synced", { seq: syncIndicator.headSeq })
+              }
+            >
+              {syncIndicator.phase === "quarantined" ? (
+                <AlertTriangle size={12} />
+              ) : syncIndicator.phase === "syncing" ? (
+                <RefreshCw size={11.5} className="spin" style={{ color: "var(--accent)" }} />
+              ) : (
+                <span
+                  className="sync-dot"
+                  style={{
+                    background:
+                      syncIndicator.phase === "offline" || syncIndicator.pendingOps > 0
+                        ? "var(--warning)"
+                        : "var(--success)",
+                  }}
+                />
+              )}
+              <span>
+                {syncIndicator.phase === "quarantined"
+                  ? "!"
+                  : syncIndicator.pendingOps > 0
+                    ? `+${syncIndicator.pendingOps}`
+                    : `#${syncIndicator.headSeq}`}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onOpenSyncSettings}
+              title={t("titlebar.sync.setup")}
+            >
+              <Cloud size={14} />
+            </button>
+          )
         )}
         <button
           className={`icon-btn ${sidePanelOpen && !focusMode ? "active" : ""}`}

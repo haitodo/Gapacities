@@ -1,0 +1,18 @@
+name = "gapacities-r2-sync-gate"
+main = "src/index.ts"
+compatibility_date = "2025-03-01"
+
+[observability]
+enabled = false
+
+[[r2_buckets]]
+binding = "VAULT_BUCKET"
+bucket_name = "gapacities-e2ee-vaults"
+
+# Optional Edge Hardening Secrets (recommended in production):
+#   pnpm exec wrangler secret put BOOTSTRAP_TOKEN
+#     -> Requires `X-Gap-Bootstrap-Token` ONLY when initializing a brand-new Genesis vault,
+#        preventing strangers who discover your `.workers.dev` URL from creating rogue vaults.
+#   [vars]
+#   ALLOWED_VAULT_IDS = "<64-char-sync-vault-id-hex>"
+#     -> Optional strict allowlist after Genesis initialization (rejects all other vault IDs at edge).

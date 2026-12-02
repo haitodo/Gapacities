@@ -25,6 +25,10 @@ import type {
   ObjectTemplate,
   ObjectType,
   PageLayout,
+  PairingInviteBundle,
+  PairingJoinPrepared,
+  PairingJoinRequest,
+  PendingJoinCandidate,
   PropertyDefinition,
   SavedQuery,
   SearchHit,
@@ -33,11 +37,14 @@ import type {
   SpaceBootstrap,
   SpaceDashboard,
   SpaceDeletionSummary,
+  SyncCycleReport,
+  SyncStatusSummary,
   Tag,
   TextPreviewPayload,
   VaultHealthReport,
   WeblinkEnrichStartResult,
   WeblinkMetadata,
+  WorkerPingStatus,
   WorkspaceBootPayload,
 } from "../types/models";
 
@@ -82,8 +89,8 @@ export const api = {
     }),
   unlockVault: (passphrase: string) => invoke<SecurityStatus>("unlock_vault", { passphrase }),
   lockVault: () => invoke<SecurityStatus>("lock_vault"),
-  disablePassphrase: (currentPassphrase: string) =>
-    invoke<SecurityStatus>("disable_passphrase", { currentPassphrase }),
+  disablePassphrase: (currentPassphrase: string, confirmDeclassify = false) =>
+    invoke<SecurityStatus>("disable_passphrase", { currentPassphrase, confirmDeclassify }),
   updateAutoLockMinutes: (minutes: number) =>
     invoke<SecurityStatus>("update_auto_lock_minutes", { minutes }),
   changePassphrase: (
@@ -510,4 +517,46 @@ export const api = {
     invoke<ImportBundleReport | null>("import_markdown_or_json_dialog", { spaceId, mode }),
   importCapacitiesDialog: (options: CapacitiesImportOptions) =>
     invoke<ImportBundleReport | null>("import_capacities_dialog", { options }),
+
+  // Cloudflare R2 Post-Quantum E2EE Sync
+  pingSyncWorker: (workerEndpoint: string) =>
+    invoke<WorkerPingStatus>("ping_sync_worker", { workerEndpoint }),
+  getSyncStatus: () => invoke<SyncStatusSummary>("get_sync_status"),
+  initSyncGenesis: (displayName: string, workerEndpoint: string, bootstrapToken?: string | null) =>
+    invoke<string[]>("init_sync_genesis", {
+      displayName,
+      workerEndpoint,
+      bootstrapToken: bootstrapToken ?? null,
+    }),
+  createSyncPairingInvite: () => invoke<PairingInviteBundle>("create_sync_pairing_invite"),
+  pollSyncPairingJoin: () => invoke<PendingJoinCandidate | null>("poll_sync_pairing_join"),
+  approveSyncPairingJoin: (request: PairingJoinRequest, pairingPskB64?: string | null) =>
+    invoke<number>("approve_sync_pairing_join", {
+      request,
+      pairingPskB64: pairingPskB64 ?? null,
+    }),
+  prepareSyncPairingJoin: (invite: string | Record<string, unknown>, displayName: string) =>
+    invoke<PairingJoinPrepared>("prepare_sync_pairing_join", { invite, displayName }),
+  completeSyncPairingJoin: (pairingPskB64?: string | null, workerEndpoint?: string | null) =>
+    invoke<SyncCycleReport>("complete_sync_pairing_join", {
+      pairingPskB64: pairingPskB64 ?? null,
+      workerEndpoint: workerEndpoint ?? null,
+    }),
+  revokeSyncMember: (targetDeviceId: string) =>
+    invoke<number>("revoke_sync_member", { targetDeviceId }),
+  recoverSyncFromShamir: (
+    shareA: string,
+    shareB: string,
+    expectedVaultIdHex: string,
+    displayName: string,
+    workerEndpoint: string,
+  ) =>
+    invoke<SyncCycleReport>("recover_sync_from_shamir", {
+      shareA,
+      shareB,
+      expectedVaultIdHex,
+      displayName,
+      workerEndpoint,
+    }),
+  runSyncNow: () => invoke<SyncCycleReport>("run_sync_now"),
 };

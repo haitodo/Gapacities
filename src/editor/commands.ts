@@ -725,9 +725,10 @@ export function replaceRangeWithTag(
   from: number,
   to: number,
   name: string,
+  tagId = "",
 ): void {
   const schema = gapacitiesSchema;
-  const tagNode = schema.nodes.tag.create({ name });
+  const tagNode = schema.nodes.tag.create({ tagId, name });
   const spaceNode = schema.text(" ");
   const tr = view.state.tr.replaceWith(from, to, [tagNode, spaceNode]);
   const nextPos = from + tagNode.nodeSize + 1;

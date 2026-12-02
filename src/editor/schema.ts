@@ -874,6 +874,7 @@ const nodes: Record<string, NodeSpec> = {
     atom: true,
     selectable: true,
     attrs: {
+      tagId: { default: "" },
       name: { default: "" },
     },
     parseDOM: [
@@ -881,21 +882,23 @@ const nodes: Record<string, NodeSpec> = {
         tag: "span[data-tag-name]",
         getAttrs: (el) => {
           const dom = el as HTMLElement;
+          const tagId = dom.getAttribute("data-tag-id") || "";
           const name = (dom.getAttribute("data-tag-name") || dom.textContent || "").replace(/^#/, "");
-          return name ? { name } : false;
+          return name ? { tagId, name } : false;
         },
       },
     ],
     toDOM(node) {
+      const tagId = String(node.attrs.tagId || "");
       const name = String(node.attrs.name || "");
-      return [
-        "span",
-        {
-          class: "inline-tag-chip",
-          "data-tag-name": name,
-        },
-        `#${name}`,
-      ];
+      const domAttrs: Record<string, string> = {
+        class: "inline-tag-chip",
+        "data-tag-name": name,
+      };
+      if (tagId) {
+        domAttrs["data-tag-id"] = tagId;
+      }
+      return ["span", domAttrs, `#${name}`];
     },
   },
 };

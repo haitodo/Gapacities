@@ -331,4 +331,26 @@ describe("ProseMirror WYSIWYG serializer (lossless dual AST + Markdown projectio
       url: "https://example.com/path",
     });
   });
+
+  it("round-trips ID-bound #[[tagId|name]] inline tags for zero-rewrite tag renames", () => {
+    const schema = gapacitiesSchema;
+    const doc = schema.nodes.doc.create(null, [
+      schema.nodes.paragraph.create({ id: "b_tag_id", width: "standard" }, [
+        schema.text("参照タグ: "),
+        schema.nodes.tag.create({ tagId: "tag_abc123", name: "セキュリティ" }),
+        schema.text(" と "),
+        schema.nodes.tag.create({ name: "旧形式" }),
+      ]),
+    ]);
+    const blocks = serializeDocToLocalBlocks(doc);
+    expect(blocks[0].content).toBe("参照タグ: #[[tag_abc123|セキュリティ]] と #旧形式");
+
+    const reloaded = parseBlocksToDoc(blocks);
+    expect(reloaded.toJSON()).toEqual(doc.toJSON());
+
+    const fromMarkdown = parseBlocksToDoc([
+      { id: "b_tag_id", blockType: "paragraph", content: blocks[0].content, props: {} },
+    ]);
+    expect(fromMarkdown.toJSON()).toEqual(doc.toJSON());
+  });
 });

@@ -1,19 +1,11 @@
-pub mod backup;
-pub mod blob_store;
+pub use gapacities_core::{
+    ast, backup, blob_store, capacities_import, db, diagnostics, error, graph, image_sanitizer,
+    models, pq_crypto, runtime, security, sync_engine, sync_primitives, vault_crypto, weblink,
+    win_fs,
+};
+
 pub mod browser_clipper;
-pub mod capacities_import;
 pub mod commands;
-pub mod db;
-pub mod diagnostics;
-pub mod error;
-pub mod graph;
-pub mod image_sanitizer;
-pub mod models;
-pub mod security;
-pub mod sync_primitives;
-pub mod vault_crypto;
-pub mod weblink;
-pub mod win_fs;
 pub mod window_state;
 
 #[cfg(test)]
@@ -356,6 +348,174 @@ pub fn run() {
                 init_gate: Arc::clone(&init_gate),
             });
 
+            // Non-blocking Background R2 Auto-Sync Coordinator:
+            // - Debounces local edits (~3s quiet window) so rapid typing batches into a single encrypted pack
+            // - Polls remote 1-RTT delta bundle every 30s while unlocked (and immediately upon unlock!)
+            // - Never calls `touch_activity()` so auto-lock idle timers remain 100% accurate
+            // - Exponentially backs off (`9s -> 18s -> 36s -> 72s`) when offline
+            let sync_shared = Arc::clone(&shared);
+            let sync_pool = Arc::clone(&read_pool);
+            let sync_gate = Arc::clone(&init_gate);
+            let sync_app = app.handle().clone();
+            std::thread::spawn(move || {
+                if commands::wait_for_runtime_init(&sync_gate).is_err() {
+                    return;
+                }
+                let mut was_unlocked = false;
+                let mut saw_pending_prev_tick = false;
+                let mut last_pull_instant = std::time::Instant::now()
+                    .checked_sub(Duration::from_secs(60))
+                    .unwrap_or_else(std::time::Instant::now);
+                let mut consecutive_failures: u32 = 0;
+
+                loop {
+                    std::thread::sleep(Duration::from_secs(3));
+
+                    let probe = if let Ok(mut guard) = sync_shared.lock() {
+                        if let Some(rt) = guard.as_mut() {
+                            if rt.crypto.is_locked() {
+                                was_unlocked = false;
+                                saw_pending_prev_tick = false;
+                                None
+                            } else {
+                                let auto_enabled: bool = rt
+                                    .db()
+                                    .ok()
+                                    .and_then(|db| {
+                                        db.conn
+                                            .query_row(
+                                                "SELECT value_json FROM app_settings WHERE key = 'syncAutoEnabled'",
+                                                [],
+                                                |r| r.get::<_, String>(0),
+                                            )
+                                            .ok()
+                                    })
+                                    .and_then(|raw| serde_json::from_str::<bool>(&raw).ok())
+                                    .unwrap_or(true);
+                                if !auto_enabled {
+                                    None
+                                } else if let Ok(st) = sync_engine::get_sync_status(rt) {
+                                    if st.initialized && !st.worker_endpoint.trim().is_empty() {
+                                        if let Some(q) = st.quarantined_reason {
+                                            let _ = sync_app.emit(
+                                                "vault:sync-state",
+                                                json!({ "phase": "quarantined", "error": q }),
+                                            );
+                                            None
+                                        } else {
+                                            let just_unlocked = !was_unlocked;
+                                            was_unlocked = true;
+                                            Some((st.worker_endpoint, st.pending_outbox_ops, just_unlocked))
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    };
+
+                    let Some((endpoint, pending_ops, just_unlocked)) = probe else {
+                        continue;
+                    };
+
+                    let backoff_secs = if consecutive_failures == 0 {
+                        0u64
+                    } else {
+                        (9u64 << (consecutive_failures.min(4) - 1)).min(75)
+                    };
+                    let elapsed_secs = last_pull_instant.elapsed().as_secs();
+                    if consecutive_failures > 0 && elapsed_secs < backoff_secs && !just_unlocked {
+                        continue;
+                    }
+
+                    // Debounce local edits by 1 tick (~3s) so rapid typing coalesces cleanly
+                    let should_push = if pending_ops > 0 {
+                        if saw_pending_prev_tick || just_unlocked {
+                            saw_pending_prev_tick = false;
+                            true
+                        } else {
+                            saw_pending_prev_tick = true;
+                            false
+                        }
+                    } else {
+                        saw_pending_prev_tick = false;
+                        false
+                    };
+
+                    let should_periodic_pull = just_unlocked || elapsed_secs >= 30;
+                    if !should_push && !should_periodic_pull {
+                        continue;
+                    }
+
+                    let Ok(transport) = sync_engine::WorkerHttpTransport::new(&endpoint) else {
+                        continue;
+                    };
+                    let _ = sync_app.emit(
+                        "vault:sync-state",
+                        json!({ "phase": "syncing", "pendingOps": pending_ops }),
+                    );
+
+                    match sync_engine::sync_now_shared(
+                        &sync_shared,
+                        &transport,
+                        sync_engine::BlobSyncPolicy::EagerAll,
+                    ) {
+                        Ok(rep) => {
+                            consecutive_failures = 0;
+                            last_pull_instant = std::time::Instant::now();
+                            if rep.pulled_commits > 0
+                                || rep.applied_normal_ops > 0
+                                || rep.applied_confidential_ops > 0
+                            {
+                                if let Ok(mut rp) = sync_pool.lock() {
+                                    rp.clear();
+                                }
+                            }
+                            let rem_pending = sync_shared
+                                .lock()
+                                .ok()
+                                .and_then(|mut g| {
+                                    g.as_mut().and_then(|rt| sync_engine::get_sync_status(rt).ok())
+                                })
+                                .map(|s| s.pending_outbox_ops)
+                                .unwrap_or(0);
+                            let _ = sync_app.emit(
+                                "vault:sync-state",
+                                json!({
+                                    "phase": "synced",
+                                    "headSeq": rep.head_seq,
+                                    "pendingOps": rem_pending,
+                                    "pulledCommits": rep.pulled_commits,
+                                    "conflictBackupsCreated": rep.conflict_backups_created,
+                                }),
+                            );
+                        }
+                        Err(AppError::VaultLocked) => {
+                            was_unlocked = false;
+                        }
+                        Err(err) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            last_pull_instant = std::time::Instant::now();
+                            let _ = sync_app.emit(
+                                "vault:sync-state",
+                                json!({
+                                    "phase": "offline",
+                                    "pendingOps": pending_ops,
+                                    "error": err.to_string(),
+                                }),
+                            );
+                        }
+                    }
+                }
+            });
+
             // Defer automatic 12-hour encrypted safety snapshot by 5s and run on a detached read-only connection
             let snap_shared = Arc::clone(&shared);
             let snap_gate = Arc::clone(&init_gate);
@@ -486,6 +646,17 @@ pub fn run() {
             commands::export_markdown_dialog,
             commands::import_markdown_or_json_dialog,
             commands::import_capacities_dialog,
+            commands::ping_sync_worker,
+            commands::get_sync_status,
+            commands::init_sync_genesis,
+            commands::create_sync_pairing_invite,
+            commands::poll_sync_pairing_join,
+            commands::approve_sync_pairing_join,
+            commands::prepare_sync_pairing_join,
+            commands::complete_sync_pairing_join,
+            commands::revoke_sync_member,
+            commands::recover_sync_from_shamir,
+            commands::run_sync_now,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gapacities");

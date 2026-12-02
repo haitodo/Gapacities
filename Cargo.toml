@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/gapacities-core",
+  "crates/gapacities-android",
+  "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+authors = ["Gapacities"]
+edition = "2024"
+rust-version = "1.90"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

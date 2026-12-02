@@ -49,12 +49,13 @@ import type {
   SecurityStatus,
   SidePanelItem,
   SpaceBootstrap,
+  SyncStateEventPayload,
   Tag,
   WeblinkEnrichProgressEvent,
   WorkspaceBootPayload,
   WorkspaceTab,
 } from "./types/models";
-import { TitleBar } from "./components/TitleBar";
+import { TitleBar, type TitleBarSyncIndicator } from "./components/TitleBar";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import type { SettingsSection } from "./components/SettingsModal";
@@ -235,6 +236,13 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   );
   const [editorPrefs, setEditorPrefs] = useState<EditorPreferences>(() => loadEditorPreferences());
   const [homePrefs, setHomePrefs] = useState<HomePreferences>(() => loadHomePreferences());
+  const [autoSyncEnabled, setAutoSyncEnabled] = useState<boolean>(true);
+  const [syncIndicator, setSyncIndicator] = useState<TitleBarSyncIndicator>({
+    initialized: false,
+    phase: "idle",
+    headSeq: 0,
+    pendingOps: 0,
+  });
   const [typeUiConfigVersion, setTypeUiConfigVersion] = useState(0);
   const [calendarJumpTick, setCalendarJumpTick] = useState(0);
 
@@ -401,6 +409,10 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     persistDbSetting("language", lang);
   }, [lang, persistDbSetting]);
 
+  useEffect(() => {
+    persistDbSetting("syncAutoEnabled", autoSyncEnabled);
+  }, [autoSyncEnabled, persistDbSetting]);
+
   const workspaceSessionPersisterRef = useRef(
     createWorkspaceSessionPersister({
       save: (payload) => api.setAppSetting("workspaceSession", payload),
@@ -547,6 +559,10 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         }
         if (typeof s.weblinkAutoFetch === "boolean") {
           setWeblinkAutoFetchEnabled(s.weblinkAutoFetch);
+        }
+        if (typeof s.syncAutoEnabled === "boolean") {
+          lastDbValuesRef.current.syncAutoEnabled = JSON.stringify(s.syncAutoEnabled);
+          setAutoSyncEnabled(s.syncAutoEnabled);
         }
         if (typeof s.activeSpaceId === "string" && s.activeSpaceId.trim()) {
           lastDbValuesRef.current.activeSpaceId = JSON.stringify(s.activeSpaceId.trim());
@@ -840,6 +856,83 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           else fn();
         })
         .catch(() => {});
+
+      listen<SyncStateEventPayload>("vault:sync-state", (event) => {
+        if (!alive) return;
+        const p = event.payload || { phase: "idle" };
+        if (p.phase === "syncing") {
+          setSyncIndicator((prev) => ({
+            ...prev,
+            initialized: true,
+            phase: "syncing",
+          }));
+          return;
+        }
+        if (p.phase === "quarantined") {
+          setSyncIndicator((prev) => ({
+            ...prev,
+            initialized: true,
+            phase: "quarantined",
+          }));
+          return;
+        }
+        if (p.phase === "offline") {
+          api
+            .getSyncStatus()
+            .then((st) => {
+              if (!alive) return;
+              setSyncIndicator({
+                initialized: st.initialized,
+                phase: st.quarantinedReason ? "quarantined" : "offline",
+                headSeq: st.lastVerifiedHeadSeq,
+                pendingOps: st.pendingOutboxOps,
+              });
+            })
+            .catch(() => {});
+          return;
+        }
+        if (p.phase === "synced") {
+          api
+            .getSyncStatus()
+            .then((st) => {
+              if (!alive) return;
+              setSyncIndicator({
+                initialized: st.initialized,
+                phase: st.quarantinedReason ? "quarantined" : "synced",
+                headSeq: p.headSeq ?? st.lastVerifiedHeadSeq,
+                pendingOps: st.pendingOutboxOps,
+              });
+            })
+            .catch(() => {
+              if (!alive) return;
+              setSyncIndicator((prev) => ({
+                ...prev,
+                initialized: true,
+                phase: "synced",
+                headSeq: p.headSeq ?? prev.headSeq,
+                pendingOps: 0,
+              }));
+            });
+
+          if ((p.pulledCommits ?? 0) > 0) {
+            void refreshBootstrap();
+            const curId = activeObjectDetailRef.current?.object.id;
+            if (curId) {
+              api
+                .getObjectDetail(curId)
+                .then((fresh) => {
+                  if (alive) notifyObjectUpdated(fresh);
+                })
+                .catch(() => {});
+            }
+          }
+        }
+      })
+        .then((fn) => {
+          if (alive) unlisteners.push(fn);
+          else fn();
+        })
+        .catch(() => {});
     } catch {
       // ignore outside Tauri
     }
@@ -848,6 +941,52 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
       for (const fn of unlisteners) fn();
     };
   }, [refreshBootstrap]);
+
+  // Hydrate & refresh Cloud Sync indicator when unlocked or when workspace / settings dialog updates
+  const isUnlockedForSync = Boolean(
+    bootstrap && securityStatus && !securityStatus.isLocked && !securityStatus.recoveryMode,
+  );
+  useEffect(() => {
+    if (!isUnlockedForSync) {
+      setSyncIndicator({ initialized: false, phase: "idle", headSeq: 0, pendingOps: 0 });
+      return;
+    }
+    let alive = true;
+    api
+      .getSyncStatus()
+      .then((st) => {
+        if (!alive) return;
+        setSyncIndicator((prev) => ({
+          initialized: st.initialized,
+          phase: !st.initialized
+            ? "idle"
+            : st.quarantinedReason
+              ? "quarantined"
+              : prev.phase === "syncing"
+                ? "syncing"
+                : prev.phase === "offline"
+                  ? "offline"
+                  : "synced",
+          headSeq: st.lastVerifiedHeadSeq,
+          pendingOps: st.pendingOutboxOps,
+        }));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [isUnlockedForSync, bootstrap, settingsState.open]);
+
+  const handleManualSyncNow = useCallback(async () => {
+    try {
+      setSyncIndicator((prev) => ({ ...prev, phase: "syncing" }));
+      await flushAllPendingSaves(2000);
+      const rep = await api.runSyncNow();
+      pushToast(translate(lang, "settings.sync.toast.synced", { seq: rep.headSeq }), "success");
+    } catch (e) {
+      pushToast(extractErrorMessage(e, lang), "error");
+    }
+  }, [lang, pushToast]);
 
   // Low-frequency fallback idle auto-lock check (primary locking is push-notified via vault:locked)
   const needsIdlePoll = Boolean(
@@ -1893,6 +2032,9 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         focusMode={focusMode}
         canGoBack={canStepTabHistory(tabs, activeTabId, "back")}
         canGoForward={canStepTabHistory(tabs, activeTabId, "forward")}
+        syncIndicator={syncIndicator}
+        onClickSync={() => void handleManualSyncNow()}
+        onOpenSyncSettings={() => openSettings("sync")}
         onToggleSidebar={handleToggleSidebar}
         onToggleSidePanel={handleToggleSidePanel}
         onGoBack={goBack}
@@ -2367,6 +2509,8 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           editorPrefs={editorPrefs}
           homePrefs={homePrefs}
           securityStatus={securityStatus}
+          autoSyncEnabled={autoSyncEnabled}
+          onToggleAutoSync={setAutoSyncEnabled}
           onChangeTheme={setTheme}
           onChangeUiFontPreset={setUiFontPreset}
           onChangeFontPreset={setFontPreset}

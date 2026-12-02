@@ -549,10 +549,20 @@ class TagNodeView implements NodeView {
   }
 
   private applyNode(node: PMNode): void {
-    const name = String(node.attrs.name || "").replace(/^#/, "");
-    this.dom.setAttribute("data-tag-name", name);
-    this.dom.textContent = `#${name}`;
-    const matched = this.ctx.getTags().find((t) => t.name.toLowerCase() === name.toLowerCase());
+    const tagId = String(node.attrs.tagId || "");
+    const rawName = String(node.attrs.name || "").replace(/^#/, "");
+    const tags = this.ctx.getTags();
+    const matched = tagId
+      ? tags.find((t) => t.id === tagId) || tags.find((t) => t.name.toLowerCase() === rawName.toLowerCase())
+      : tags.find((t) => t.name.toLowerCase() === rawName.toLowerCase());
+    const displayName = matched ? matched.name : rawName;
+    if (tagId) {
+      this.dom.setAttribute("data-tag-id", tagId);
+    } else {
+      this.dom.removeAttribute("data-tag-id");
+    }
+    this.dom.setAttribute("data-tag-name", displayName);
+    this.dom.textContent = `#${displayName}`;
     if (matched) {
       const style = getTagBadgeStyle(matched.color);
       this.dom.style.background = String(style.background || "");

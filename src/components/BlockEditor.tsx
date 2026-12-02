@@ -2127,7 +2127,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         }
 
         runImmediateStructuralAction((v) => {
-          replaceRangeWithTag(v, pop.from, pop.to, cleanName);
+          replaceRangeWithTag(v, pop.from, pop.to, cleanName, tagId || "");
         });
       },
       [runImmediateStructuralAction],
@@ -2888,9 +2888,14 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       const mountEl = pmMountRef.current;
       if (!mountEl) return;
       mountEl.querySelectorAll<HTMLElement>(".inline-tag-chip[data-tag-name]").forEach((el) => {
+        const tagId = el.getAttribute("data-tag-id") || "";
         const name = (el.getAttribute("data-tag-name") || "").toLowerCase();
-        const matched = tags.find((tg) => tg.name.toLowerCase() === name);
+        const matched = tagId
+          ? tags.find((tg) => tg.id === tagId) || tags.find((tg) => tg.name.toLowerCase() === name)
+          : tags.find((tg) => tg.name.toLowerCase() === name);
         if (matched) {
+          el.setAttribute("data-tag-name", matched.name);
+          el.textContent = `#${matched.name}`;
           const st = getTagBadgeStyle(matched.color);
           el.style.background = String(st.background || "");
           el.style.color = String(st.color || "");
