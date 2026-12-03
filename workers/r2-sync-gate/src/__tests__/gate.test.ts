@@ -102,7 +102,7 @@ class MockR2Bucket implements R2BucketLite {
   async head(key: string): Promise<R2ObjectMetaLite | null> {
     const entry = this.store.get(key);
     if (!entry) return null;
-    return { key, size: entry.bytes.length, httpEtag: entry.etag };
+    return { key, size: entry.bytes.length, etag: entry.etag, httpEtag: `"${entry.etag}"` };
   }
 
   async get(key: string, options?: R2GetOptionsLite): Promise<R2ObjectBodyLite | null> {
@@ -118,7 +118,8 @@ class MockR2Bucket implements R2BucketLite {
     return {
       key,
       size: entry.bytes.length,
-      httpEtag: entry.etag,
+      etag: entry.etag,
+      httpEtag: `"${entry.etag}"`,
       body: new ReadableStream({
         start(ctrl) {
           ctrl.enqueue(copy);
@@ -146,9 +147,9 @@ class MockR2Bucket implements R2BucketLite {
     }
     this.seq += 1;
     const bytes = value instanceof Uint8Array ? new Uint8Array(value) : new Uint8Array(value);
-    const etag = `"mock-etag-${this.seq}"`;
+    const etag = `mock-etag-${this.seq}`;
     this.store.set(key, { bytes, etag });
-    return { key, size: bytes.length, httpEtag: etag };
+    return { key, size: bytes.length, etag, httpEtag: `"${etag}"` };
   }
 
   async createMultipartUpload(key: string): Promise<R2MultipartUploadLite> {
@@ -181,9 +182,9 @@ class MockR2Bucket implements R2BucketLite {
         }
         this.multiparts.delete(`${key}::${uploadId}`);
         this.seq += 1;
-        const etag = `"mp-etag-${this.seq}"`;
+        const etag = `mp-etag-${this.seq}`;
         this.store.set(key, { bytes: merged, etag });
-        return { key, size: merged.length, httpEtag: etag };
+        return { key, size: merged.length, etag, httpEtag: `"${etag}"` };
       },
       abort: async () => {
         this.multiparts.delete(`${key}::${uploadId}`);

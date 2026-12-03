@@ -45,6 +45,7 @@ export interface R2GetOptionsLite {
 export interface R2ObjectMetaLite {
   readonly key: string;
   readonly size: number;
+  readonly etag: string;
   readonly httpEtag: string;
 }
 
@@ -494,12 +495,12 @@ async function verifySignedHeadPayload(head: SignedHead, expectedVaultIdHex: str
 async function loadExistingHead(
   bucket: R2BucketLite,
   vaultIdHex: string,
-): Promise<{ head: SignedHead; rawBytes: Uint8Array; etag: string } | null> {
+): Promise<{ head: SignedHead; rawBytes: Uint8Array; etag: string; r2Etag: string } | null> {
   const obj = await bucket.get(`${vaultIdHex}/head`);
   if (!obj) return null;
   const rawBytes = new Uint8Array(await obj.arrayBuffer());
   const head = JSON.parse(new TextDecoder().decode(rawBytes)) as SignedHead;
-  return { head, rawBytes, etag: obj.httpEtag };
+  return { head, rawBytes, etag: obj.httpEtag, r2Etag: obj.etag };
 }
 
 function resolveAuthorizedDevicePubkeys(head: SignedHead, deviceId: string): string[] {
@@ -696,7 +697,7 @@ export default {
         }
 
         const putRes = await env.VAULT_BUCKET.put(`${vaultIdHex}/head`, bodyBuf, {
-          onlyIf: { etagMatches: ifMatch },
+          onlyIf: { etagMatches: existingHeadWrap.r2Etag },
           httpMetadata: { contentType: "application/json", cacheControl: "no-store" },
         });
         if (!putRes) {

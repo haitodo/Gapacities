@@ -54,6 +54,8 @@ android/app/debug/
 *.class
 *.hprof
 *.iml
+*.jar
+!android/gradle/wrapper/gradle-wrapper.jar
 
 # Cloudflare Workers / Wrangler local state & secrets
 .wrangler/
@@ -62,12 +64,21 @@ android/app/debug/
 !.dev.vars.example
 wrangler.local.toml
 wrangler.*.local.toml
+wrangler.local.json
+wrangler.local.jsonc
+wrangler.*.local.json
+wrangler.*.local.jsonc
 workers/*/dist/
 
 # Secrets, environment variables, signing keys & certificates
 .env
 .env.*
 !.env.example
+.envrc
+.envrc.*
+.aws/
+.ssh/
+.gnupg/
 *.pem
 *.key
 *.ppk
@@ -88,9 +99,11 @@ service-account*.json
 *.sig
 id_rsa*
 id_ed25519*
+id_ecdsa*
 secrets.json
 secrets.toml
-credentials.json
+credentials*.json
+client_secret*.json
 *.secret
 *.secrets
 .netrc
@@ -149,6 +162,7 @@ gapacities-shamir*
 *invite_code*
 
 # Personal imports, external PKM archives & user document/media files
+/.private/
 [Cc]apacities/
 [Cc]apacities (*)/
 *[Cc]apacities*.zip
@@ -156,7 +170,11 @@ gapacities-shamir*
 [Ee]xports/
 [Ii]mports/
 import_test*/
+backup/
 backups/
+screenshots/
+Screenshot*.png
+スクリーンショット*.png
 *.zip
 *.rar
 *.7z

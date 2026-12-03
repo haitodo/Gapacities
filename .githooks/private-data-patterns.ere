@@ -1,0 +1,14 @@
+-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----
+gh[pousr]_[A-Za-z0-9]{30,}
+github_pat_[A-Za-z0-9_]{36,}
+(AKIA|ASIA)[A-Z0-9]{16}
+GAPB3-Aw[A-Za-z0-9_-]{184,}
+GAP3-eyJ[A-Za-z0-9_-]{64,}
+GCRK3-[123]-[0-9A-Fa-f]+-[A-Za-z0-9_-]{36,}
+(BOOTSTRAP_TOKEN|CLOUDFLARE_API_TOKEN|CF_API_TOKEN|AWS_SECRET_ACCESS_KEY)[[:space:]]*=[[:space:]]*["']?[A-Za-z0-9[:punct:]]{24,}
+"(BOOTSTRAP_TOKEN|CLOUDFLARE_API_TOKEN|CF_API_TOKEN|AWS_SECRET_ACCESS_KEY)"[[:space:]]*:[[:space:]]*"[^"[:space:]]{24,}"
+ALLOWED_VAULT_IDS[[:space:]]*=[[:space:]]*["']?[0-9A-Fa-f]{64}
+https://dash\.cloudflare\.com/[0-9A-Fa-f]{32}(/|[^0-9A-Fa-f]|$)
+https://gapacities-r2-sync-gate\.[a-z0-9-]+\.workers\.dev
+[A-Za-z]:[/\\]Users[/\\][A-Za-z0-9._-]+
+[A-Za-z0-9._%+-]+@(gmail|outlook|hotmail|icloud|yahoo)\.[A-Za-z.]{2,}

@@ -7,7 +7,7 @@ enabled = false
 
 [[r2_buckets]]
 binding = "VAULT_BUCKET"
-bucket_name = "gapacities-e2ee-vaults"
+bucket_name = "gapacities-sync"
 
 # Optional Edge Hardening Secrets (recommended in production):
 #   pnpm exec wrangler secret put BOOTSTRAP_TOKEN

@@ -1,0 +1,2 @@
+#!/bin/sh
+exec node .githooks/check-private-data.mjs staged

@@ -1,0 +1,2 @@
+#!/bin/sh
+exec node .githooks/check-private-data.mjs push "$1"

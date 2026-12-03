@@ -1,6 +1,74 @@
-# Gapacities — Local-First Object-Based PKM Studio for Windows
+# Gapacities — Local-First Object-Based PKM Studio for Windows and Android
 
-**Gapacities** は、Capacities の思想・デザイン・UI/UX・操作性を徹底的に踏襲しつつ、**完全ローカル動作・全DB暗号化（SQLite3MC ChaCha20-Poly1305）・ハイブリッド鍵管理（DPAPI / Argon2id / 2要素）・高速レスポンス・データ破損耐性**を最優先に設計された Windows 専用デスクトップアプリケーションです。
+**Gapacities** は、Capacities に着想を得た Windows・Android 向けのオブジェクトベースのノートアプリです。データは端末内の暗号化されたデータベースに保存されます。2台で同じデータを使う場合は、自分の Cloudflare アカウントに R2 と Worker を設定して、エンドツーエンド暗号化同期を有効にできます。
+
+---
+
+## Windows と Android で使い始める
+
+以下は、Windows のデータを起点に同期を開始し、Android を追加する手順です。
+
+### 1. アプリをインストールする
+
+- **Windows 10 / 11（x64）** — `Gapacities_<version>_x64-setup.exe` または `Gapacities_<version>_x64_en-US.msi` を実行します。インストーラーを作る場合は、[Windows のビルド手順](#windows-のビルド)を参照してください。
+- **Android 12 以降（ARM64）** — `app-debug.apk` をスマートフォンの `Download` フォルダーにコピーし、ファイルアプリで開きます。求められたら **この提供元のアプリを許可** をオンにしてインストールします。この APK はデバッグ署名版です。 [Android APK のビルド](#android-apk-のビルド) · [Android のインストール手順](https://support.google.com/pixelphone/answer/7391672)
+
+### 2. Cloudflare で R2 バケットを作成する
+
+1. [Cloudflare ダッシュボード](https://dash.cloudflare.com/) にログインし、**Storage & databases → R2 → Overview** を開きます。R2 を初めて使う場合は、画面に従って利用登録を完了します。 [R2 の利用開始](https://developers.cloudflare.com/r2/get-started/)
+2. **Create bucket** を押して、名前を **`gapacities-sync`**、ストレージクラスを **Standard** にして作成します。Standard には無料枠があり、超過分は従量課金です。 [R2 の料金](https://developers.cloudflare.com/r2/pricing/)
+3. バケットは非公開のまま使います。既存の非公開バケットを使う場合は、[wrangler.toml](workers/r2-sync-gate/wrangler.toml) の `bucket_name` を実際の名前に合わせます。バケットと Worker は同じ Cloudflare アカウントに置きます。
+
+### 3. 同期用 Worker を公開する
+
+1. [Cloudflare の Workers & Pages 一覧](https://dash.cloudflare.com/?to=/:account/workers-and-pages) で、アカウントの **Your subdomain** を確認します。初回は、たとえば `my-gapacities` と入力して `my-gapacities.workers.dev` を登録します。個別の Worker を開くと表示される **カスタムドメイン** は、手持ちのドメインを接続するための項目です。 [workers.dev の登録場所](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/#configure-workersdev)
+2. リポジトリのルートで PowerShell を開き、次を実行します。`login` でブラウザーが開いたら、R2 バケットを作成したアカウントで Wrangler を許可します。
+
+   ```powershell
+   pnpm --dir workers/r2-sync-gate install --frozen-lockfile
+   pnpm --dir workers/r2-sync-gate exec wrangler login
+   pnpm --dir workers/r2-sync-gate exec wrangler deploy
+   ```
+
+3. デプロイ中に `Would you like to register a workers.dev subdomain now?` と表示された場合は、`y`、使いたい名前、確認の `y` を順に入力して登録できます。
+4. デプロイ結果に表示される Worker URL を控えます。形式は `https://gapacities-r2-sync-gate.<アカウントのサブドメイン>.workers.dev` です。Worker と R2 の紐付けは、デプロイ時に `VAULT_BUCKET` として作成されます。
+
+### 4. 初回作成用のシークレットを設定する
+
+Worker の URL は公開されます。既存の同期データを取得するには端末認証が必要です。さらに、新規同期 Vault の作成を保護するには、最初の端末を初期化する前に次の設定を行います。
+
+1. **Workers & Pages → gapacities-r2-sync-gate → Settings → Variables and Secrets → Add** を開きます。
+2. 種類を **Secret**、名前を **`BOOTSTRAP_TOKEN`** にします。**Value** 欄には、パスワードマネージャーで生成した長いランダム文字列を貼り付けます。たとえば、英大文字・小文字・数字を使った32文字か、これらと記号を混ぜた24文字です。生成した値は Windows での初期化に使うので、パスワードマネージャーに保存します。
+3. **Deploy** を押します。控えておいた Worker URL の末尾に `/v1/ping` を付けてブラウザーで開き、`"ok": true`、`"version": 3`、`"bootstrapProtected": true` が表示されることを確認します。 [Cloudflare のシークレット設定手順](https://developers.cloudflare.com/workers/configuration/secrets/#via-the-dashboard)
+
+### 5. Windows で同期を開始する
+
+1. Windows に既存データがある場合は、**設定 → バックアップと入出力 → .gcap 書き出し** で手元にバックアップを保存します。
+2. **設定 → クラウド同期 (R2 E2EE) → このPCから同期を開始 (新規)** を開きます。**Cloudflare Worker URL** にデプロイ結果の URL をそのまま貼り付け、端末の表示名を入力して **接続テスト** を押します。`/v1/ping` はブラウザーでの確認に使うパスです。
+3. **接続OK** が出たら、**Worker Bootstrap トークン** 欄に Cloudflare の **Value** と同じ文字列を貼り付け、**暗号化同期 Vault を初期化** を押します。
+4. 表示された **Vault ID と3つの復旧シェア**を控えます。シェアは別々の安全な場所に保管します。全端末を失ったときの復旧には Vault ID と任意の2片を使います。その後、**今すぐ同期** を押して、既存データを送信します。
+
+### 6. Android をペアリングする
+
+1. Windows の同期設定で **10分間有効なペアリング招待を発行 → 招待コードをコピー** を押します。`GAPB3-` で始まるコードを Android に渡し、Windows の同期設定画面は開いておきます。
+2. Android の Gapacities で **ホーム上部の盾アイコン → セキュリティ & R2 耐量子E2EE同期 → 既存Vault参加** を開きます。端末の表示名と招待コードを入力し、**1. 招待コードを検証して参加リクエストを送信** を押します。Android は招待コードから Worker URL を取得します。
+3. 両端末に表示された**6桁の照合コード**を見比べ、一致したら Windows で **コード一致を確認して承認** を押します。Android が待機したままなら、**2. 承認後に初期E2EE同期を完了** を押します。
+
+### 7. 双方向の同期を確認する
+
+1. Windows の同期設定の **登録済みの同期メンバー端末** に Android が表示されることを確認します。
+2. Windows でテスト用ノートを作成し、**今すぐ同期** を押します。Android で **今すぐR2と双方向E2EE同期** を押し、同じノートが表示されることを確認します。
+3. Android でそのノートに1行追記し、Android、Windows の順に同期します。追記が Windows に反映されれば、双方向の確認は完了です。普段は Windows の **バックグラウンド自動同期** をオンにして使えます。
+
+### 設定や同期が止まったとき
+
+| 表示 | 確認すること |
+| --- | --- |
+| `ERR_PNPM_IGNORED_BUILDS` | Worker の [`pnpm-workspace.yaml`](workers/r2-sync-gate/pnpm-workspace.yaml) がある状態で、上の `pnpm --dir workers/r2-sync-gate install --frozen-lockfile` を実行します。このファイルで Worker の依存関係に必要なバージョンだけを許可しています。 |
+| `R2 bucket … not found`（`10085`） | R2 を作成したアカウントで Wrangler にログインし、`wrangler.toml` の `bucket_name` が R2 一覧の名前と一致することを確認します。 |
+| `You need to register a workers.dev subdomain` | 個別 Worker の設定画面から **Workers & Pages** の一覧に戻り、アカウントの `workers.dev` を登録します。登録後に `wrangler deploy` を再実行します。 |
+| `INVALID_BOOTSTRAP_TOKEN` | 対象 Worker にシークレット名 `BOOTSTRAP_TOKEN` を設定して **Deploy** を押したことを確認し、入力した **Value** と同じ文字列を Windows に貼り付けます。 |
+| 招待コードが期限切れ | Windows で新しい招待を発行して、10分以内に Android から参加を開始します。 |
 
 ---
 
@@ -66,12 +134,16 @@
 
 ## 開発・ビルド方法
 
-### 前提環境 (Windows 10 / 11)
+### Windows のビルド
+
+前提環境は Windows 10 / 11（x64）です。
+
 - Rust (`stable-x86_64-pc-windows-msvc` / Rust 1.90+) & Visual Studio C++ Build Tools (MSVC)
 - Node.js + `pnpm`
 - Microsoft Edge WebView2 Runtime (Windows 10/11 標準搭載)
 
-### コマンド
+リポジトリのルートで実行します。
+
 ```powershell
 # 依存関係のインストール
 pnpm install
@@ -89,12 +161,60 @@ pnpm build
 pnpm tauri:build
 ```
 
+インストーラーの出力先は `target/release/bundle/nsis/` または `target/release/bundle/msi/` です。`CARGO_TARGET_DIR` を設定している場合は、そのディレクトリ配下の `release/bundle/` に出力されます。
+
+### Android APK のビルド
+
+Windows 上でビルドするには、Rust 1.90 以降、JDK 17、Android SDK Platform 35、Android SDK Build-Tools、Android NDK `28.2.13676358` を用意します。Android Studio の SDK Manager で SDK と NDK をインストールし、`ANDROID_HOME` に Android SDK のパス、`JAVA_HOME` に JDK 17 のパスを設定します。
+
+リポジトリのルートで、Rust のネイティブライブラリを作成してから Gradle で APK を組み立てます。
+
+```powershell
+rustup target add aarch64-linux-android
+
+$ndkBin = Join-Path $env:ANDROID_HOME 'ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin'
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = Join-Path $ndkBin 'aarch64-linux-android31-clang.cmd'
+$env:CC_aarch64_linux_android = $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER
+$env:AR_aarch64_linux_android = Join-Path $ndkBin 'llvm-ar.exe'
+cargo build --locked --release -p gapacities-android --target aarch64-linux-android
+if ($LASTEXITCODE -ne 0) { throw 'Android のネイティブライブラリのビルドに失敗しました。' }
+
+$cargoTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+$jniDir = 'android/app/src/main/jniLibs/arm64-v8a'
+New-Item -ItemType Directory -Force -Path $jniDir | Out-Null
+Copy-Item (Join-Path $cargoTarget 'aarch64-linux-android/release/libgapacities_android.so') -Destination $jniDir -ErrorAction Stop
+
+Push-Location android
+try {
+    .\gradlew.bat :app:assembleDebug
+} finally {
+    Pop-Location
+}
+```
+
+APK の出力先は `android/app/build/outputs/apk/debug/app-debug.apk` です。
+
 ---
 
 ## データ保存場所
-ローカルデータはすべて Windows ユーザープロファイル配下に保存されます:
+
+Windows のローカルデータはユーザープロファイル配下に保存されます。
+
 `%LOCALAPPDATA%\io.gapacities.desktop\vault\`
+
 - `vault.key.json` — ハイブリッド鍵エンベロープ（DPAPI / Argon2id / 2要素 DPAPI×Argon2id）
 - `CURRENT` — 現在アクティブな暗号化世代への原子的ポインタ
 - `vaults/<kind>-<timestamp>-<nonce>/` — ChaCha20-Poly1305 全DB暗号化ファイル（画像 BLOB 同梱）＋ VMK ラップ済み世代鍵 (`key.gkey`) ＋ SHA-256 検証ファイル
 - `webview/` — 隔離された WebView2 ランタイムデータディレクトリ
+
+## Git に含めるファイル
+
+`.private/` は、個人のメモ、スクリーンショット、端末情報などを手元に置くためのフォルダーです。Vault のバックアップ、APK、署名鍵、Wrangler のローカル設定なども `.gitignore` で除外しています。Cloudflare のシークレットはダッシュボードの **Variables and Secrets** で管理します。
+
+クローンした作業フォルダーでは、最初に次のコマンドでリポジトリの Git フックを有効にします。
+
+```powershell
+git config --local core.hooksPath .githooks
+```
+
+フックはコミット前にステージ済みの内容を、プッシュ前に送信するコミットを確認します。除外対象のファイルや、認証情報・復旧シェア・招待コードなどの形式に該当する内容を検出すると、処理を止めて該当ファイル名またはコミット ID を表示します。README や設定例には、アカウント ID、端末のパス、Worker URL を記載するときに汎用の例を使ってください。
