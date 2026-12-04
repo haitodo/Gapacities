@@ -25,6 +25,7 @@ import type {
   PairingJoinPrepared,
   PairingJoinRequest,
   PendingJoinCandidate,
+  SyncMember,
   SyncStatusSummary,
   WorkerPingStatus,
 } from "../types/models";
@@ -347,6 +348,57 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({
   }
 
   const activeSas = preparedJoin?.sasCode ?? status?.pendingJoinSas;
+
+  const members = status?.members ?? [];
+  const activeMembers = members.filter((member) => member.status === "active");
+  const revokedMembers = members.filter((member) => member.status !== "active");
+
+  const renderMember = (member: SyncMember) => {
+    const isSelf = member.deviceId === status?.localDeviceId;
+    const isRevoked = member.status !== "active";
+    return (
+      <div
+        key={member.deviceId}
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          padding: "9px 12px",
+          borderRadius: "var(--radius-sm)",
+          background: "var(--bg-el-subtle)",
+          opacity: isRevoked ? 0.58 : 1,
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          {member.platform === "android" ? <Smartphone size={15} /> : <Laptop size={15} />}
+          <div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 13 }}>
+              <span>{member.displayName}</span>
+              {isSelf && (
+                <span className="settings-nav-badge success">{t("settings.sync.thisDeviceBadge")}</span>
+              )}
+            </div>
+            <div style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+              ord={member.writerOrd} · id={member.deviceId.slice(0, 14)}… · added=#{member.addedAtSeq}
+            </div>
+          </div>
+        </div>
+        {!isSelf && !isRevoked && (
+          <button
+            type="button"
+            className="btn btn-sm"
+            style={{ color: "var(--danger)" }}
+            disabled={busy}
+            onClick={() => void handleRevoke(member.deviceId, member.displayName)}
+          >
+            <Trash2 size={12} />
+            <span>{t("settings.sync.revokeBtn")}</span>
+          </button>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div>
@@ -741,63 +793,21 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({
           {/* 3. Registered Sync Devices & 1-Click Revocation */}
           <div className="settings-card">
             <div style={{ fontWeight: 600, fontSize: 13.5, marginBottom: 10 }}>
-              {t("settings.sync.membersTitle")} ({status.members.length})
+              {t("settings.sync.membersTitle")} ({activeMembers.length})
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {status.members.map((m) => {
-                const isSelf = m.deviceId === status.localDeviceId;
-                const isRevoked = m.status !== "active";
-                return (
-                  <div
-                    key={m.deviceId}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      padding: "9px 12px",
-                      borderRadius: "var(--radius-sm)",
-                      background: "var(--bg-el-subtle)",
-                      opacity: isRevoked ? 0.58 : 1,
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                      {m.platform === "android" ? <Smartphone size={15} /> : <Laptop size={15} />}
-                      <div>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 13 }}>
-                          <span>{m.displayName}</span>
-                          {isSelf && (
-                            <span className="settings-nav-badge success">
-                              {t("settings.sync.thisDeviceBadge")}
-                            </span>
-                          )}
-                          {isRevoked && (
-                            <span className="settings-nav-badge" style={{ color: "var(--danger)" }}>
-                              revoked
-                            </span>
-                          )}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
-                          ord={m.writerOrd} · id={m.deviceId.slice(0, 14)}… · added=#{m.addedAtSeq}
-                        </div>
-                      </div>
-                    </div>
-                    {!isSelf && !isRevoked && (
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        style={{ color: "var(--danger)" }}
-                        disabled={busy}
-                        onClick={() => void handleRevoke(m.deviceId, m.displayName)}
-                      >
-                        <Trash2 size={12} />
-                        <span>{t("settings.sync.revokeBtn")}</span>
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
+              {activeMembers.map(renderMember)}
             </div>
+            {revokedMembers.length > 0 && (
+              <details key={status.syncVaultIdHex} style={{ marginTop: 12 }}>
+                <summary style={{ cursor: "pointer", fontSize: 13, color: "var(--text-secondary)" }}>
+                  {t("settings.sync.revokedMembersTitle")} ({revokedMembers.length})
+                </summary>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
+                  {revokedMembers.map(renderMember)}
+                </div>
+              </details>
+            )}
           </div>
         </>
       ) : (

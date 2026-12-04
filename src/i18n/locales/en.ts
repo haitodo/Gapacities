@@ -1472,6 +1472,7 @@ export const en = {
   "settings.sync.prepareJoinBtn": "1. Verify Invite & Send Join Request",
   "settings.sync.completeJoinBtn": "2. Complete Initial E2EE Sync (After Approval)",
   "settings.sync.membersTitle": "Authorized Sync Devices",
+  "settings.sync.revokedMembersTitle": "Revoked Devices",
   "settings.sync.thisDeviceBadge": "This PC",
   "settings.sync.revokeBtn": "Revoke & Rotate Keys",
   "settings.sync.revokeConfirm": "Revoke \"{name}\" and immediately rotate X-Wing encryption keys so it can no longer read or write?",

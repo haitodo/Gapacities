@@ -16,10 +16,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.gapacities.mobile.data.MemberPublicUi
 import io.gapacities.mobile.security.SensitiveClipboardHelper
 import io.gapacities.mobile.ui.StudioUiState
 import io.gapacities.mobile.ui.components.HardenedIncognitoEditText
@@ -163,6 +166,7 @@ fun SecurityAndSyncScreen(
     var showManualInviteInput by remember { mutableStateOf(false) }
     var showGenesisForm by remember { mutableStateOf(false) }
     var showManualJoinFallback by remember { mutableStateOf(false) }
+    var showRevokedMembers by remember(sync?.syncVaultIdHex) { mutableStateOf(false) }
     var incomingJoinJson by remember { mutableStateOf("") }
     var inviteCodeInput by remember { mutableStateOf("") }
     var shamirA by remember { mutableStateOf("") }
@@ -315,43 +319,36 @@ fun SecurityAndSyncScreen(
                         Text(if (state.isBusy) "R2同期実行中..." else "今すぐR2と双方向E2EE同期")
                     }
 
-                    // Active Members & 1-Tap Revocation (`X-Wing` Key Epoch Rotation)
                     if (sync.members.isNotEmpty()) {
+                        val (activeMembers, revokedMembers) = sync.members.partition { it.status == "active" }
                         Text(
-                            text = "参加メンバー端末 (${sync.members.size})",
+                            text = "有効な同期メンバー端末 (${activeMembers.size})",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = cap.textSecondary,
                             modifier = Modifier.padding(top = 6.dp),
                         )
-                        sync.members.forEach { m ->
-                            val isSelf = m.deviceId == sync.localDeviceId
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(cap.bgElevated)
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
+                        activeMembers.forEach { member ->
+                            SyncMemberRow(member, member.deviceId == sync.localDeviceId, onRevokeMember)
+                        }
+                        if (revokedMembers.isNotEmpty()) {
+                            TextButton(
+                                onClick = { showRevokedMembers = !showRevokedMembers },
+                                modifier = Modifier.semantics {
+                                    stateDescription = if (showRevokedMembers) "展開中" else "折りたたみ中"
+                                },
                             ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        text = "${if (m.platform == "windows") "💻" else "📱"} ${m.displayName} ${if (isSelf) "(この端末)" else ""}",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = cap.textPrimary,
-                                    )
-                                    Text(
-                                        text = "ord=${m.writerOrd} • status=${m.status} • id=${m.deviceId.take(12)}…",
-                                        fontSize = 10.sp,
-                                        color = cap.textMuted,
-                                    )
-                                }
-                                if (!isSelf && m.status == "active") {
-                                    TextButton(onClick = { onRevokeMember(m.deviceId) }) {
-                                        Text("失効+鍵更新", color = cap.dangerRed, fontSize = 11.sp)
-                                    }
+                                Icon(
+                                    imageVector = if (showRevokedMembers) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("失効済みの端末 (${revokedMembers.size})", fontSize = 12.sp)
+                            }
+                            if (showRevokedMembers) {
+                                revokedMembers.forEach { member ->
+                                    SyncMemberRow(member, member.deviceId == sync.localDeviceId, onRevokeMember)
                                 }
                             }
                         }
@@ -737,6 +734,42 @@ fun SecurityAndSyncScreen(
                 showManualInviteInput = true
             },
         )
+    }
+}
+
+@Composable
+private fun SyncMemberRow(member: MemberPublicUi, isSelf: Boolean, onRevokeMember: (String) -> Unit) {
+    val cap = LocalCapacitiesColors.current
+    val active = member.status == "active"
+    val deviceIcon = if (member.platform == "windows") "💻" else "📱"
+    val deviceName = if (isSelf) "${member.displayName} (この端末)" else member.displayName
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(cap.bgElevated)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = "$deviceIcon $deviceName",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (active) cap.textPrimary else cap.textSecondary,
+            )
+            Text(
+                text = "ord=${member.writerOrd} • status=${member.status} • id=${member.deviceId.take(12)}…",
+                fontSize = 10.sp,
+                color = cap.textMuted,
+            )
+        }
+        if (!isSelf && active) {
+            TextButton(onClick = { onRevokeMember(member.deviceId) }) {
+                Text("失効+鍵更新", color = cap.dangerRed, fontSize = 11.sp)
+            }
+        }
     }
 }
 
