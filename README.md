@@ -167,10 +167,10 @@ pnpm tauri:build
 
 #### GitHub Actions でビルド
 
-GitHub の **Actions → Build Android APK → Run workflow** で対象ブランチと **APK build type** を選んで実行します。このワークフローは手動でのみ起動します。ビルド成功後、実行結果の **Artifacts** から ARM64 用 APK を取得できます。
+GitHub の **Actions → Build Android APK → Run workflow** で対象ブランチと **APK build type** を選んで実行します。このワークフローは手動でのみ起動します。
 
-- **`debug`** は `gapacities-android-debug` にデバッグ署名済みの `app-debug.apk` を格納します。
-- **`release`** は `gapacities-android-release-<バージョン名>` に配布用の鍵で署名済みの `app-release.apk` を格納します。ダウンロードした ZIP を展開し、APK を端末で開いてインストールできます。既存のデバッグ版には署名が異なるため上書きできません。
+- **`debug`** は実行結果の **Artifacts → gapacities-android-debug** にデバッグ署名済みの `app-debug.apk` を格納します。
+- **`release`** は GitHub の **Releases** に `android-v<バージョン名>` タグで公開します。**Assets** の `gapacities-android-v<バージョン名>.apk` は配布用の鍵で署名済みです。ダウンロードした APK を端末で開いてインストールできます。既存のデバッグ版には署名が異なるため上書きできません。 [リリース一覧](https://github.com/haitodo/Gapacities/releases)
 
 リリース APK のバージョン名は `3.0.<ワークフローの実行番号>`、内部バージョン番号（`versionCode`）は実行番号に 1 を足した値です。実行番号はデバッグビルドでも進み、同じ実行を再実行すると同じ番号を使います。
 

@@ -19,6 +19,8 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      release_version: ${{ steps.release.outputs.version_name }}
 
     steps:
       - uses: actions/checkout@v6
@@ -100,3 +102,55 @@ jobs:
           name: gapacities-android-release-${{ steps.release.outputs.version_name }}
           path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
+
+  publish:
+    if: inputs.build_type == 'release'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: gapacities-android-release-${{ needs.build.outputs.release_version }}
+          path: release
+
+      - name: Publish the signed APK to GitHub Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION_NAME: ${{ needs.build.outputs.release_version }}
+        run: |
+          tag="android-v$VERSION_NAME"
+          asset="gapacities-android-v$VERSION_NAME.apk"
+          mv -- release/app-release.apk "release/$asset"
+
+          tagged_commit=$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha 2>/dev/null) || tagged_commit=''
+          if [[ -n "$tagged_commit" && "$tagged_commit" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag $tag already points to a different commit."
+            exit 1
+          fi
+
+          if existing=$(gh release view "$tag" --json assets,isDraft,targetCommitish,url 2>/dev/null); then
+            release_commit=${tagged_commit:-$(jq -r '.targetCommitish' <<< "$existing")}
+            if [[ "$release_commit" != "$GITHUB_SHA" ]]; then
+              echo "::error::Release $tag already targets a different commit."
+              exit 1
+            fi
+
+            if jq -e '.isDraft' <<< "$existing" >/dev/null; then
+              if ! jq -e --arg asset "$asset" '.assets | any(.name == $asset and .size > 0)' <<< "$existing" >/dev/null; then
+                gh release upload "$tag" "release/$asset" --clobber
+              fi
+              gh release edit "$tag" --draft=false
+            else
+              jq -e --arg asset "$asset" 'select(.assets | any(.name == $asset and .size > 0)) | .url' <<< "$existing"
+            fi
+          else
+            gh release create "$tag" "release/$asset" \
+              --target "$GITHUB_SHA" \
+              --title "Gapacities Android $VERSION_NAME" \
+              --notes 'Android 12 以降の ARM64 端末向けの署名済み APK です。'
+          fi
