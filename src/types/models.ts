@@ -740,6 +740,7 @@ export interface PairingJoinPrepared {
   request: PairingJoinRequest;
   sasCode: string;
   relaySubmitted: boolean;
+  relayError?: string | null;
   workerEndpoint: string;
 }
 

@@ -81,6 +81,7 @@ data class StudioUiState(
     val latestJoinRequestJson: String? = null,
     val pendingJoinSasCode: String? = null,
     val pendingJoinRelaySubmitted: Boolean? = null,
+    val pendingJoinRelayError: String? = null,
     val pendingJoinPskB64: String? = null,
     val pendingJoinEndpoint: String? = null,
     val vaultHealth: VaultHealthUi? = null,
@@ -1479,6 +1480,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                         lastSyncReport = rep,
                                         pendingJoinSasCode = null,
                                         pendingJoinRelaySubmitted = null,
+                                        pendingJoinRelayError = null,
                                         pendingJoinPskB64 = null,
                                         pendingJoinEndpoint = null,
                                         latestJoinRequestJson = null,
@@ -1668,6 +1670,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         val reqObj = prep.optJSONObject("request") ?: prep
                         val sas = prep.optString("sasCode")
                         val relaySubmitted = prep.optBoolean("relaySubmitted", false)
+                        val relayError = prep.optString("relayError").takeIf { it.isNotBlank() }
                         val sync = GapacitiesParsers.parseSyncStatus(
                             GapacitiesNative.rpcObject("getSyncStatus")
                         )
@@ -1677,11 +1680,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 latestJoinRequestJson = reqObj.toString(2),
                                 pendingJoinSasCode = sas.ifBlank { sync.pendingJoinSas },
                                 pendingJoinRelaySubmitted = relaySubmitted,
+                                pendingJoinRelayError = relayError,
                                 pendingJoinEndpoint = prep.optString("workerEndpoint"),
                                 bannerMessage = if (relaySubmitted) {
                                     "参加要求を送信しました。Windows 側で6桁コード $sas を確認して「承認」を押すと自動で同期されます。"
                                 } else {
-                                    "招待コードを読み取りましたが、サーバー送信に失敗しました。通信環境またはQR有効期限を確認して再スキャンしてください。"
+                                    "参加リクエスト送信エラー: ${relayError ?: "通信環境またはQR有効期限を確認して再スキャンしてください。"}"
                                 },
                             )
                         }
@@ -1722,6 +1726,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 lastSyncReport = rep,
                                 pendingJoinSasCode = null,
                                 pendingJoinRelaySubmitted = null,
+                                pendingJoinRelayError = null,
                                 pendingJoinPskB64 = null,
                                 pendingJoinEndpoint = null,
                                 latestJoinRequestJson = null,
@@ -1732,6 +1737,39 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
             } catch (t: Throwable) {
                 _uiState.update { it.copy(bannerMessage = "ペアリング完了エラー: ${t.message}") }
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+            }
+        }
+    }
+
+    fun cancelPendingJoin() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            try {
+                pairingPollJob?.cancel()
+                withContext(Dispatchers.IO) {
+                    app.runtimeMutex.withLock {
+                        GapacitiesNative.rpcObject("cancelPairingJoin")
+                        val sync = GapacitiesParsers.parseSyncStatus(
+                            GapacitiesNative.rpcObject("getSyncStatus")
+                        )
+                        _uiState.update {
+                            it.copy(
+                                syncStatus = sync,
+                                pendingJoinSasCode = null,
+                                pendingJoinRelaySubmitted = null,
+                                pendingJoinRelayError = null,
+                                pendingJoinPskB64 = null,
+                                pendingJoinEndpoint = null,
+                                latestJoinRequestJson = null,
+                                bannerMessage = "ペアリング参加待ちをキャンセルしました。新しいQRコードをスキャンできます。",
+                            )
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                _uiState.update { it.copy(bannerMessage = "キャンセル失敗: ${t.message}") }
             } finally {
                 _uiState.update { it.copy(isBusy = false) }
             }

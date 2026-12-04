@@ -586,12 +586,15 @@ static SHARED_SYNC_HTTP: LazyLock<Result<SharedHttpRuntime, String>> = LazyLock:
         .thread_name("gap-r2-sync-http")
         .build()
         .map_err(|e| format!("Failed to initialize shared sync HTTP runtime: {e}"))?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .tcp_keepalive(Duration::from_secs(30))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .redirect(reqwest::redirect::Policy::none())
+    let builder = crate::configure_platform_tls(
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .redirect(reqwest::redirect::Policy::none()),
+    )?;
+    let client = builder
         .build()
         .map_err(|e| format!("HTTP client build failed: {e}"))?;
     Ok(SharedHttpRuntime { rt, client })
@@ -1241,10 +1244,25 @@ impl SyncTransport for WorkerHttpTransport {
                     &[("Content-Type", "application/json")],
                 )
                 .await?;
-            if resp.status().is_success() || resp.status().as_u16() == 409 {
+            let status = resp.status();
+            if status.is_success() || status.as_u16() == 409 {
                 Ok(true)
             } else {
-                Ok(false)
+                let code = status.as_u16();
+                let detail = resp.text().await.unwrap_or_default();
+                if code == 404 || code == 410 {
+                    Err(AppError::Validation(
+                        "招待QRコードが無効または有効期限切れです。Windows側でQRコードを再発行してください。".into(),
+                    ))
+                } else if code == 401 {
+                    Err(AppError::Network(format!(
+                        "認証エラー (HTTP 401): 端末の時刻設定を確認してください ({detail})"
+                    )))
+                } else {
+                    Err(AppError::Network(format!(
+                        "参加リクエスト送信が HTTP {code} で拒否されました ({detail})"
+                    )))
+                }
             }
         })
     }
@@ -1414,6 +1432,8 @@ pub struct PairingJoinPrepared {
     pub request: PairingJoinRequest,
     pub sas_code: String,
     pub relay_submitted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_error: Option<String>,
     pub worker_endpoint: String,
 }
 
@@ -2913,6 +2933,7 @@ pub fn prepare_and_submit_joining_device(
     }
 
     let mut relay_submitted = false;
+    let mut relay_error: Option<String> = None;
     if let Some(ref inv_id) = invite.invite_id {
         let lk = load_local_device_keys(&rt.db()?.conn, &vmk)?;
         let signer = WorkerAuthSigner {
@@ -2920,23 +2941,51 @@ pub fn prepare_and_submit_joining_device(
             device_id: lk.device_id,
             sign_kp: lk.sign_kp,
         };
-        if let Some(tr) = transport_override {
-            relay_submitted = tr
-                .submit_pairing_join_request(inv_id, &req, Some(&signer))
-                .unwrap_or(false);
-        } else if let Ok(http_tr) = WorkerHttpTransport::new(&invite.worker_endpoint) {
-            relay_submitted = http_tr
-                .submit_pairing_join_request(inv_id, &req, Some(&signer))
-                .unwrap_or(false);
+        let submit_res = if let Some(tr) = transport_override {
+            tr.submit_pairing_join_request(inv_id, &req, Some(&signer))
+        } else {
+            WorkerHttpTransport::new(&invite.worker_endpoint)
+                .and_then(|http_tr| http_tr.submit_pairing_join_request(inv_id, &req, Some(&signer)))
+        };
+        match submit_res {
+            Ok(true) => {
+                relay_submitted = true;
+            }
+            Ok(false) => {
+                relay_error = Some("サーバーへの参加リクエスト送信が完了しませんでした。".into());
+            }
+            Err(err) => {
+                relay_error = Some(err.to_string());
+            }
         }
+    } else {
+        relay_error = Some("オフライン招待コードのため自動送信はスキップされました。".into());
     }
 
     Ok(PairingJoinPrepared {
         request: req,
         sas_code,
         relay_submitted,
+        relay_error,
         worker_endpoint: invite.worker_endpoint.trim().to_string(),
     })
+}
+
+/// Cancel an unapproved pending join session on a device that has not completed initial sync yet.
+/// Strictly refuses to alter `sync_vault_state` if the device is already initialized.
+pub fn cancel_pending_pairing_join(rt: &mut VaultRuntime) -> AppResult<()> {
+    let db = rt.db_mut()?;
+    let tx = db.conn.transaction()?;
+    tx.execute(
+        "DELETE FROM app_settings WHERE key = ?1",
+        params![KV_PENDING_JOIN],
+    )?;
+    tx.execute(
+        "DELETE FROM sync_vault_state WHERE id = 1 AND writer_ord = 0 AND last_verified_head_seq = 0",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Approve a `PairingJoinRequest` on an active admin device: verifies `psk_mac` + `ECDSA P-256` PoP,

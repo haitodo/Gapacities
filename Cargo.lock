@@ -1713,6 +1713,7 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "webpki-root-certs",
  "windows-sys 0.61.2",
  "x25519-dalek",
  "zeroize",

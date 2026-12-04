@@ -1463,6 +1463,7 @@ export const en = {
   "settings.sync.generateInviteBtn": "Create 10-Minute Pairing Invite",
   "settings.sync.copyInviteCodeBtn": "Copy Invite Code",
   "settings.sync.waitingJoinHint": "Waiting for the new device to submit its join request (auto-detecting every 2.5s)...",
+  "settings.sync.relayUnregisteredWarn": "Failed to register the automatic pairing relay slot on the Worker (check connectivity or redeploy the latest Worker, then regenerate the QR code).",
   "settings.sync.incomingJoinTitle": "Incoming Device Join Request Detected",
   "settings.sync.sasVerifyLabel": "6-Digit SAS Verification Code (confirm match on both screens)",
   "settings.sync.approveJoinBtn": "Confirm Code Match & Approve Device",

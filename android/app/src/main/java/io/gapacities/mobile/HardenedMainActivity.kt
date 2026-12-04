@@ -235,6 +235,7 @@ private fun GapacitiesStudioRoot(
                     onApprovePairingJoin = viewModel::approveIncomingPairingJoin,
                     onPrepareJoinFromInvite = viewModel::prepareJoiningFromInvite,
                     onCompleteJoin = viewModel::completeJoiningVault,
+                    onCancelPendingJoin = viewModel::cancelPendingJoin,
                     onRevokeMember = viewModel::revokeDeviceMember,
                     onRecoverFromShamir = viewModel::recoverVaultFromShamirShares,
                 )

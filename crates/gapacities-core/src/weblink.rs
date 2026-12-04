@@ -220,11 +220,14 @@ impl Resolve for SafePublicDnsResolver {
 
 fn shared_http_client() -> AppResult<&'static Client> {
     let res = SHARED_HTTP_CLIENT.get_or_init(|| {
-        Client::builder()
-            .redirect(Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .pool_idle_timeout(Duration::from_secs(30))
-            .dns_resolver(Arc::new(SafePublicDnsResolver))
+        let builder = crate::configure_platform_tls(
+            Client::builder()
+                .redirect(Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .pool_idle_timeout(Duration::from_secs(30))
+                .dns_resolver(Arc::new(SafePublicDnsResolver)),
+        )?;
+        builder
             .build()
             .map_err(|e| format!("HTTPクライアントの初期化に失敗しました: {e}"))
     });

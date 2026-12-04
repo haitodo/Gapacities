@@ -672,10 +672,17 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({
                   >
                     {inviteBundle.compactCode}
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--text-muted)", marginTop: 8 }}>
-                    <Loader2 size={12} className="spin" />
-                    <span>{t("settings.sync.waitingJoinHint")}</span>
-                  </div>
+                  {inviteBundle.relayRegistered ? (
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--text-muted)", marginTop: 8 }}>
+                      <Loader2 size={12} className="spin" />
+                      <span>{t("settings.sync.waitingJoinHint")}</span>
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--warning, #d97706)", marginTop: 8 }}>
+                      <AlertTriangle size={13} style={{ flexShrink: 0 }} />
+                      <span>{t("settings.sync.relayUnregisteredWarn")}</span>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

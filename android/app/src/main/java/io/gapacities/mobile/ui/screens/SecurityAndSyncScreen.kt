@@ -137,6 +137,7 @@ fun SecurityAndSyncScreen(
     onApprovePairingJoin: (String, String) -> Unit,
     onPrepareJoinFromInvite: (String, String) -> Unit,
     onCompleteJoin: () -> Unit,
+    onCancelPendingJoin: () -> Unit,
     onRevokeMember: (String) -> Unit,
     onRecoverFromShamir: (String, String, String, String, String) -> Unit,
 ) {
@@ -360,12 +361,14 @@ fun SecurityAndSyncScreen(
                         PendingJoinSasCard(
                             sasCode = sasToShow,
                             relaySubmitted = state.pendingJoinRelaySubmitted,
+                            relayError = state.pendingJoinRelayError,
                             isBusy = state.isBusy,
                             onCompleteJoin = onCompleteJoin,
                             onRescanQr = {
                                 syncSubTab = 1
                                 showQrScanner = true
                             },
+                            onCancelPendingJoin = onCancelPendingJoin,
                         )
                     } else {
                         Text(
@@ -628,9 +631,11 @@ fun SecurityAndSyncScreen(
                             PendingJoinSasCard(
                                 sasCode = sasToShow,
                                 relaySubmitted = state.pendingJoinRelaySubmitted,
+                                relayError = state.pendingJoinRelayError,
                                 isBusy = state.isBusy,
                                 onCompleteJoin = onCompleteJoin,
                                 onRescanQr = { showQrScanner = true },
+                                onCancelPendingJoin = onCancelPendingJoin,
                             )
                         }
 
@@ -739,9 +744,11 @@ fun SecurityAndSyncScreen(
 private fun PendingJoinSasCard(
     sasCode: String,
     relaySubmitted: Boolean?,
+    relayError: String?,
     isBusy: Boolean,
     onCompleteJoin: () -> Unit,
     onRescanQr: () -> Unit,
+    onCancelPendingJoin: () -> Unit,
 ) {
     val cap = LocalCapacitiesColors.current
     val failedRelay = relaySubmitted == false
@@ -769,19 +776,10 @@ private fun PendingJoinSasCard(
         )
         if (failedRelay) {
             Text(
-                text = "サーバーへの参加リクエスト送信に失敗しました。ネットワーク接続と Windows 側の QR 有効期限（10分）を確認し、もう一度スキャンしてください。",
+                text = relayError ?: "サーバーへの参加リクエスト送信に失敗しました。ネットワーク接続と Windows 側の QR 有効期限（10分）を確認し、もう一度スキャンしてください。",
                 fontSize = 11.sp,
                 color = cap.dangerRed,
             )
-            OutlinedButton(
-                onClick = onRescanQr,
-                enabled = !isBusy,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("QR コードを再スキャン")
-            }
         } else {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -804,6 +802,27 @@ private fun PendingJoinSasCard(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(if (isBusy) "承認状態を確認中..." else "今すぐ承認状態を確認・同期")
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = onRescanQr,
+                enabled = !isBusy,
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("再スキャン", fontSize = 11.5.sp)
+            }
+            TextButton(
+                onClick = onCancelPendingJoin,
+                enabled = !isBusy,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("キャンセル", color = cap.textMuted, fontSize = 11.5.sp)
             }
         }
     }

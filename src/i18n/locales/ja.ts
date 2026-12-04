@@ -1465,6 +1465,7 @@ export const ja: TranslationDict = {
   "settings.sync.generateInviteBtn": "10分間有効なペアリング招待を発行",
   "settings.sync.copyInviteCodeBtn": "招待コードをコピー",
   "settings.sync.waitingJoinHint": "相手端末からの参加リクエストを自動待機中（2.5秒ごとに自動検知）...",
+  "settings.sync.relayUnregisteredWarn": "Worker の自動ペアリング中継登録に失敗しました（接続状態または Worker のデプロイ版を確認のうえ再発行してください）。",
   "settings.sync.incomingJoinTitle": "新しい端末からの参加リクエストを受信しました",
   "settings.sync.sasVerifyLabel": "6桁 照合コード (SAS) — 相手端末の画面と一致することを確認",
   "settings.sync.approveJoinBtn": "コード一致を確認して承認（耐量子鍵を配送）",

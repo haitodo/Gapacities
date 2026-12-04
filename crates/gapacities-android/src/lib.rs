@@ -968,6 +968,10 @@ pub fn dispatch_rpc_on_runtime(
             )?;
             Ok(serde_json::to_value(rep)?)
         }
+        "cancelPairingJoin" => {
+            sync_engine::cancel_pending_pairing_join(rt)?;
+            Ok(json!({ "cancelled": true }))
+        }
         "revokeSyncMember" => {
             let target_id = req_str("targetDeviceId")?;
             let endpoint = sync_engine::get_sync_status(rt)?.worker_endpoint;
@@ -1189,5 +1193,40 @@ mod tests {
         let st_and = sync_engine::get_sync_status(&mut rt_and).unwrap();
         assert!(st_and.initialized);
         assert!(!st_and.has_pending_join);
+
+        // Calling cancelPairingJoin on an already-initialized vault MUST NOT wipe its sync state!
+        dispatch_rpc_on_runtime(&mut rt_and, "cancelPairingJoin", json!({})).unwrap();
+        let st_after_cancel = sync_engine::get_sync_status(&mut rt_and).unwrap();
+        assert!(st_after_cancel.initialized);
+
+        // And on a fresh device with a pending join, cancelPairingJoin clears hasPendingJoin cleanly!
+        let dir_and2 = std::env::temp_dir().join(format!(
+            "gap_and_cancel_test_{}",
+            gapacities_core::db::new_id()
+        ));
+        std::fs::create_dir_all(&dir_and2).unwrap();
+        let mut rt_and2 =
+            VaultRuntime::open_or_create_hardware(&dir_and2, &[0x33u8; 32], "hw_and2".into(), true)
+                .unwrap();
+        let inv2 = sync_engine::create_and_publish_pairing_invite(
+            &mut rt_win,
+            Some(&*transport as &dyn SyncTransport),
+        )
+        .unwrap();
+        let prep2 = sync_engine::prepare_and_submit_joining_device(
+            &mut rt_and2,
+            Some(&*transport as &dyn SyncTransport),
+            &inv2.compact_code,
+            "Pixel Cancel Test",
+            "android",
+        )
+        .unwrap();
+        assert!(prep2.relay_submitted);
+        assert!(sync_engine::get_sync_status(&mut rt_and2).unwrap().has_pending_join);
+        dispatch_rpc_on_runtime(&mut rt_and2, "cancelPairingJoin", json!({})).unwrap();
+        let st2 = sync_engine::get_sync_status(&mut rt_and2).unwrap();
+        assert!(!st2.initialized);
+        assert!(!st2.has_pending_join);
+        assert!(st2.pending_join_sas.is_none());
     }
 }
