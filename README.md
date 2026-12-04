@@ -11,7 +11,7 @@
 ### 1. アプリをインストールする
 
 - **Windows 10 / 11（x64）** — `Gapacities_<version>_x64-setup.exe` または `Gapacities_<version>_x64_en-US.msi` を実行します。インストーラーを作る場合は、[Windows のビルド手順](#windows-のビルド)を参照してください。
-- **Android 12 以降（ARM64）** — `app-debug.apk` をスマートフォンの `Download` フォルダーにコピーし、ファイルアプリで開きます。求められたら **この提供元のアプリを許可** をオンにしてインストールします。この APK はデバッグ署名版です。 [Android APK のビルド](#android-apk-のビルド) · [Android のインストール手順](https://support.google.com/pixelphone/answer/7391672)
+- **Android 12 以降（ARM64）** — `app-release.apk` をスマートフォンの `Download` フォルダーにコピーし、ファイルアプリで開きます。求められたら **この提供元のアプリを許可** をオンにしてインストールします。 [Android APK のビルド](#android-apk-のビルド) · [Android のインストール手順](https://support.google.com/pixelphone/answer/7391672)
 
 ### 2. Cloudflare で R2 バケットを作成する
 
@@ -170,9 +170,11 @@ pnpm tauri:build
 GitHub の **Actions → Build Android APK → Run workflow** で対象ブランチと **APK build type** を選んで実行します。このワークフローは手動でのみ起動します。ビルド成功後、実行結果の **Artifacts** から ARM64 用 APK を取得できます。
 
 - **`debug`** は `gapacities-android-debug` にデバッグ署名済みの `app-debug.apk` を格納します。
-- **`release`** は `gapacities-android-release-<バージョン名>` に署名前の `app-release-unsigned.apk` を格納します。端末へのインストールには配布用の鍵での署名が必要です。
+- **`release`** は `gapacities-android-release-<バージョン名>` に配布用の鍵で署名済みの `app-release.apk` を格納します。ダウンロードした ZIP を展開し、APK を端末で開いてインストールできます。既存のデバッグ版には署名が異なるため上書きできません。
 
 リリース APK のバージョン名は `3.0.<ワークフローの実行番号>`、内部バージョン番号（`versionCode`）は実行番号に 1 を足した値です。実行番号はデバッグビルドでも進み、同じ実行を再実行すると同じ番号を使います。
+
+配布用の鍵は GitHub Actions のシークレットで管理します。`ANDROID_RELEASE_KEYSTORE_BASE64` はエイリアス `gapacities-release` を含む PKCS#12 キーストアの Base64 表現、`ANDROID_RELEASE_KEYSTORE_PASSWORD` はキーストアと鍵に共通のパスワードです。リリース版を上書き更新できるよう、同じ鍵を使い続けます。
 
 #### Windows でビルド
 

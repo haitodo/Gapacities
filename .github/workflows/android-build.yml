@@ -61,6 +61,30 @@ jobs:
           version_name="$(jq -er '.elements[0].versionName' app/build/outputs/apk/release/output-metadata.json)"
           echo "version_name=$version_name" >> "$GITHUB_OUTPUT"
 
+      - name: Sign and verify the release APK
+        if: inputs.build_type == 'release'
+        shell: bash
+        working-directory: android
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+        run: |
+          if [[ -z "$ANDROID_RELEASE_KEYSTORE_BASE64" || -z "$ANDROID_RELEASE_KEYSTORE_PASSWORD" ]]; then
+            echo '::error::Set the Android release signing secrets before running a release build.'
+            exit 1
+          fi
+
+          keystore="$(mktemp "$RUNNER_TEMP/gapacities-release.XXXXXX")"
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$ANDROID_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+
+          apksigner="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          apk_dir=app/build/outputs/apk/release
+          "$apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias gapacities-release \
+            --ks-pass env:ANDROID_RELEASE_KEYSTORE_PASSWORD --key-pass env:ANDROID_RELEASE_KEYSTORE_PASSWORD \
+            --out "$apk_dir/app-release.apk" "$apk_dir/app-release-unsigned.apk"
+          "$apksigner" verify --verbose --print-certs "$apk_dir/app-release.apk"
+
       - name: Upload the debug APK
         if: inputs.build_type == 'debug'
         uses: actions/upload-artifact@v6
@@ -74,5 +98,5 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: gapacities-android-release-${{ steps.release.outputs.version_name }}
-          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
