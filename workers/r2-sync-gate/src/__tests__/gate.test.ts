@@ -3,6 +3,7 @@ import worker, {
   buildCanonicalPopMessage,
   type Env,
   type MemberPublicRecord,
+  normalizeEtagForCompare,
   type R2BucketLite,
   type R2Conditional,
   type R2GetOptionsLite,
@@ -865,5 +866,141 @@ describe("Stateless Cloudflare Worker R2 Sync Gate (v3)", () => {
     expect(bundle.truncated).toBe(false);
     expect(bundle.commitsB64).toHaveLength(1);
     expect(bundle.packsB64[packId]).toBe(bytesToBase64Url(packCipher));
+  });
+
+  it("accepts Cloudflare-weakened W/ ETag in If-Match while rejecting mismatched or wildcard ETags", async () => {
+    expect(normalizeEtagForCompare('W/"abc123"')).toBe("abc123");
+    expect(normalizeEtagForCompare('w/"abc123"')).toBe("abc123");
+    expect(normalizeEtagForCompare('"abc123"')).toBe("abc123");
+    expect(normalizeEtagForCompare("abc123")).toBe("abc123");
+    expect(normalizeEtagForCompare('""')).toBeNull();
+    expect(normalizeEtagForCompare(null)).toBeNull();
+
+    const root = await generateTestP256Identity();
+    const winDev = await generateTestP256Identity();
+    const winMember: MemberPublicRecord = {
+      deviceId: "dev_win_etag_01",
+      displayName: "Windows ETag Test",
+      platform: "windows",
+      writerOrd: 1,
+      signPubkeyB64: winDev.publicKeyB64,
+      adminPubkeyB64: winDev.publicKeyB64,
+      kemPubkeyB64: "kem_win",
+      status: "active",
+      addedAtSeq: 1,
+      revokedAtSeq: null,
+    };
+
+    const head1 = await signHead(
+      {
+        syncVaultIdHex: vaultIdHex,
+        rootTrustPubkeyB64: root.publicKeyB64,
+        headSeq: 1,
+        headCommitHashHex: "aa".repeat(32),
+        keyEpoch: 1,
+        recoveryEpoch: 1,
+        minCheckpointSeq: 1,
+        activeMembers: [winMember],
+        updatedAt: "2026-12-04T00:00:00Z",
+        signerDeviceId: winMember.deviceId,
+      },
+      winDev,
+    );
+    const put1 = await worker.fetch(
+      await buildSignedRequest(
+        `https://sync.example.com/v1/vault/${vaultIdHex}/head`,
+        "PUT",
+        vaultIdHex,
+        winMember.deviceId,
+        winDev,
+        new TextEncoder().encode(JSON.stringify(head1)),
+        { "If-None-Match": "*" },
+      ),
+      env,
+    );
+    expect(put1.status).toBe(200);
+    const strongEtag1 = put1.headers.get("ETag")!;
+    expect(put1.headers.get("X-Gap-Head-Etag")).toBe(strongEtag1);
+    expect(put1.headers.get("Cache-Control")).toContain("no-transform");
+
+    // GET /head also returns both ETag and X-Gap-Head-Etag plus Cache-Control: no-transform
+    const getHead = await worker.fetch(
+      await buildSignedRequest(
+        `https://sync.example.com/v1/vault/${vaultIdHex}/head`,
+        "GET",
+        vaultIdHex,
+        winMember.deviceId,
+        winDev,
+      ),
+      env,
+    );
+    expect(getHead.status).toBe(200);
+    expect(getHead.headers.get("ETag")).toBe(strongEtag1);
+    expect(getHead.headers.get("X-Gap-Head-Etag")).toBe(strongEtag1);
+    expect(getHead.headers.get("Cache-Control")).toContain("no-transform");
+
+    const head2 = await signHead(
+      {
+        syncVaultIdHex: vaultIdHex,
+        rootTrustPubkeyB64: root.publicKeyB64,
+        headSeq: 2,
+        headCommitHashHex: "bb".repeat(32),
+        keyEpoch: 1,
+        recoveryEpoch: 1,
+        minCheckpointSeq: 1,
+        activeMembers: [winMember],
+        updatedAt: "2026-12-04T00:01:00Z",
+        signerDeviceId: winMember.deviceId,
+      },
+      winDev,
+    );
+    const head2Bytes = new TextEncoder().encode(JSON.stringify(head2));
+
+    // Mismatched weak ETag MUST still return 412 with X-Gap-Head-Etag
+    const badWeak = await worker.fetch(
+      await buildSignedRequest(
+        `https://sync.example.com/v1/vault/${vaultIdHex}/head`,
+        "PUT",
+        vaultIdHex,
+        winMember.deviceId,
+        winDev,
+        head2Bytes,
+        { "If-Match": 'W/"wrong-etag"' },
+      ),
+      env,
+    );
+    expect(badWeak.status).toBe(412);
+    expect(badWeak.headers.get("X-Gap-Head-Etag")).toBe(strongEtag1);
+
+    // Wildcard If-Match MUST NOT bypass CAS
+    const wildcard = await worker.fetch(
+      await buildSignedRequest(
+        `https://sync.example.com/v1/vault/${vaultIdHex}/head`,
+        "PUT",
+        vaultIdHex,
+        winMember.deviceId,
+        winDev,
+        head2Bytes,
+        { "If-Match": "*" },
+      ),
+      env,
+    );
+    expect(wildcard.status).toBe(412);
+
+    // Weakened matching ETag (`W/"<etag>"`, matching Cloudflare compressed GET /head) SUCCEEDS!
+    const weakMatch = await worker.fetch(
+      await buildSignedRequest(
+        `https://sync.example.com/v1/vault/${vaultIdHex}/head`,
+        "PUT",
+        vaultIdHex,
+        winMember.deviceId,
+        winDev,
+        head2Bytes,
+        { "If-Match": `W/${strongEtag1}` },
+      ),
+      env,
+    );
+    expect(weakMatch.status).toBe(200);
+    expect(weakMatch.headers.get("X-Gap-Head-Etag")).toBe(weakMatch.headers.get("ETag"));
   });
 });

@@ -132,6 +132,47 @@ where
     .map_err(|e| AppError::Io(format!("Background worker failed: {e}")))?
 }
 
+/// Like `run_blocking`, but acquires `SYNC_FLIGHT_LOCK` BEFORE locking `AppState.inner` (same lock
+/// order as `sync_now_shared`) so administrative head CAS commands (`approve_sync_pairing_join`,
+/// `revoke_sync_member`, etc.) cannot race with the background auto-sync loop on this device.
+async fn run_blocking_sync_flight<T, F>(state: &State<'_, AppState>, f: F) -> AppResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut VaultRuntime) -> AppResult<T> + Send + 'static,
+{
+    let arc = Arc::clone(&state.inner);
+    let pool = Arc::clone(&state.read_pool);
+    let san = Arc::clone(&state.sanitizer_pool);
+    let tickets = Arc::clone(&state.drop_tickets);
+    let exports = Arc::clone(&state.pending_exports);
+    let enrich_jobs = Arc::clone(&state.weblink_enrich_jobs);
+    let gate = Arc::clone(&state.init_gate);
+    tauri::async_runtime::spawn_blocking(move || {
+        wait_for_runtime_init(&gate)?;
+        let _flight = crate::sync_engine::acquire_sync_flight_lock()?;
+        let mut guard = arc
+            .lock()
+            .map_err(|_| AppError::Database("State lock poisoned".into()))?;
+        let rt = guard
+            .as_mut()
+            .ok_or_else(|| AppError::Database("Vault runtime unavailable".into()))?;
+        let was_locked = rt.crypto.is_locked();
+        let res = f(rt);
+        if !was_locked && rt.crypto.is_locked() {
+            if let Ok(mut rp) = pool.lock() {
+                rp.clear();
+            }
+            san.kill_all();
+            tickets.clear();
+            exports.clear();
+            enrich_jobs.cancel_all();
+        }
+        res
+    })
+    .await
+    .map_err(|e| AppError::Io(format!("Background worker failed: {e}")))?
+}
+
 /// Execute a read-only database query on a pooled WAL read-only connection without holding `AppState.inner`!
 async fn run_read_query<T, F>(state: &State<'_, AppState>, f: F) -> AppResult<T>
 where
@@ -3091,7 +3132,7 @@ pub async fn approve_sync_pairing_join(
     request: crate::sync_engine::PairingJoinRequest,
     pairing_psk_b64: Option<String>,
 ) -> AppResult<u64> {
-    let seq = run_blocking(&state, move |rt| {
+    let seq = run_blocking_sync_flight(&state, move |rt| {
         let endpoint = crate::sync_engine::get_sync_status(rt)?.worker_endpoint;
         let transport = crate::sync_engine::WorkerHttpTransport::new(&endpoint)?;
         crate::sync_engine::approve_pending_pairing_join(
@@ -3140,7 +3181,7 @@ pub async fn complete_sync_pairing_join(
     worker_endpoint: Option<String>,
 ) -> AppResult<crate::sync_engine::SyncCycleReport> {
     let pool = Arc::clone(&state.read_pool);
-    let rep = run_blocking(&state, move |rt| {
+    let rep = run_blocking_sync_flight(&state, move |rt| {
         let rep = crate::sync_engine::complete_pending_joining_device(
             rt,
             None,
@@ -3172,7 +3213,7 @@ pub async fn revoke_sync_member(
     state: State<'_, AppState>,
     target_device_id: String,
 ) -> AppResult<u64> {
-    let ep = run_blocking(&state, move |rt| {
+    let ep = run_blocking_sync_flight(&state, move |rt| {
         let endpoint = crate::sync_engine::get_sync_status(rt)?.worker_endpoint;
         let transport = crate::sync_engine::WorkerHttpTransport::new(&endpoint)?;
         crate::sync_engine::revoke_member_and_rotate_epoch(rt, &transport, &target_device_id)
@@ -3196,7 +3237,7 @@ pub async fn recover_sync_from_shamir(
     worker_endpoint: String,
 ) -> AppResult<crate::sync_engine::SyncCycleReport> {
     let pool = Arc::clone(&state.read_pool);
-    let rep = run_blocking(&state, move |rt| {
+    let rep = run_blocking_sync_flight(&state, move |rt| {
         let transport = crate::sync_engine::WorkerHttpTransport::new(&worker_endpoint)?;
         let rep = crate::sync_engine::recover_vault_from_shamir_shares(
             rt,

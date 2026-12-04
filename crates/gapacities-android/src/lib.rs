@@ -480,7 +480,25 @@ pub extern "system" fn Java_io_gapacities_mobile_bridge_GapacitiesNative_nativeI
         };
         let res = match dispatch_nonblocking_android_rpc(&m, &params) {
             Some(r) => r,
-            None => with_runtime(|rt| dispatch_rpc_on_runtime(rt, &m, params)),
+            None => {
+                // Serialize administrative head CAS RPCs behind `SYNC_FLIGHT_LOCK` BEFORE locking
+                // `ANDROID_RUNTIME` (matching `sync_now_shared` lock order).
+                let _flight_opt = if matches!(
+                    m.as_str(),
+                    "approvePairingJoin"
+                        | "completePairingJoin"
+                        | "revokeSyncMember"
+                        | "recoverSyncFromShamir"
+                ) {
+                    match sync_engine::acquire_sync_flight_lock() {
+                        Ok(g) => Some(g),
+                        Err(e) => return encode_rpc_result::<Value>(Err(e)),
+                    }
+                } else {
+                    None
+                };
+                with_runtime(|rt| dispatch_rpc_on_runtime(rt, &m, params))
+            }
         };
         encode_rpc_result(res)
     }))

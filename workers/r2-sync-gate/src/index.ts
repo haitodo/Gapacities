@@ -149,11 +149,30 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const SAFE_OBJ_KEY_RE = /^(commits\/[0-9a-f]{64}|packs\/[0-9a-f]{32}|blobs\/[0-9a-f]{32}|invites\/[0-9a-f]{32})$/;
 
 const SECURITY_HEADERS: Record<string, string> = {
-  "Cache-Control": "no-store, no-cache, must-revalidate",
+  "Cache-Control": "no-store, no-cache, must-revalidate, no-transform",
   "X-Content-Type-Options": "nosniff",
   "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
   "Referrer-Policy": "no-referrer",
 };
+
+/**
+ * Normalize HTTP ETag strings for CAS comparison (`"abc"`, `W/"abc"`, or `abc` -> `abc`).
+ * Cloudflare's automatic edge compression can weaken strong ETags (`"abc"` -> `W/"abc"`)
+ * on compressible JSON responses; normalizing prevents spurious 412 conflicts while still
+ * enforcing exact opaque tag equality and atomic R2 `onlyIf.etagMatches`.
+ */
+export function normalizeEtagForCompare(etag: string | null): string | null {
+  if (!etag) return null;
+  let s = etag.trim();
+  if (!s) return null;
+  if (s.startsWith("W/") || s.startsWith("w/")) {
+    s = s.slice(2).trim();
+  }
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    s = s.slice(1, -1);
+  }
+  return s.length > 0 ? s : null;
+}
 
 // Isolate-scoped replay nonce cache (`<vault_id>:<device_id>:<nonce>` -> expiry epoch seconds)
 const seenNonces = new Map<string, number>();
@@ -591,6 +610,7 @@ export default {
             ...SECURITY_HEADERS,
             "Content-Type": "application/json",
             ETag: existingHeadWrap.etag,
+            "X-Gap-Head-Etag": existingHeadWrap.etag,
           },
         });
       }
@@ -643,7 +663,9 @@ export default {
               status: 412,
               headers: {
                 ...SECURITY_HEADERS,
-                ...(latest ? { ETag: latest.etag } : {}),
+                ...(latest
+                  ? { ETag: latest.etag, "X-Gap-Head-Etag": latest.etag }
+                  : {}),
               },
             });
           }
@@ -653,6 +675,7 @@ export default {
               ...SECURITY_HEADERS,
               "Content-Type": "application/json",
               ETag: putRes.httpEtag,
+              "X-Gap-Head-Etag": putRes.httpEtag,
             },
           });
         }
@@ -670,13 +693,16 @@ export default {
         );
         if (authErr) return authErr;
 
-        if (!ifMatch || ifMatch !== existingHeadWrap.etag) {
+        const normalizedIfMatch = normalizeEtagForCompare(ifMatch);
+        const expectedEtag = normalizeEtagForCompare(existingHeadWrap.etag) ?? existingHeadWrap.r2Etag;
+        if (!normalizedIfMatch || normalizedIfMatch !== expectedEtag) {
           return new Response(toExactArrayBuffer(existingHeadWrap.rawBytes), {
             status: 412,
             headers: {
               ...SECURITY_HEADERS,
               "Content-Type": "application/json",
               ETag: existingHeadWrap.etag,
+              "X-Gap-Head-Etag": existingHeadWrap.etag,
             },
           });
         }
@@ -702,6 +728,7 @@ export default {
         });
         if (!putRes) {
           const latest = await loadExistingHead(env.VAULT_BUCKET, vaultIdHex);
+          const latestEtag = latest ? latest.etag : existingHeadWrap.etag;
           return new Response(
             toExactArrayBuffer(latest ? latest.rawBytes : existingHeadWrap.rawBytes),
             {
@@ -709,7 +736,8 @@ export default {
               headers: {
                 ...SECURITY_HEADERS,
                 "Content-Type": "application/json",
-                ETag: latest ? latest.etag : existingHeadWrap.etag,
+                ETag: latestEtag,
+                "X-Gap-Head-Etag": latestEtag,
               },
             },
           );
@@ -720,6 +748,7 @@ export default {
             ...SECURITY_HEADERS,
             "Content-Type": "application/json",
             ETag: putRes.httpEtag,
+            "X-Gap-Head-Etag": putRes.httpEtag,
           },
         });
       }
@@ -771,6 +800,7 @@ export default {
               ...SECURITY_HEADERS,
               "Content-Type": "application/json",
               ETag: existingHeadWrap.etag,
+              "X-Gap-Head-Etag": existingHeadWrap.etag,
             },
           },
         );
@@ -858,6 +888,7 @@ export default {
             ...SECURITY_HEADERS,
             "Content-Type": "application/json",
             ETag: existingHeadWrap.etag,
+            "X-Gap-Head-Etag": existingHeadWrap.etag,
           },
         },
       );

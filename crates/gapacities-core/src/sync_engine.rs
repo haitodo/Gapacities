@@ -68,6 +68,57 @@ const KV_BOOTSTRAP_TOKEN: &str = "sync.bootstrap_token";
 /// cleanly WITHOUT holding `VaultRuntime` across network transfers!
 static SYNC_FLIGHT_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
+/// Acquire the process-wide sync flight lock BEFORE locking `Mutex<Option<VaultRuntime>>`
+/// so administrative head CAS operations (`approve_pairing_join`, `revoke_member_and_rotate_epoch`,
+/// etc.) serialize cleanly with background `sync_now_shared` pushes without any AB/BA deadlock.
+pub fn acquire_sync_flight_lock() -> AppResult<std::sync::MutexGuard<'static, ()>> {
+    SYNC_FLIGHT_LOCK
+        .lock()
+        .map_err(|_| AppError::Io("Sync flight lock poisoned".into()))
+}
+
+/// Normalize an HTTP `ETag` header value into strong double-quoted format (`"<opaque>"`).
+///
+/// Edge proxies such as Cloudflare automatically compress `application/json` responses when
+/// `Accept-Encoding: gzip, br, deflate` is sent, weakening strong R2 ETags (`"abc123"`) into
+/// weak ETags (`W/"abc123"`). Sending `If-Match: W/"abc123"` back to a Worker that compares
+/// `ifMatch !== existingHeadWrap.etag` causes deterministic HTTP 412 conflicts even with zero
+/// concurrent writers.
+fn normalize_strong_etag(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.is_empty() || s == "*" {
+        return s.to_string();
+    }
+    if let Some(rest) = s.strip_prefix("W/").or_else(|| s.strip_prefix("w/")) {
+        s = rest.trim();
+    }
+    if s.is_empty() || s == "*" {
+        return s.to_string();
+    }
+    let inner = s
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(s);
+    if inner.is_empty() {
+        String::new()
+    } else {
+        format!("\"{inner}\"")
+    }
+}
+
+fn extract_head_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let raw = headers
+        .get("x-gap-head-etag")
+        .or_else(|| headers.get("etag"))
+        .and_then(|v| v.to_str().ok())?;
+    let norm = normalize_strong_etag(raw);
+    if norm.is_empty() {
+        None
+    } else {
+        Some(norm)
+    }
+}
+
 // ---------- Attachment Hydration Policy ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1017,8 +1068,16 @@ impl SyncTransport for WorkerHttpTransport {
         let pool = shared_http()?;
         pool.rt.block_on(async {
             let path = format!("/v1/vault/{}/head", s.sync_vault_id_hex);
+            // Request uncompressed JSON so edge proxies (e.g. Cloudflare) preserve strong R2 ETags
+            // instead of rewriting `"..."` into weak `W/"..."`.
             let resp = self
-                .send_signed_with_retry(s, reqwest::Method::GET, &path, b"", &[])
+                .send_signed_with_retry(
+                    s,
+                    reqwest::Method::GET,
+                    &path,
+                    b"",
+                    &[("Accept-Encoding", "identity")],
+                )
                 .await?;
             if resp.status().as_u16() == 404 {
                 return Ok(None);
@@ -1029,16 +1088,41 @@ impl SyncTransport for WorkerHttpTransport {
                     resp.status()
                 )));
             }
-            let etag = resp
-                .headers()
-                .get("etag")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
+            let mut etag = extract_head_etag(resp.headers()).unwrap_or_default();
             let bytes = resp
                 .bytes()
                 .await
                 .map_err(|e| AppError::Network(format!("GET head body failed: {e}")))?;
+
+            // Fallback if an intermediary stripped the HTTP ETag header completely: read the
+            // unmodified R2 `etag` from `/bundle?sinceHash=<headCommitHash>` JSON body.
+            if etag.is_empty()
+                && let Ok(parsed) = serde_json::from_slice::<SignedHead>(&bytes)
+                && !parsed.head_commit_hash_hex.is_empty()
+            {
+                let bpath = format!(
+                    "/v1/vault/{}/bundle?sinceHash={}",
+                    s.sync_vault_id_hex,
+                    parsed.head_commit_hash_hex.to_ascii_lowercase()
+                );
+                if let Ok(bresp) = self
+                    .send_signed_with_retry(
+                        s,
+                        reqwest::Method::GET,
+                        &bpath,
+                        b"",
+                        &[("Accept-Encoding", "identity")],
+                    )
+                    .await
+                    && bresp.status().is_success()
+                    && let Ok(bbytes) = bresp.bytes().await
+                    && let Ok(bval) = serde_json::from_slice::<Value>(&bbytes)
+                    && let Some(raw_etag) = bval.get("etag").and_then(Value::as_str)
+                {
+                    etag = normalize_strong_etag(raw_etag);
+                }
+            }
+
             Ok(Some((bytes.to_vec(), etag)))
         })
     }
@@ -1053,8 +1137,9 @@ impl SyncTransport for WorkerHttpTransport {
         let pool = shared_http()?;
         pool.rt.block_on(async {
             let path = format!("/v1/vault/{}/head", s.sync_vault_id_hex);
-            let cond_hdr = if let Some(etag) = expected_etag {
-                ("If-Match", etag)
+            let normalized_expected = expected_etag.map(normalize_strong_etag);
+            let cond_hdr = if let Some(ref etag) = normalized_expected {
+                ("If-Match", etag.as_str())
             } else {
                 ("If-None-Match", "*")
             };
@@ -1064,15 +1149,15 @@ impl SyncTransport for WorkerHttpTransport {
                     reqwest::Method::PUT,
                     &path,
                     new_head,
-                    &[("Content-Type", "application/json"), cond_hdr],
+                    &[
+                        ("Content-Type", "application/json"),
+                        ("Accept-Encoding", "identity"),
+                        cond_hdr,
+                    ],
                 )
                 .await?;
             if resp.status().as_u16() == 412 {
-                let cur_etag = resp
-                    .headers()
-                    .get("etag")
-                    .and_then(|v| v.to_str().ok())
-                    .map(String::from);
+                let cur_etag = extract_head_etag(resp.headers());
                 let cur_bytes = resp
                     .bytes()
                     .await
@@ -1091,12 +1176,17 @@ impl SyncTransport for WorkerHttpTransport {
                     "CAS head returned HTTP {status} {detail}"
                 )));
             }
-            let etag = resp
-                .headers()
-                .get("etag")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
+            let header_etag = extract_head_etag(resp.headers());
+            let body_bytes = resp.bytes().await.ok();
+            let etag = header_etag
+                .or_else(|| {
+                    body_bytes
+                        .as_deref()
+                        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+                        .and_then(|v| v.get("etag").and_then(Value::as_str).map(normalize_strong_etag))
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default();
             Ok(CasOutcome::Updated { etag })
         })
     }
@@ -1152,11 +1242,9 @@ impl SyncTransport for WorkerHttpTransport {
             let head_bytes = B64URL
                 .decode(head_b64)
                 .map_err(|_| AppError::Integrity("Malformed headB64 in bundle".into()))?;
-            let etag = val
-                .get("etag")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let etag = normalize_strong_etag(
+                val.get("etag").and_then(Value::as_str).unwrap_or(""),
+            );
 
             let mut commits_raw = Vec::new();
             if let Some(arr) = val.get("commitsB64").and_then(Value::as_array) {
@@ -2990,29 +3078,25 @@ pub fn cancel_pending_pairing_join(rt: &mut VaultRuntime) -> AppResult<()> {
 
 /// Approve a `PairingJoinRequest` on an active admin device: verifies `psk_mac` + `ECDSA P-256` PoP,
 /// seals all epoch KEKs (`1..=current_key_epoch`) via `X-Wing + pairing_psk` to the joining device,
-/// and publishes `member_add` commit + updated `SignedHead` via CAS!
+/// and publishes `member_add` commit + updated `SignedHead` via CAS (with bounded retry on contention)!
 pub fn approve_pairing_join(
     rt: &mut VaultRuntime,
     transport: &dyn SyncTransport,
     req: &PairingJoinRequest,
     pairing_psk: &LockedKey,
 ) -> AppResult<u64> {
-    // First pull latest remote commits so our local member list & head_seq are up-to-date!
-    let _ = pull_and_apply_remote(rt, transport, BlobSyncPolicy::LazyOverBytes(u64::MAX), None)?;
-
     let vmk = rt.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
     let subkeys = rt.current_subkeys()?;
-    let db = rt.db_mut()?;
-    let local_keys = load_local_device_keys(&db.conn, &vmk)?;
+    let local_keys_check = load_local_device_keys(&rt.db()?.conn, &vmk)?;
     if !req
         .sync_vault_id_hex
-        .eq_ignore_ascii_case(&local_keys.sync_vault_id_hex)
+        .eq_ignore_ascii_case(&local_keys_check.sync_vault_id_hex)
     {
         return Err(AppError::Validation("Vault ID mismatch in join request".into()));
     }
 
     let transcript = pairing_transcript_bytes(
-        &local_keys.sync_vault_id_hex,
+        &local_keys_check.sync_vault_id_hex,
         &req.device_id,
         &req.display_name,
         &req.platform,
@@ -3038,165 +3122,256 @@ pub fn approve_pairing_join(
         .decode(&req.kem_pubkey_b64)
         .map_err(|_| AppError::Validation("Malformed join X-Wing pubkey".into()))?;
 
-    let signer = WorkerAuthSigner {
-        sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-        device_id: local_keys.device_id.clone(),
-        sign_kp: local_keys.sign_kp.clone(),
-    };
-    let (head_bytes, head_etag) = transport
-        .get_head(Some(&signer))?
-        .ok_or_else(|| AppError::Integrity("Missing remote head".into()))?;
-    let prev_head: SignedHead = serde_json::from_slice(&head_bytes)?;
+    for attempt in 0..4u32 {
+        // First pull latest remote commits so our local member list & head_seq are up-to-date!
+        let _ = pull_and_apply_remote(rt, transport, BlobSyncPolicy::LazyOverBytes(u64::MAX), None)?;
 
-    let (cur_epoch, rec_epoch, min_ckpt): (u64, u64, u64) = db
-        .conn
-        .prepare_cached(
-            "SELECT current_key_epoch, recovery_epoch, min_checkpoint_seq
-             FROM sync_vault_state WHERE id = 1",
-        )?
-        .query_row([], |r| {
-            Ok((
-                r.get::<_, i64>(0)? as u64,
-                r.get::<_, i64>(1)? as u64,
-                r.get::<_, i64>(2)? as u64,
-            ))
-        })?;
-
-    let mut all_members = load_all_members(&db.conn)?;
-    let next_ord = all_members.iter().map(|m| m.writer_ord).max().unwrap_or(0) + 1;
-    let next_seq = prev_head.head_seq + 1;
-    let new_member = MemberPublicRecord {
-        device_id: req.device_id.clone(),
-        display_name: req.display_name.clone(),
-        platform: req.platform.clone(),
-        writer_ord: next_ord,
-        sign_pubkey_b64: req.sign_pubkey_b64.clone(),
-        admin_pubkey_b64: req.admin_pubkey_b64.clone(),
-        kem_pubkey_b64: req.kem_pubkey_b64.clone(),
-        status: "active".into(),
-        added_at_seq: next_seq,
-        revoked_at_seq: None,
-    };
-    all_members.retain(|m| m.device_id != new_member.device_id);
-    all_members.push(new_member.clone());
-
-    let mut manifests = Vec::new();
-    for ep in 1..=cur_epoch {
-        let norm_kek = load_local_epoch_kek(&db.conn, &vmk, &local_keys.sync_vault_id_hex, ep, 0)?;
-        let conf_kek = load_local_epoch_kek(&db.conn, &vmk, &local_keys.sync_vault_id_hex, ep, 1)?;
-        let b_norm = seal_epoch_kek_xwing(
-            &local_keys.sync_vault_id,
-            &req.device_id,
-            &join_kem_pk,
-            ep,
-            0,
-            Some(pairing_psk.as_bytes()),
-            &norm_kek,
-        )?;
-        let b_conf = seal_epoch_kek_xwing(
-            &local_keys.sync_vault_id,
-            &req.device_id,
-            &join_kem_pk,
-            ep,
-            1,
-            Some(pairing_psk.as_bytes()),
-            &conf_kek,
-        )?;
-        let (s_norm, s_conf) = if ep == 1 {
+        let (local_keys, cur_epoch, rec_epoch, min_ckpt, local_last_seq, mut all_members, epoch_keks) = {
+            let db = rt.db()?;
+            let local_keys = load_local_device_keys(&db.conn, &vmk)?;
+            let (cur_epoch, rec_epoch, min_ckpt, local_last_seq): (u64, u64, u64, u64) = db
+                .conn
+                .prepare_cached(
+                    "SELECT current_key_epoch, recovery_epoch, min_checkpoint_seq, last_verified_head_seq
+                     FROM sync_vault_state WHERE id = 1",
+                )?
+                .query_row([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u64,
+                        r.get::<_, i64>(3)? as u64,
+                    ))
+                })?;
+            let all_members = load_all_members(&db.conn)?;
+            let mut keks = Vec::with_capacity(cur_epoch as usize);
+            for ep in 1..=cur_epoch {
+                let norm_kek =
+                    load_local_epoch_kek(&db.conn, &vmk, &local_keys.sync_vault_id_hex, ep, 0)?;
+                let conf_kek =
+                    load_local_epoch_kek(&db.conn, &vmk, &local_keys.sync_vault_id_hex, ep, 1)?;
+                keks.push((ep, norm_kek, conf_kek));
+            }
             (
-                Some(seal_json_with_epoch_kek(
-                    &norm_kek,
-                    format!("gapacities.v3.norm_subkeys:{}", local_keys.sync_vault_id_hex).as_bytes(),
-                    &SealedNormalSubkeys {
-                        logical_vault_id_hex: security::bytes_to_hex(&subkeys.logical_vault_id),
-                        normal_att_root_b64: B64URL.encode(subkeys.normal_att_root.as_bytes()),
-                    },
-                )?),
-                Some(seal_json_with_epoch_kek(
-                    &conf_kek,
-                    format!("gapacities.v3.conf_subkeys:{}", local_keys.sync_vault_id_hex).as_bytes(),
-                    &SealedConfSubkeys {
-                        conf_dek_b64: B64URL.encode(subkeys.conf_dek.as_bytes()),
-                        conf_att_root_b64: B64URL.encode(subkeys.conf_att_root.as_bytes()),
-                    },
-                )?),
+                local_keys,
+                cur_epoch,
+                rec_epoch,
+                min_ckpt,
+                local_last_seq,
+                all_members,
+                keks,
             )
-        } else {
-            (None, None)
         };
-        manifests.push(KeyEpochManifest {
-            key_epoch: ep,
-            bundles: vec![b_norm, b_conf],
-            sealed_normal_subkeys_b64: s_norm,
-            sealed_conf_subkeys_b64: s_conf,
-        });
-    }
 
-    let now = now_iso();
-    let mut commit = CommitRecord {
-        sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-        seq: next_seq,
-        prev_commit_hash_hex: prev_head.head_commit_hash_hex.clone(),
-        writer_id: local_keys.device_id.clone(),
-        commit_kind: "member_add".into(),
-        key_epoch: cur_epoch,
-        recovery_epoch: rec_epoch,
-        members: Some(all_members.clone()),
-        epoch_manifests: manifests,
-        packs: Vec::new(),
-        receipt: None,
-        created_at: now.clone(),
-        signature_b64: String::new(),
-    };
-    let commit_hash = sign_commit_record(&mut commit, &local_keys.admin_kp)?;
-    let commit_hash_hex = security::bytes_to_hex(&commit_hash);
+        let signer = WorkerAuthSigner {
+            sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
+            device_id: local_keys.device_id.clone(),
+            sign_kp: local_keys.sign_kp.clone(),
+        };
+        let (head_bytes, head_etag) = transport
+            .get_head(Some(&signer))?
+            .ok_or_else(|| AppError::Integrity("Missing remote head".into()))?;
+        let prev_head: SignedHead = serde_json::from_slice(&head_bytes)?;
 
-    let active_members: Vec<MemberPublicRecord> = all_members
-        .iter()
-        .filter(|m| m.status == "active")
-        .cloned()
-        .collect();
-    let mut new_head = SignedHead {
-        sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-        root_trust_pubkey_b64: local_keys.root_trust_pubkey_b64.clone(),
-        head_seq: next_seq,
-        head_commit_hash_hex: commit_hash_hex.clone(),
-        key_epoch: cur_epoch,
-        recovery_epoch: rec_epoch,
-        min_checkpoint_seq: min_ckpt,
-        active_members,
-        updated_at: now.clone(),
-        signer_device_id: local_keys.device_id.clone(),
-        signature_b64: String::new(),
-    };
-    sign_head_record(&mut new_head, &local_keys.admin_kp)?;
+        // Idempotent success if this exact joining device & keypair is already active on remote head!
+        if prev_head.active_members.iter().any(|m| {
+            m.device_id == req.device_id
+                && m.status == "active"
+                && m.sign_pubkey_b64 == req.sign_pubkey_b64
+                && m.kem_pubkey_b64 == req.kem_pubkey_b64
+        }) {
+            if prev_head.head_seq > local_last_seq {
+                let _ = pull_and_apply_remote(
+                    rt,
+                    transport,
+                    BlobSyncPolicy::LazyOverBytes(u64::MAX),
+                    None,
+                )?;
+            }
+            return Ok(prev_head.head_seq);
+        }
 
-    transport.put_immutable(
-        &commit_r2_key(&commit_hash_hex),
-        &serde_json::to_vec(&commit)?,
-        Some(&signer),
-    )?;
-    match transport.cas_head(
-        Some(&head_etag),
-        &serde_json::to_vec(&new_head)?,
-        Some(&signer),
-    )? {
-        CasOutcome::Updated { .. } => {}
-        CasOutcome::PreconditionFailed { .. } => {
-            return Err(AppError::Conflict(
-                "別端末が同時に head を更新しました。もう一度承認を実行してください。".into(),
-            ));
+        // If another commit landed right between pull and get_head, pull it before signing `member_add`.
+        if prev_head.head_seq > local_last_seq && attempt < 3 {
+            continue;
+        }
+
+        let next_ord = all_members.iter().map(|m| m.writer_ord).max().unwrap_or(0) + 1;
+        let next_seq = prev_head.head_seq + 1;
+        let new_member = MemberPublicRecord {
+            device_id: req.device_id.clone(),
+            display_name: req.display_name.clone(),
+            platform: req.platform.clone(),
+            writer_ord: next_ord,
+            sign_pubkey_b64: req.sign_pubkey_b64.clone(),
+            admin_pubkey_b64: req.admin_pubkey_b64.clone(),
+            kem_pubkey_b64: req.kem_pubkey_b64.clone(),
+            status: "active".into(),
+            added_at_seq: next_seq,
+            revoked_at_seq: None,
+        };
+        all_members.retain(|m| m.device_id != new_member.device_id);
+        all_members.push(new_member.clone());
+
+        let mut manifests = Vec::with_capacity(epoch_keks.len());
+        for (ep, norm_kek, conf_kek) in &epoch_keks {
+            let b_norm = seal_epoch_kek_xwing(
+                &local_keys.sync_vault_id,
+                &req.device_id,
+                &join_kem_pk,
+                *ep,
+                0,
+                Some(pairing_psk.as_bytes()),
+                norm_kek,
+            )?;
+            let b_conf = seal_epoch_kek_xwing(
+                &local_keys.sync_vault_id,
+                &req.device_id,
+                &join_kem_pk,
+                *ep,
+                1,
+                Some(pairing_psk.as_bytes()),
+                conf_kek,
+            )?;
+            let (s_norm, s_conf) = if *ep == 1 {
+                (
+                    Some(seal_json_with_epoch_kek(
+                        norm_kek,
+                        format!("gapacities.v3.norm_subkeys:{}", local_keys.sync_vault_id_hex)
+                            .as_bytes(),
+                        &SealedNormalSubkeys {
+                            logical_vault_id_hex: security::bytes_to_hex(&subkeys.logical_vault_id),
+                            normal_att_root_b64: B64URL.encode(subkeys.normal_att_root.as_bytes()),
+                        },
+                    )?),
+                    Some(seal_json_with_epoch_kek(
+                        conf_kek,
+                        format!("gapacities.v3.conf_subkeys:{}", local_keys.sync_vault_id_hex)
+                            .as_bytes(),
+                        &SealedConfSubkeys {
+                            conf_dek_b64: B64URL.encode(subkeys.conf_dek.as_bytes()),
+                            conf_att_root_b64: B64URL.encode(subkeys.conf_att_root.as_bytes()),
+                        },
+                    )?),
+                )
+            } else {
+                (None, None)
+            };
+            manifests.push(KeyEpochManifest {
+                key_epoch: *ep,
+                bundles: vec![b_norm, b_conf],
+                sealed_normal_subkeys_b64: s_norm,
+                sealed_conf_subkeys_b64: s_conf,
+            });
+        }
+
+        let now = now_iso();
+        let mut commit = CommitRecord {
+            sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
+            seq: next_seq,
+            prev_commit_hash_hex: prev_head.head_commit_hash_hex.clone(),
+            writer_id: local_keys.device_id.clone(),
+            commit_kind: "member_add".into(),
+            key_epoch: cur_epoch,
+            recovery_epoch: rec_epoch,
+            members: Some(all_members.clone()),
+            epoch_manifests: manifests,
+            packs: Vec::new(),
+            receipt: None,
+            created_at: now.clone(),
+            signature_b64: String::new(),
+        };
+        let commit_hash = sign_commit_record(&mut commit, &local_keys.admin_kp)?;
+        let commit_hash_hex = security::bytes_to_hex(&commit_hash);
+
+        let active_members: Vec<MemberPublicRecord> = all_members
+            .iter()
+            .filter(|m| m.status == "active")
+            .cloned()
+            .collect();
+        let mut new_head = SignedHead {
+            sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
+            root_trust_pubkey_b64: local_keys.root_trust_pubkey_b64.clone(),
+            head_seq: next_seq,
+            head_commit_hash_hex: commit_hash_hex.clone(),
+            key_epoch: cur_epoch,
+            recovery_epoch: rec_epoch,
+            min_checkpoint_seq: min_ckpt,
+            active_members,
+            updated_at: now.clone(),
+            signer_device_id: local_keys.device_id.clone(),
+            signature_b64: String::new(),
+        };
+        sign_head_record(&mut new_head, &local_keys.admin_kp)?;
+
+        transport.put_immutable(
+            &commit_r2_key(&commit_hash_hex),
+            &serde_json::to_vec(&commit)?,
+            Some(&signer),
+        )?;
+
+        let committed_ok = match transport.cas_head(
+            Some(&head_etag),
+            &serde_json::to_vec(&new_head)?,
+            Some(&signer),
+        ) {
+            Ok(CasOutcome::Updated { .. }) => true,
+            Ok(CasOutcome::PreconditionFailed {
+                current_head,
+                current_etag,
+            }) => {
+                if attempt < 3 {
+                    continue;
+                }
+                let same_remote_head = current_head
+                    .as_deref()
+                    .and_then(|b| serde_json::from_slice::<SignedHead>(b).ok())
+                    .is_some_and(|h| {
+                        h.head_seq == prev_head.head_seq
+                            && h.head_commit_hash_hex == prev_head.head_commit_hash_hex
+                    });
+                if same_remote_head {
+                    return Err(AppError::Conflict(format!(
+                        "head の ETag 検証に失敗しました (headSeq={}, sent={}, remote={})。Worker の設定または通信経路を確認して再度お試しください。",
+                        prev_head.head_seq,
+                        if head_etag.is_empty() { "<empty>" } else { &head_etag },
+                        current_etag.as_deref().unwrap_or("<none>"),
+                    )));
+                }
+                return Err(AppError::Conflict(
+                    "別端末が同時に head を更新しました。もう一度承認を実行してください。".into(),
+                ));
+            }
+            Err(AppError::Network(msg)) => {
+                if let Ok(Some((chk_bytes, _))) = transport.get_head(Some(&signer))
+                    && let Ok(chk_head) = serde_json::from_slice::<SignedHead>(&chk_bytes)
+                    && chk_head.head_seq == next_seq
+                    && chk_head.head_commit_hash_hex == commit_hash_hex
+                {
+                    true
+                } else {
+                    return Err(AppError::Network(msg));
+                }
+            }
+            Err(e) => return Err(e),
+        };
+
+        if committed_ok {
+            let db = rt.db_mut()?;
+            let tx = db.conn.transaction()?;
+            upsert_member_row(&tx, &new_member, &now)?;
+            tx.execute(
+                "UPDATE sync_vault_state SET last_verified_head_seq = ?1, last_verified_head_hash = ?2, updated_at = ?3 WHERE id = 1",
+                params![next_seq as i64, &commit_hash_hex, &now],
+            )?;
+            tx.commit()?;
+            return Ok(next_seq);
         }
     }
 
-    let tx = db.conn.transaction()?;
-    upsert_member_row(&tx, &new_member, &now)?;
-    tx.execute(
-        "UPDATE sync_vault_state SET last_verified_head_seq = ?1, last_verified_head_hash = ?2, updated_at = ?3 WHERE id = 1",
-        params![next_seq as i64, &commit_hash_hex, &now],
-    )?;
-    tx.commit()?;
-    Ok(next_seq)
+    Err(AppError::Conflict(
+        "別端末が同時に head を更新しました。もう一度承認を実行してください。".into(),
+    ))
 }
 
 /// Complete joining on the new device: verifies that the admin device has already authorized this
@@ -3323,192 +3498,236 @@ pub fn revoke_member_and_rotate_epoch(
     transport: &dyn SyncTransport,
     target_device_id: &str,
 ) -> AppResult<u64> {
-    let _ = pull_and_apply_remote(rt, transport, BlobSyncPolicy::LazyOverBytes(u64::MAX), None)?;
-
     let vmk = rt.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
-    let db = rt.db_mut()?;
-    let local_keys = load_local_device_keys(&db.conn, &vmk)?;
-    if target_device_id == local_keys.device_id {
-        return Err(AppError::Validation("自端末自身を失効させることはできません。".into()));
-    }
 
-    let signer = WorkerAuthSigner {
-        sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-        device_id: local_keys.device_id.clone(),
-        sign_kp: local_keys.sign_kp.clone(),
-    };
-    let (head_bytes, head_etag) = transport
-        .get_head(Some(&signer))?
-        .ok_or_else(|| AppError::Integrity("Missing remote head".into()))?;
-    let prev_head: SignedHead = serde_json::from_slice(&head_bytes)?;
+    for attempt in 0..4u32 {
+        let _ = pull_and_apply_remote(rt, transport, BlobSyncPolicy::LazyOverBytes(u64::MAX), None)?;
 
-    let (cur_epoch, rec_epoch, rec_kem_b64, min_ckpt): (u64, u64, String, u64) = db
-        .conn
-        .prepare_cached(
-            "SELECT current_key_epoch, recovery_epoch, recovery_kem_pubkey_b64, min_checkpoint_seq
-             FROM sync_vault_state WHERE id = 1",
-        )?
-        .query_row([], |r| {
-            Ok((
-                r.get::<_, i64>(0)? as u64,
-                r.get::<_, i64>(1)? as u64,
-                r.get(2)?,
-                r.get::<_, i64>(3)? as u64,
-            ))
-        })?;
+        let (local_keys, cur_epoch, rec_epoch, rec_kem_b64, min_ckpt, local_last_seq, mut all_members) = {
+            let db = rt.db()?;
+            let local_keys = load_local_device_keys(&db.conn, &vmk)?;
+            if target_device_id == local_keys.device_id {
+                return Err(AppError::Validation("自端末自身を失効させることはできません。".into()));
+            }
+            let (cur_epoch, rec_epoch, rec_kem_b64, min_ckpt, local_last_seq): (
+                u64,
+                u64,
+                String,
+                u64,
+                u64,
+            ) = db
+                .conn
+                .prepare_cached(
+                    "SELECT current_key_epoch, recovery_epoch, recovery_kem_pubkey_b64, min_checkpoint_seq, last_verified_head_seq
+                     FROM sync_vault_state WHERE id = 1",
+                )?
+                .query_row([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u64,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get(2)?,
+                        r.get::<_, i64>(3)? as u64,
+                        r.get::<_, i64>(4)? as u64,
+                    ))
+                })?;
+            let all_members = load_all_members(&db.conn)?;
+            (
+                local_keys,
+                cur_epoch,
+                rec_epoch,
+                rec_kem_b64,
+                min_ckpt,
+                local_last_seq,
+                all_members,
+            )
+        };
 
-    let next_seq = prev_head.head_seq + 1;
-    let next_epoch = cur_epoch + 1;
+        let signer = WorkerAuthSigner {
+            sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
+            device_id: local_keys.device_id.clone(),
+            sign_kp: local_keys.sign_kp.clone(),
+        };
+        let (head_bytes, head_etag) = transport
+            .get_head(Some(&signer))?
+            .ok_or_else(|| AppError::Integrity("Missing remote head".into()))?;
+        let prev_head: SignedHead = serde_json::from_slice(&head_bytes)?;
 
-    let mut all_members = load_all_members(&db.conn)?;
-    let mut found = false;
-    for m in &mut all_members {
-        if m.device_id == target_device_id {
-            m.status = "revoked".into();
-            m.revoked_at_seq = Some(next_seq);
-            found = true;
+        if prev_head.head_seq > local_last_seq && attempt < 3 {
+            continue;
         }
-    }
-    if !found {
-        return Err(AppError::NotFound("target member".into()));
-    }
 
-    let new_norm_kek = LockedKey::random();
-    let new_conf_kek = LockedKey::random();
-    let mut bundles = Vec::new();
-    for m in all_members.iter().filter(|m| m.status == "active") {
-        let kem_pk = B64URL
-            .decode(&m.kem_pubkey_b64)
-            .map_err(|_| AppError::Integrity("Corrupted member X-Wing pubkey".into()))?;
-        bundles.push(seal_epoch_kek_xwing(
-            &local_keys.sync_vault_id,
-            &m.device_id,
-            &kem_pk,
-            next_epoch,
-            0,
-            None,
-            &new_norm_kek,
-        )?);
-        bundles.push(seal_epoch_kek_xwing(
-            &local_keys.sync_vault_id,
-            &m.device_id,
-            &kem_pk,
-            next_epoch,
-            1,
-            None,
-            &new_conf_kek,
-        )?);
-    }
-    if !rec_kem_b64.is_empty() {
-        let rec_kem_pk = B64URL
-            .decode(&rec_kem_b64)
-            .map_err(|_| AppError::Integrity("Corrupted recovery X-Wing pubkey".into()))?;
-        bundles.push(seal_epoch_kek_xwing(
-            &local_keys.sync_vault_id,
-            OWNER_RECOVERY_RECIPIENT_ID,
-            &rec_kem_pk,
-            next_epoch,
-            0,
-            None,
-            &new_norm_kek,
-        )?);
-        bundles.push(seal_epoch_kek_xwing(
-            &local_keys.sync_vault_id,
-            OWNER_RECOVERY_RECIPIENT_ID,
-            &rec_kem_pk,
-            next_epoch,
-            1,
-            None,
-            &new_conf_kek,
-        )?);
-    }
+        let next_seq = prev_head.head_seq + 1;
+        let next_epoch = cur_epoch + 1;
 
-    let now = now_iso();
-    let mut commit = CommitRecord {
-        sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-        seq: next_seq,
-        prev_commit_hash_hex: prev_head.head_commit_hash_hex.clone(),
-        writer_id: local_keys.device_id.clone(),
-        commit_kind: "member_revoke".into(),
-        key_epoch: next_epoch,
-        recovery_epoch: rec_epoch,
-        members: Some(all_members.clone()),
-        epoch_manifests: vec![KeyEpochManifest {
+        let mut found = false;
+        for m in &mut all_members {
+            if m.device_id == target_device_id {
+                m.status = "revoked".into();
+                m.revoked_at_seq = Some(next_seq);
+                found = true;
+            }
+        }
+        if !found {
+            return Err(AppError::NotFound("target member".into()));
+        }
+
+        let new_norm_kek = LockedKey::random();
+        let new_conf_kek = LockedKey::random();
+        let mut bundles = Vec::new();
+        for m in all_members.iter().filter(|m| m.status == "active") {
+            let kem_pk = B64URL
+                .decode(&m.kem_pubkey_b64)
+                .map_err(|_| AppError::Integrity("Corrupted member X-Wing pubkey".into()))?;
+            bundles.push(seal_epoch_kek_xwing(
+                &local_keys.sync_vault_id,
+                &m.device_id,
+                &kem_pk,
+                next_epoch,
+                0,
+                None,
+                &new_norm_kek,
+            )?);
+            bundles.push(seal_epoch_kek_xwing(
+                &local_keys.sync_vault_id,
+                &m.device_id,
+                &kem_pk,
+                next_epoch,
+                1,
+                None,
+                &new_conf_kek,
+            )?);
+        }
+        if !rec_kem_b64.is_empty() {
+            let rec_kem_pk = B64URL
+                .decode(&rec_kem_b64)
+                .map_err(|_| AppError::Integrity("Corrupted recovery X-Wing pubkey".into()))?;
+            bundles.push(seal_epoch_kek_xwing(
+                &local_keys.sync_vault_id,
+                OWNER_RECOVERY_RECIPIENT_ID,
+                &rec_kem_pk,
+                next_epoch,
+                0,
+                None,
+                &new_norm_kek,
+            )?);
+            bundles.push(seal_epoch_kek_xwing(
+                &local_keys.sync_vault_id,
+                OWNER_RECOVERY_RECIPIENT_ID,
+                &rec_kem_pk,
+                next_epoch,
+                1,
+                None,
+                &new_conf_kek,
+            )?);
+        }
+
+        let now = now_iso();
+        let mut commit = CommitRecord {
+            sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
+            seq: next_seq,
+            prev_commit_hash_hex: prev_head.head_commit_hash_hex.clone(),
+            writer_id: local_keys.device_id.clone(),
+            commit_kind: "member_revoke".into(),
             key_epoch: next_epoch,
-            bundles,
-            sealed_normal_subkeys_b64: None,
-            sealed_conf_subkeys_b64: None,
-        }],
-        packs: Vec::new(),
-        receipt: None,
-        created_at: now.clone(),
-        signature_b64: String::new(),
-    };
-    let commit_hash = sign_commit_record(&mut commit, &local_keys.admin_kp)?;
-    let commit_hash_hex = security::bytes_to_hex(&commit_hash);
+            recovery_epoch: rec_epoch,
+            members: Some(all_members.clone()),
+            epoch_manifests: vec![KeyEpochManifest {
+                key_epoch: next_epoch,
+                bundles,
+                sealed_normal_subkeys_b64: None,
+                sealed_conf_subkeys_b64: None,
+            }],
+            packs: Vec::new(),
+            receipt: None,
+            created_at: now.clone(),
+            signature_b64: String::new(),
+        };
+        let commit_hash = sign_commit_record(&mut commit, &local_keys.admin_kp)?;
+        let commit_hash_hex = security::bytes_to_hex(&commit_hash);
 
-    let active_members: Vec<MemberPublicRecord> = all_members
-        .iter()
-        .filter(|m| m.status == "active")
-        .cloned()
-        .collect();
-    let mut new_head = SignedHead {
-        sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-        root_trust_pubkey_b64: local_keys.root_trust_pubkey_b64.clone(),
-        head_seq: next_seq,
-        head_commit_hash_hex: commit_hash_hex.clone(),
-        key_epoch: next_epoch,
-        recovery_epoch: rec_epoch,
-        min_checkpoint_seq: min_ckpt,
-        active_members,
-        updated_at: now.clone(),
-        signer_device_id: local_keys.device_id.clone(),
-        signature_b64: String::new(),
-    };
-    sign_head_record(&mut new_head, &local_keys.admin_kp)?;
+        let active_members: Vec<MemberPublicRecord> = all_members
+            .iter()
+            .filter(|m| m.status == "active")
+            .cloned()
+            .collect();
+        let mut new_head = SignedHead {
+            sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
+            root_trust_pubkey_b64: local_keys.root_trust_pubkey_b64.clone(),
+            head_seq: next_seq,
+            head_commit_hash_hex: commit_hash_hex.clone(),
+            key_epoch: next_epoch,
+            recovery_epoch: rec_epoch,
+            min_checkpoint_seq: min_ckpt,
+            active_members,
+            updated_at: now.clone(),
+            signer_device_id: local_keys.device_id.clone(),
+            signature_b64: String::new(),
+        };
+        sign_head_record(&mut new_head, &local_keys.admin_kp)?;
 
-    transport.put_immutable(
-        &commit_r2_key(&commit_hash_hex),
-        &serde_json::to_vec(&commit)?,
-        Some(&signer),
-    )?;
-    match transport.cas_head(
-        Some(&head_etag),
-        &serde_json::to_vec(&new_head)?,
-        Some(&signer),
-    )? {
-        CasOutcome::Updated { .. } => {}
-        CasOutcome::PreconditionFailed { .. } => {
-            return Err(AppError::Conflict("Head CAS conflict during member revocation".into()));
+        transport.put_immutable(
+            &commit_r2_key(&commit_hash_hex),
+            &serde_json::to_vec(&commit)?,
+            Some(&signer),
+        )?;
+        let committed_ok = match transport.cas_head(
+            Some(&head_etag),
+            &serde_json::to_vec(&new_head)?,
+            Some(&signer),
+        ) {
+            Ok(CasOutcome::Updated { .. }) => true,
+            Ok(CasOutcome::PreconditionFailed { .. }) => {
+                if attempt < 3 {
+                    continue;
+                }
+                return Err(AppError::Conflict("Head CAS conflict during member revocation".into()));
+            }
+            Err(AppError::Network(msg)) => {
+                if let Ok(Some((chk_bytes, _))) = transport.get_head(Some(&signer))
+                    && let Ok(chk_head) = serde_json::from_slice::<SignedHead>(&chk_bytes)
+                    && chk_head.head_seq == next_seq
+                    && chk_head.head_commit_hash_hex == commit_hash_hex
+                {
+                    true
+                } else {
+                    return Err(AppError::Network(msg));
+                }
+            }
+            Err(e) => return Err(e),
+        };
+
+        if committed_ok {
+            let db = rt.db_mut()?;
+            let tx = db.conn.transaction()?;
+            for m in &all_members {
+                upsert_member_row(&tx, m, &now)?;
+            }
+            store_local_epoch_kek(
+                &tx,
+                &vmk,
+                &local_keys.sync_vault_id_hex,
+                next_epoch,
+                0,
+                &new_norm_kek,
+            )?;
+            store_local_epoch_kek(
+                &tx,
+                &vmk,
+                &local_keys.sync_vault_id_hex,
+                next_epoch,
+                1,
+                &new_conf_kek,
+            )?;
+            tx.execute(
+                "UPDATE sync_vault_state SET current_key_epoch = ?1, last_verified_head_seq = ?2, last_verified_head_hash = ?3, updated_at = ?4 WHERE id = 1",
+                params![next_epoch as i64, next_seq as i64, &commit_hash_hex, &now],
+            )?;
+            tx.commit()?;
+            return Ok(next_epoch);
         }
     }
 
-    let tx = db.conn.transaction()?;
-    for m in &all_members {
-        upsert_member_row(&tx, m, &now)?;
-    }
-    store_local_epoch_kek(
-        &tx,
-        &vmk,
-        &local_keys.sync_vault_id_hex,
-        next_epoch,
-        0,
-        &new_norm_kek,
-    )?;
-    store_local_epoch_kek(
-        &tx,
-        &vmk,
-        &local_keys.sync_vault_id_hex,
-        next_epoch,
-        1,
-        &new_conf_kek,
-    )?;
-    tx.execute(
-        "UPDATE sync_vault_state SET current_key_epoch = ?1, last_verified_head_seq = ?2, last_verified_head_hash = ?3, updated_at = ?4 WHERE id = 1",
-        params![next_epoch as i64, next_seq as i64, &commit_hash_hex, &now],
-    )?;
-    tx.commit()?;
-    Ok(next_epoch)
+    Err(AppError::Conflict("Head CAS conflict during member revocation".into()))
 }
 
 /// Disaster Recovery when ALL devices are lost: reconstructs the Owner Recovery Keys from any 2 of 3
@@ -9929,5 +10148,79 @@ mod tests {
             assert_eq!(det.blocks.len(), 560);
             assert_eq!(det.blocks[42].content, "Line #42 UPDATED DELTA ONLY");
         }
+    }
+
+    #[test]
+    fn normalize_strong_etag_strips_cloudflare_weak_prefix_and_quotes_consistently() {
+        assert_eq!(
+            normalize_strong_etag(r#"W/"d41d8cd98f00b204e9800998ecf8427e""#),
+            r#""d41d8cd98f00b204e9800998ecf8427e""#
+        );
+        assert_eq!(normalize_strong_etag(r#"w/"abc123""#), r#""abc123""#);
+        assert_eq!(normalize_strong_etag(r#"  W/"abc-1"  "#), r#""abc-1""#);
+        assert_eq!(normalize_strong_etag(r#""abc123""#), r#""abc123""#);
+        assert_eq!(normalize_strong_etag("abc123"), r#""abc123""#);
+        assert_eq!(normalize_strong_etag("W/abc123"), r#""abc123""#);
+        assert_eq!(normalize_strong_etag("*"), "*");
+        assert_eq!(normalize_strong_etag(""), "");
+        assert_eq!(normalize_strong_etag(r#""""#), "");
+        assert_eq!(normalize_strong_etag(r#"W/"""#), "");
+
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        hdrs.insert("etag", r#"W/"deadbeef""#.parse().unwrap());
+        assert_eq!(extract_head_etag(&hdrs).as_deref(), Some(r#""deadbeef""#));
+
+        hdrs.insert("x-gap-head-etag", r#""cafebabe""#.parse().unwrap());
+        assert_eq!(extract_head_etag(&hdrs).as_deref(), Some(r#""cafebabe""#));
+    }
+
+    #[test]
+    fn approve_pairing_join_retries_transient_cas_412_and_handles_dropped_ack_idempotently() {
+        let r2 = InMemoryR2Transport::new();
+        let (_d_win, mut win_rt) = open_test_vault("win_cas");
+        let (_d_and, mut and_rt) = open_test_vault("and_cas");
+
+        init_vault_sync_genesis(
+            &mut win_rt,
+            r2.as_ref(),
+            "Windows Admin",
+            "windows",
+            "https://sync.example.com",
+        )
+        .unwrap();
+
+        let (invite, psk_win) = create_pairing_invite(&mut win_rt).unwrap();
+        let (join_req, psk_and) =
+            prepare_joining_device(&mut and_rt, &invite, "Pixel 9", "android").unwrap();
+
+        // Simulate a transient HTTP 412 CAS precondition failure on the first attempt ->
+        // `approve_pairing_join` must automatically retry and succeed!
+        r2.fail_next_cas_once.store(true, Ordering::SeqCst);
+        let seq = approve_pairing_join(&mut win_rt, r2.as_ref(), &join_req, &psk_win).unwrap();
+        assert_eq!(seq, 2);
+
+        // Calling `approve_pairing_join` again for the same device/keypair is idempotent.
+        let seq_again =
+            approve_pairing_join(&mut win_rt, r2.as_ref(), &join_req, &psk_win).unwrap();
+        assert_eq!(seq_again, 2);
+
+        // Joining device completes pairing seamlessly.
+        let rep = complete_joining_device(
+            &mut and_rt,
+            r2.as_ref(),
+            &psk_and,
+            BlobSyncPolicy::LazyOverBytes(64 * 1024),
+        )
+        .unwrap();
+        assert_eq!(rep.head_seq, 2);
+
+        // Also verify dropped HTTP 200 ACK recovery during approval of a third device.
+        let (_d_tab, mut tab_rt) = open_test_vault("tab_cas");
+        let (invite2, psk_win2) = create_pairing_invite(&mut win_rt).unwrap();
+        let (join_req2, _psk_tab) =
+            prepare_joining_device(&mut tab_rt, &invite2, "Tablet", "android").unwrap();
+        r2.drop_next_cas_ack_once.store(true, Ordering::SeqCst);
+        let seq3 = approve_pairing_join(&mut win_rt, r2.as_ref(), &join_req2, &psk_win2).unwrap();
+        assert_eq!(seq3, 3);
     }
 }
