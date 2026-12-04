@@ -6164,6 +6164,7 @@ pub fn pull_and_apply_remote(
     // all `KeyEpochManifest`s addressed to `local_device_id` BEFORE applying any packs!
     let mut verified_commits: Vec<(CommitRecord, String)> = Vec::with_capacity(delta_count);
     let mut scan_prev_hash = last_hash.clone();
+    let local_kem_pubkey_b64 = local_keys.kem_kp.public_key_b64();
 
     for (idx, commit) in fetched_commits.into_iter().enumerate() {
         let seq = last_seq + 1 + idx as u64;
@@ -6229,7 +6230,7 @@ pub fn pull_and_apply_remote(
             let now = now_iso();
             for m in updated_members {
                 upsert_member_row(&db.conn, m, &now)?;
-                if m.device_id == local_keys.device_id {
+                if m.device_id == local_keys.device_id && m.kem_pubkey_b64 == local_kem_pubkey_b64 {
                     db.conn.execute(
                         "UPDATE sync_vault_state SET writer_ord = ?1 WHERE id = 1",
                         params![m.writer_ord as i64],
@@ -6242,6 +6243,11 @@ pub fn pull_and_apply_remote(
 
         let mut adopted_norm_sub: Option<SealedNormalSubkeys> = None;
         let mut adopted_conf_sub: Option<SealedConfSubkeys> = None;
+        // Re-pairing retains the device ID and generates a new key pair. Only open bundles
+        // for the local key as recorded in the verified membership at this commit.
+        if known_members
+            .get(&local_keys.device_id)
+            .is_some_and(|member| member.kem_pubkey_b64 == local_kem_pubkey_b64)
         {
             let db = rt.db_mut()?;
             for man in &commit.epoch_manifests {
@@ -9360,6 +9366,46 @@ mod tests {
             content: content.into(),
             props,
         }
+    }
+
+    #[test]
+    fn rejoining_device_can_replay_history_after_its_pairing_keys_change() {
+        let r2 = InMemoryR2Transport::new();
+        let (_pc_dir, mut pc) = open_test_vault("repair_pc");
+        let (_phone_dir, mut phone) = open_test_vault("repair_phone");
+        init_vault_sync_genesis(
+            &mut pc,
+            r2.as_ref(),
+            "PC",
+            "windows",
+            "https://sync.example.com",
+        )
+        .unwrap();
+        sync_now(&mut pc, r2.as_ref(), BlobSyncPolicy::EagerAll).unwrap();
+
+        let (invite, secret) = create_pairing_invite(&mut pc).unwrap();
+        let (first_request, _) =
+            prepare_joining_device(&mut phone, &invite, "Phone", "android").unwrap();
+        approve_pairing_join(&mut pc, r2.as_ref(), &first_request, &secret).unwrap();
+        assert_eq!(
+            revoke_member_and_rotate_epoch(&mut pc, r2.as_ref(), &first_request.device_id).unwrap(),
+            2
+        );
+
+        let (invite, secret) = create_pairing_invite(&mut pc).unwrap();
+        let (new_request, new_secret) =
+            prepare_joining_device(&mut phone, &invite, "Phone", "android").unwrap();
+        assert_eq!(new_request.device_id, first_request.device_id);
+        assert_ne!(new_request.kem_pubkey_b64, first_request.kem_pubkey_b64);
+        let approved_head =
+            approve_pairing_join(&mut pc, r2.as_ref(), &new_request, &secret).unwrap();
+
+        let report =
+            complete_joining_device(&mut phone, r2.as_ref(), &new_secret, BlobSyncPolicy::EagerAll)
+                .unwrap();
+        assert_eq!(report.head_seq, approved_head);
+        assert!(report.applied_normal_ops > 0);
+        assert_eq!(get_sync_status(&mut phone).unwrap().current_key_epoch, 2);
     }
 
     #[test]
