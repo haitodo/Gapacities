@@ -4,6 +4,14 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val releaseBuildNumber = providers.gradleProperty("releaseBuildNumber").map { value ->
+    val number = value.toIntOrNull()
+    require(number != null && number in 1..2_099_999_999) {
+        "releaseBuildNumber must be an integer from 1 to 2099999999."
+    }
+    number
+}.getOrElse(0)
+
 android {
     namespace = "io.gapacities.mobile"
     compileSdk = 35
@@ -13,8 +21,8 @@ android {
         applicationId = "io.gapacities.mobile"
         minSdk = 31
         targetSdk = 35
-        versionCode = 1
-        versionName = "3.0.0"
+        versionCode = 1 + releaseBuildNumber
+        versionName = "3.0.$releaseBuildNumber"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

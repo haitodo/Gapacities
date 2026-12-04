@@ -2,6 +2,15 @@ name: Build Android APK
 
 on:
   workflow_dispatch:
+    inputs:
+      build_type:
+        description: APK build type
+        type: choice
+        options:
+          - debug
+          - release
+        default: debug
+        required: true
 
 permissions:
   contents: read
@@ -39,12 +48,31 @@ jobs:
             android/app/src/main/jniLibs/arm64-v8a/libgapacities_android.so
 
       - name: Assemble the debug APK
+        if: inputs.build_type == 'debug'
         working-directory: android
         run: bash ./gradlew --no-daemon :app:assembleDebug
 
-      - name: Upload the APK
+      - name: Assemble the release APK
+        id: release
+        if: inputs.build_type == 'release'
+        working-directory: android
+        run: |
+          bash ./gradlew --no-daemon :app:assembleRelease -PreleaseBuildNumber="$GITHUB_RUN_NUMBER"
+          version_name="$(jq -er '.elements[0].versionName' app/build/outputs/apk/release/output-metadata.json)"
+          echo "version_name=$version_name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the debug APK
+        if: inputs.build_type == 'debug'
         uses: actions/upload-artifact@v6
         with:
           name: gapacities-android-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Upload the release APK
+        if: inputs.build_type == 'release'
+        uses: actions/upload-artifact@v6
+        with:
+          name: gapacities-android-release-${{ steps.release.outputs.version_name }}
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
           if-no-files-found: error

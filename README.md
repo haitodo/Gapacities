@@ -167,8 +167,12 @@ pnpm tauri:build
 
 #### GitHub Actions でビルド
 
-ワークフローがデフォルトブランチに反映されたら、GitHub の **Actions → Build Android APK → Run workflow** で対象ブランチを選んで実行します。このワークフローは手動でのみ起動します。
-ビルドが成功したら、実行結果の **Artifacts → gapacities-android-debug** をダウンロードして展開します。中に ARM64 用のデバッグ署名済み APK `app-debug.apk` が入っています。
+GitHub の **Actions → Build Android APK → Run workflow** で対象ブランチと **APK build type** を選んで実行します。このワークフローは手動でのみ起動します。ビルド成功後、実行結果の **Artifacts** から ARM64 用 APK を取得できます。
+
+- **`debug`** は `gapacities-android-debug` にデバッグ署名済みの `app-debug.apk` を格納します。
+- **`release`** は `gapacities-android-release-<バージョン名>` に署名前の `app-release-unsigned.apk` を格納します。端末へのインストールには配布用の鍵での署名が必要です。
+
+リリース APK のバージョン名は `3.0.<ワークフローの実行番号>`、内部バージョン番号（`versionCode`）は実行番号に 1 を足した値です。実行番号はデバッグビルドでも進み、同じ実行を再実行すると同じ番号を使います。
 
 #### Windows でビルド
 
