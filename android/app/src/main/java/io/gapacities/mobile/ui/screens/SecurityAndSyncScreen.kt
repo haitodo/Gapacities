@@ -1,5 +1,6 @@
 package io.gapacities.mobile.ui.screens
 
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -22,6 +23,7 @@ import androidx.compose.ui.unit.sp
 import io.gapacities.mobile.security.SensitiveClipboardHelper
 import io.gapacities.mobile.ui.StudioUiState
 import io.gapacities.mobile.ui.components.HardenedIncognitoEditText
+import io.gapacities.mobile.ui.components.PairingQrScannerDialog
 import io.gapacities.mobile.ui.theme.CapacitiesThemeMode
 import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
 
@@ -143,8 +145,11 @@ fun SecurityAndSyncScreen(
     val sec = state.security
     val sync = state.syncStatus
 
+    val defaultDeviceName = remember {
+        Build.MODEL?.trim()?.takeIf { it.isNotBlank() } ?: "Android"
+    }
     var twoFaPass by remember { mutableStateOf("") }
-    var genesisDeviceName by remember { mutableStateOf("Android Pixel") }
+    var genesisDeviceName by remember { mutableStateOf(defaultDeviceName) }
     var bootstrapToken by remember { mutableStateOf("") }
     var workerUrl by remember(sync?.workerEndpoint) {
         mutableStateOf(sync?.workerEndpoint?.ifBlank { "https://gapacities-sync.example.workers.dev" } ?: "https://gapacities-sync.example.workers.dev")
@@ -153,12 +158,17 @@ fun SecurityAndSyncScreen(
     var syncSubTab by remember(sync?.initialized) {
         mutableIntStateOf(if (sync?.initialized == true) 0 else 1) // 0: 招待(Admin), 1: 参加(Join), 2: Shamir災害復旧
     }
+    var showQrScanner by remember { mutableStateOf(false) }
+    var showManualInviteInput by remember { mutableStateOf(false) }
+    var showGenesisForm by remember { mutableStateOf(false) }
     var showManualJoinFallback by remember { mutableStateOf(false) }
     var incomingJoinJson by remember { mutableStateOf("") }
     var inviteCodeInput by remember { mutableStateOf("") }
     var shamirA by remember { mutableStateOf("") }
     var shamirB by remember { mutableStateOf("") }
     var shamirVaultId by remember { mutableStateOf("") }
+
+    val sasToShow = state.pendingJoinSasCode ?: sync?.pendingJoinSas
 
     LazyColumn(
         modifier = Modifier
@@ -346,37 +356,76 @@ fun SecurityAndSyncScreen(
                         }
                     }
                 } else {
-                    Text(
-                        text = "このVaultを新規R2同期ルートとして初期化する場合は以下を入力してください（既存Windows Vaultへ参加する場合は下の「端末参加」タブを使用）。",
-                        fontSize = 12.sp,
-                        color = cap.textSecondary,
-                    )
-                    HardenedFieldBox(
-                        value = genesisDeviceName,
-                        onValueChange = { genesisDeviceName = it },
-                        hint = "この端末の表示名 (例: Pixel 9 Pro)",
-                    )
-                    HardenedFieldBox(
-                        value = workerUrl,
-                        onValueChange = { workerUrl = it },
-                        hint = "Cloudflare Worker URL (https://...)",
-                    )
-                    HardenedFieldBox(
-                        value = bootstrapToken,
-                        onValueChange = { bootstrapToken = it },
-                        hint = "Bootstrap トークン (Worker側で設定した場合のみ)",
-                        isPassword = true,
-                    )
-                    Button(
-                        onClick = {
-                            val tok = bootstrapToken
-                            bootstrapToken = ""
-                            onInitSyncGenesis(genesisDeviceName, workerUrl, tok)
-                        },
-                        enabled = !state.isBusy && workerUrl.startsWith("https://"),
-                        modifier = Modifier.fillMaxWidth(),
+                    if (!sasToShow.isNullOrBlank()) {
+                        PendingJoinSasCard(
+                            sasCode = sasToShow,
+                            relaySubmitted = state.pendingJoinRelaySubmitted,
+                            isBusy = state.isBusy,
+                            onCompleteJoin = onCompleteJoin,
+                            onRescanQr = {
+                                syncSubTab = 1
+                                showQrScanner = true
+                            },
+                        )
+                    } else {
+                        Text(
+                            text = "Windows パソコンと同期する場合は、Windows 側の「設定 → クラウド同期」で発行した QR コードをスキャンしてください。",
+                            fontSize = 12.sp,
+                            color = cap.textSecondary,
+                        )
+                        Button(
+                            onClick = {
+                                syncSubTab = 1
+                                showQrScanner = true
+                            },
+                            enabled = !state.isBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Windows の QR コードをスキャンして同期")
+                        }
+                    }
+
+                    TextButton(
+                        onClick = { showGenesisForm = !showGenesisForm },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
                     ) {
-                        Text("新規 Genesis Vault を初期化 (Shamir 2-of-3 発行)")
+                        Text(
+                            text = if (showGenesisForm) "▲ 新規 Genesis Vault 初期化フォームを閉じる" else "▼ このスマホを最初の端末として新規 R2 同期を開始",
+                            fontSize = 11.5.sp,
+                            color = cap.textMuted,
+                        )
+                    }
+
+                    if (showGenesisForm) {
+                        HardenedFieldBox(
+                            value = genesisDeviceName,
+                            onValueChange = { genesisDeviceName = it },
+                            hint = "この端末の表示名 (例: Pixel 9 Pro)",
+                        )
+                        HardenedFieldBox(
+                            value = workerUrl,
+                            onValueChange = { workerUrl = it },
+                            hint = "Cloudflare Worker URL (https://...)",
+                        )
+                        HardenedFieldBox(
+                            value = bootstrapToken,
+                            onValueChange = { bootstrapToken = it },
+                            hint = "Bootstrap トークン (Worker側で設定した場合のみ)",
+                            isPassword = true,
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val tok = bootstrapToken
+                                bootstrapToken = ""
+                                onInitSyncGenesis(genesisDeviceName, workerUrl, tok)
+                            },
+                            enabled = !state.isBusy && workerUrl.startsWith("https://"),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("新規 Genesis Vault を初期化 (Shamir 2-of-3 発行)")
+                        }
                     }
                 }
 
@@ -556,7 +605,7 @@ fun SecurityAndSyncScreen(
 
                     1 -> {
                         Text(
-                            text = "Windowsで表示された招待コード (GAPB3-...) またはQR読み取り文字列を貼り付けるだけで、Worker URLや秘密鍵が自動設定されます。",
+                            text = "Windows で表示された招待 QR コードをアプリ内カメラでスキャンするだけで、Worker URL や鍵が自動設定され参加リクエストが送信されます。",
                             fontSize = 11.5.sp,
                             color = cap.textSecondary,
                         )
@@ -565,58 +614,55 @@ fun SecurityAndSyncScreen(
                             onValueChange = { genesisDeviceName = it },
                             hint = "このAndroid端末の表示名 (例: Pixel 9 Pro)",
                         )
-                        HardenedFieldBox(
-                            value = inviteCodeInput,
-                            onValueChange = { inviteCodeInput = it },
-                            hint = "招待コード (GAPB3-...) を貼り付け...",
-                            singleLine = false,
-                        )
-                        OutlinedButton(
-                            onClick = { onPrepareJoinFromInvite(genesisDeviceName, inviteCodeInput) },
-                            enabled = inviteCodeInput.isNotBlank() && !state.isBusy,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("1. 招待コードを検証して参加リクエストを送信")
-                        }
-
-                        val sasToShow = state.pendingJoinSasCode ?: sync?.pendingJoinSas
-                        if (!sasToShow.isNullOrBlank()) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(cap.accentPrimarySoft)
-                                    .border(1.dp, cap.accentPrimary, RoundedCornerShape(12.dp))
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(
-                                    text = "🔐 6桁 照合コード (SAS) — Windows側の画面と一致確認",
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = cap.textSecondary,
-                                )
-                                Text(
-                                    text = sasToShow,
-                                    fontSize = 24.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    color = cap.accentPrimary,
-                                )
-                                Text(
-                                    text = "Windows側で「承認」を押すと3秒以内に自動検知して初期同期が完了します（下のボタンで手動完了も可能）。",
-                                    fontSize = 11.sp,
-                                    color = cap.textMuted,
-                                )
-                            }
-                        }
-
                         Button(
-                            onClick = onCompleteJoin,
-                            enabled = (sync?.hasPendingJoin == true || !sasToShow.isNullOrBlank() || !state.pendingJoinPskB64.isNullOrBlank()) && !state.isBusy,
+                            onClick = { showQrScanner = true },
+                            enabled = !state.isBusy,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("2. 承認後に初期E2EE同期を完了")
+                            Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(if (state.isBusy) "参加リクエスト送信中..." else "QR コードをスキャンして参加")
+                        }
+
+                        if (!sasToShow.isNullOrBlank()) {
+                            PendingJoinSasCard(
+                                sasCode = sasToShow,
+                                relaySubmitted = state.pendingJoinRelaySubmitted,
+                                isBusy = state.isBusy,
+                                onCompleteJoin = onCompleteJoin,
+                                onRescanQr = { showQrScanner = true },
+                            )
+                        }
+
+                        TextButton(
+                            onClick = { showManualInviteInput = !showManualInviteInput },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = if (showManualInviteInput) "▲ 手動コード入力を閉じる" else "▼ カメラが使えない場合：招待コード (GAPB3-...) を手動貼り付け",
+                                fontSize = 11.sp,
+                                color = cap.textMuted,
+                            )
+                        }
+
+                        if (showManualInviteInput) {
+                            HardenedFieldBox(
+                                value = inviteCodeInput,
+                                onValueChange = { inviteCodeInput = it },
+                                hint = "招待コード (GAPB3-...) を貼り付け...",
+                                singleLine = false,
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    val code = inviteCodeInput
+                                    inviteCodeInput = ""
+                                    onPrepareJoinFromInvite(genesisDeviceName, code)
+                                },
+                                enabled = inviteCodeInput.isNotBlank() && !state.isBusy,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("招待コードを検証して参加リクエストを送信")
+                            }
                         }
                     }
 
@@ -669,6 +715,95 @@ fun SecurityAndSyncScreen(
                 ) {
                     Text("StrongBox × Argon2id 2要素保護を有効化")
                 }
+            }
+        }
+    }
+
+    if (showQrScanner) {
+        PairingQrScannerDialog(
+            onScanned = { scannedCode ->
+                showQrScanner = false
+                syncSubTab = 1
+                onPrepareJoinFromInvite(genesisDeviceName, scannedCode)
+            },
+            onDismiss = { showQrScanner = false },
+            onUseManualFallback = {
+                syncSubTab = 1
+                showManualInviteInput = true
+            },
+        )
+    }
+}
+
+@Composable
+private fun PendingJoinSasCard(
+    sasCode: String,
+    relaySubmitted: Boolean?,
+    isBusy: Boolean,
+    onCompleteJoin: () -> Unit,
+    onRescanQr: () -> Unit,
+) {
+    val cap = LocalCapacitiesColors.current
+    val failedRelay = relaySubmitted == false
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (failedRelay) cap.confidentialAmberSoft else cap.accentPrimarySoft)
+            .border(1.dp, if (failedRelay) cap.confidentialAmber else cap.accentPrimary, RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = "🔐 6桁 照合コード (SAS) — Windows 側の画面と一致確認",
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = cap.textSecondary,
+        )
+        Text(
+            text = sasCode,
+            fontSize = 26.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            color = if (failedRelay) cap.confidentialAmber else cap.accentPrimary,
+        )
+        if (failedRelay) {
+            Text(
+                text = "サーバーへの参加リクエスト送信に失敗しました。ネットワーク接続と Windows 側の QR 有効期限（10分）を確認し、もう一度スキャンしてください。",
+                fontSize = 11.sp,
+                color = cap.dangerRed,
+            )
+            OutlinedButton(
+                onClick = onRescanQr,
+                enabled = !isBusy,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Outlined.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("QR コードを再スキャン")
+            }
+        } else {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 2.dp,
+                    color = cap.accentPrimary,
+                )
+                Text(
+                    text = "Windows 側で「承認」を押すと自動で初期同期が完了します（別画面へ移動しても待機を継続します）。",
+                    fontSize = 11.sp,
+                    color = cap.textSecondary,
+                )
+            }
+            OutlinedButton(
+                onClick = onCompleteJoin,
+                enabled = !isBusy,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(if (isBusy) "承認状態を確認中..." else "今すぐ承認状態を確認・同期")
             }
         }
     }

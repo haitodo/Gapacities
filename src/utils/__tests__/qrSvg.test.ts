@@ -26,5 +26,9 @@ describe("qrSvg (ISO/IEC 18004 pure local QR generator)", () => {
     expect(svg.viewBoxSize).toBe(qr.size + 4);
     expect(svg.pathD.startsWith("M")).toBe(true);
     expect(svg.pathD.length).toBeGreaterThan(200);
+
+    // Default quiet zone follows ISO/IEC 18004 (4 modules on each side)
+    const defaultSvg = generateQrSvgPath(sampleInvite);
+    expect(defaultSvg.viewBoxSize).toBe(qr.size + 8);
   });
 });

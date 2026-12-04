@@ -168,7 +168,8 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({
   const qrSvg = useMemo(() => {
     if (!inviteBundle?.compactCode) return null;
     try {
-      return generateQrSvgPath(inviteBundle.compactCode, 2);
+      // ISO/IEC 18004 standard 4-module quiet zone for fast phone camera recognition
+      return generateQrSvgPath(inviteBundle.compactCode, 4);
     } catch {
       return null;
     }
@@ -636,15 +637,17 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({
                   <div
                     style={{
                       background: "#ffffff",
-                      padding: 8,
-                      borderRadius: 8,
-                      boxShadow: "0 1px 4px rgba(0,0,0,0.12)",
+                      padding: 12,
+                      borderRadius: 10,
+                      boxShadow: "0 2px 8px rgba(0,0,0,0.16)",
                       flexShrink: 0,
                     }}
                   >
                     <svg
-                      width={164}
-                      height={164}
+                      role="img"
+                      aria-label={t("settings.sync.inviteSectionTitle")}
+                      width={228}
+                      height={228}
                       viewBox={`0 0 ${qrSvg.viewBoxSize} ${qrSvg.viewBoxSize}`}
                       shapeRendering="crispEdges"
                     >

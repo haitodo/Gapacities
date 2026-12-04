@@ -1461,7 +1461,7 @@ export const ja: TranslationDict = {
   "settings.sync.shamirBannerDesc": "全端末を同時に紛失・破損した場合でも、Vault ID と以下の3つのシェアのうち任意の2つがあればクラウド上の通常・機密データを100%復元できます（1つだけでは情報量ゼロ）。",
   "settings.sync.copyAllSharesBtn": "復旧シート一式をコピー",
   "settings.sync.inviteSectionTitle": "Android / 別 PC をペアリング追加（QR・クラウド非送信PSK）",
-  "settings.sync.inviteSectionDesc": "10分間有効な招待 QR / コードを発行します。256-bit ペアリング秘密鍵はクラウドを通らず、両画面の 6桁照合コード (SAS) を確認して1クリックで承認できます。",
+  "settings.sync.inviteSectionDesc": "10分間有効な招待 QR / コードを発行します。Android アプリ内の QR スキャナで読み取り、両画面の 6桁照合コード (SAS) を確認して1クリック承認すると自動で初期同期が完了します（256-bit 秘密鍵はクラウド非送信）。",
   "settings.sync.generateInviteBtn": "10分間有効なペアリング招待を発行",
   "settings.sync.copyInviteCodeBtn": "招待コードをコピー",
   "settings.sync.waitingJoinHint": "相手端末からの参加リクエストを自動待機中（2.5秒ごとに自動検知）...",

@@ -80,6 +80,7 @@ data class StudioUiState(
     val polledJoinCandidate: PolledJoinCandidateUi? = null,
     val latestJoinRequestJson: String? = null,
     val pendingJoinSasCode: String? = null,
+    val pendingJoinRelaySubmitted: Boolean? = null,
     val pendingJoinPskB64: String? = null,
     val pendingJoinEndpoint: String? = null,
     val vaultHealth: VaultHealthUi? = null,
@@ -144,7 +145,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             MobileTab.Tasks -> loadTasks(_uiState.value.tasksOnlyOpen)
             MobileTab.SecuritySync -> {
                 refreshSyncAndHealth()
-                startPairingRendezvousPolling()
+                ensurePairingRendezvousPolling()
             }
             MobileTab.Home -> refreshHomeQuietly()
         }
@@ -221,6 +222,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 scheduleForegroundAutoSync(600L)
+                if (_uiState.value.syncStatus?.hasPendingJoin == true) {
+                    ensurePairingRendezvousPolling()
+                }
             } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(bannerMessage = "Vault起動エラー: ${t.message ?: "不明なエラー"}")
@@ -255,6 +259,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 scheduleForegroundAutoSync(600L)
+                if (_uiState.value.syncStatus?.hasPendingJoin == true) {
+                    ensurePairingRendezvousPolling()
+                }
             } catch (t: Throwable) {
                 _uiState.update { it.copy(bannerMessage = "2要素解錠に失敗しました: ${t.message}") }
             } finally {
@@ -411,6 +418,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 if (_uiState.value.security?.isLocked == false) {
                     scheduleForegroundAutoSync(500L)
+                    if (_uiState.value.syncStatus?.hasPendingJoin == true) {
+                        ensurePairingRendezvousPolling()
+                    }
                 }
             }
         }
@@ -468,6 +478,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 openTaskCount = openTasks.size,
                 tasks = if (it.tasksOnlyOpen) openTasks else it.tasks,
                 syncStatus = sync ?: it.syncStatus,
+                pendingJoinSasCode = when {
+                    sync?.initialized == true -> null
+                    !sync?.pendingJoinSas.isNullOrBlank() -> sync?.pendingJoinSas
+                    else -> it.pendingJoinSasCode
+                },
             )
         }
     }
@@ -1388,17 +1403,29 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun startPairingRendezvousPolling() {
+    private fun ensurePairingRendezvousPolling(forceRestart: Boolean = false) {
+        if (!forceRestart && pairingPollJob?.isActive == true) return
         pairingPollJob?.cancel()
         pairingPollJob = viewModelScope.launch {
-            while (_uiState.value.currentTab == MobileTab.SecuritySync) {
-                delay(2600L)
+            while (true) {
+                val pre = _uiState.value
+                val preSync = pre.syncStatus
+                val waitingForAdminApproval =
+                    preSync?.initialized != true &&
+                    (preSync?.hasPendingJoin == true || !pre.pendingJoinSasCode.isNullOrBlank())
+                val onSyncTab = pre.currentTab == MobileTab.SecuritySync
+                if (!waitingForAdminApproval && !onSyncTab) {
+                    break
+                }
+
+                delay(2500L)
                 val cur = _uiState.value
                 if (cur.isBusy || cur.security?.isLocked != false) continue
                 val sync = cur.syncStatus
 
-                // Case A: Admin issued an invite -> auto-poll Worker rendezvous for joining device
-                if (sync?.initialized == true &&
+                // Case A: Admin issued an invite on SecuritySync tab -> auto-poll Worker rendezvous for joining device
+                if (cur.currentTab == MobileTab.SecuritySync &&
+                    sync?.initialized == true &&
                     (sync.hasPendingInvite || !cur.latestInviteCompactCode.isNullOrBlank()) &&
                     cur.polledJoinCandidate == null
                 ) {
@@ -1428,7 +1455,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
 
-                // Case B: Joining device submitted request -> auto-complete as soon as Admin approves
+                // Case B: Joining device submitted request -> auto-complete as soon as Admin approves,
+                // EVEN IF the user navigated to Home/Calendar/Tasks while approving on Windows!
                 if (sync?.initialized != true &&
                     (sync?.hasPendingJoin == true || !cur.pendingJoinSasCode.isNullOrBlank())
                 ) {
@@ -1450,6 +1478,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                         syncStatus = nextSync,
                                         lastSyncReport = rep,
                                         pendingJoinSasCode = null,
+                                        pendingJoinRelaySubmitted = null,
                                         pendingJoinPskB64 = null,
                                         pendingJoinEndpoint = null,
                                         latestJoinRequestJson = null,
@@ -1579,7 +1608,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                 }
-                startPairingRendezvousPolling()
+                ensurePairingRendezvousPolling(forceRestart = true)
             } catch (t: Throwable) {
                 _uiState.update { it.copy(bannerMessage = "招待トークン発行失敗: ${t.message}") }
             } finally {
@@ -1638,6 +1667,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         )
                         val reqObj = prep.optJSONObject("request") ?: prep
                         val sas = prep.optString("sasCode")
+                        val relaySubmitted = prep.optBoolean("relaySubmitted", false)
                         val sync = GapacitiesParsers.parseSyncStatus(
                             GapacitiesNative.rpcObject("getSyncStatus")
                         )
@@ -1646,13 +1676,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 syncStatus = sync,
                                 latestJoinRequestJson = reqObj.toString(2),
                                 pendingJoinSasCode = sas.ifBlank { sync.pendingJoinSas },
+                                pendingJoinRelaySubmitted = relaySubmitted,
                                 pendingJoinEndpoint = prep.optString("workerEndpoint"),
-                                bannerMessage = "参加要求を送信しました。既存端末で6桁照合コード $sas を確認し「承認」を押してください。",
+                                bannerMessage = if (relaySubmitted) {
+                                    "参加要求を送信しました。Windows 側で6桁コード $sas を確認して「承認」を押すと自動で同期されます。"
+                                } else {
+                                    "招待コードを読み取りましたが、サーバー送信に失敗しました。通信環境またはQR有効期限を確認して再スキャンしてください。"
+                                },
                             )
                         }
                     }
                 }
-                startPairingRendezvousPolling()
+                ensurePairingRendezvousPolling(forceRestart = true)
             } catch (t: Throwable) {
                 _uiState.update { it.copy(bannerMessage = "招待コード検証失敗: ${t.message}") }
             } finally {
@@ -1686,6 +1721,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 syncStatus = sync,
                                 lastSyncReport = rep,
                                 pendingJoinSasCode = null,
+                                pendingJoinRelaySubmitted = null,
                                 pendingJoinPskB64 = null,
                                 pendingJoinEndpoint = null,
                                 latestJoinRequestJson = null,

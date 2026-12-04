@@ -1459,7 +1459,7 @@ export const en = {
   "settings.sync.shamirBannerDesc": "Store these 3 shares in separate safe locations (plus your Vault ID). Any 2 shares can restore 100% of your Normal & Confidential notes if all devices are lost; any single share reveals zero bits.",
   "settings.sync.copyAllSharesBtn": "Copy Full Recovery Sheet",
   "settings.sync.inviteSectionTitle": "Pair Android or Another PC (QR / Zero-PSK Relay)",
-  "settings.sync.inviteSectionDesc": "Generate a 10-minute invite QR / code. The 256-bit pairing secret never touches Cloudflare; verify the 6-digit SAS code on both screens and approve with 1 click.",
+  "settings.sync.inviteSectionDesc": "Generate a 10-minute invite QR / code. Scan it with the Gapacities Android in-app QR scanner, verify the 6-digit SAS code on both screens, and click Approve to trigger automatic initial sync (the 256-bit pairing secret never touches Cloudflare).",
   "settings.sync.generateInviteBtn": "Create 10-Minute Pairing Invite",
   "settings.sync.copyInviteCodeBtn": "Copy Invite Code",
   "settings.sync.waitingJoinHint": "Waiting for the new device to submit its join request (auto-detecting every 2.5s)...",

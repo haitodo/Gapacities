@@ -412,7 +412,7 @@ export function generateQrMatrix(text: string): { size: number; modules: Uint8Ar
   return { size, modules: bestGrid };
 }
 
-export function generateQrSvgPath(text: string, margin = 2): { viewBoxSize: number; pathD: string } {
+export function generateQrSvgPath(text: string, margin = 4): { viewBoxSize: number; pathD: string } {
   const { size, modules } = generateQrMatrix(text);
   const viewBoxSize = size + margin * 2;
   let d = "";
