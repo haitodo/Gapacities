@@ -1,0 +1,47 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android build dependencies
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;34.0.0" "ndk;28.2.13676358"
+          rustup target add --toolchain stable aarch64-linux-android
+
+      - name: Build and stage the Rust JNI library
+        run: |
+          ndk_bin="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android31-clang"
+          export CC_aarch64_linux_android="$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
+          export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
+
+          cargo +stable build --locked --release -p gapacities-android --target aarch64-linux-android
+          install -D target/aarch64-linux-android/release/libgapacities_android.so \
+            android/app/src/main/jniLibs/arm64-v8a/libgapacities_android.so
+
+      - name: Assemble the debug APK
+        working-directory: android
+        run: bash ./gradlew --no-daemon :app:assembleDebug
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: gapacities-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

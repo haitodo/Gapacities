@@ -165,6 +165,13 @@ pnpm tauri:build
 
 ### Android APK のビルド
 
+#### GitHub Actions でビルド
+
+ワークフローがデフォルトブランチに反映されたら、GitHub の **Actions → Build Android APK → Run workflow** で対象ブランチを選んで実行します。このワークフローは手動でのみ起動します。
+ビルドが成功したら、実行結果の **Artifacts → gapacities-android-debug** をダウンロードして展開します。中に ARM64 用のデバッグ署名済み APK `app-debug.apk` が入っています。
+
+#### Windows でビルド
+
 Windows 上でビルドするには、Rust 1.90 以降、JDK 17、Android SDK Platform 35、Android SDK Build-Tools、Android NDK `28.2.13676358` を用意します。Android Studio の SDK Manager で SDK と NDK をインストールし、`ANDROID_HOME` に Android SDK のパス、`JAVA_HOME` に JDK 17 のパスを設定します。
 
 リポジトリのルートで、Rust のネイティブライブラリを作成してから Gradle で APK を組み立てます。
