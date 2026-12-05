@@ -14,6 +14,7 @@ import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
@@ -23,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.doOnAttach
 import io.gapacities.mobile.security.SensitiveClipboardHelper
 
 private const val HARDENED_WATCHER_TAG_KEY = 0x5A71_0001
@@ -56,6 +58,8 @@ fun HardenedIncognitoEditText(
     singleLine: Boolean = false,
     isPassword: Boolean = false,
     onFocusChanged: ((Boolean) -> Unit)? = null,
+    focusOnAttach: Boolean = false,
+    lineSpacingMultiplier: Float = 1f,
 ) {
     val currentOnValueChange by rememberUpdatedState(onValueChange)
     val currentOnFocusChanged by rememberUpdatedState(onFocusChanged)
@@ -139,6 +143,16 @@ fun HardenedIncognitoEditText(
                 }
                 setTag(HARDENED_WATCHER_TAG_KEY, watcher)
                 addTextChangedListener(watcher)
+                if (focusOnAttach) {
+                    doOnAttach {
+                        post {
+                            if (isAttachedToWindow && requestFocus()) {
+                                context.getSystemService(InputMethodManager::class.java)
+                                    ?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+                            }
+                        }
+                    }
+                }
             }
         },
         update = { edit ->
@@ -146,6 +160,7 @@ fun HardenedIncognitoEditText(
             edit.setTextColor(textColor.toArgb())
             edit.setHintTextColor(hintColor.toArgb())
             edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
+            edit.setLineSpacing(0f, lineSpacingMultiplier)
             edit.typeface = when {
                 isMonospace && isBold -> Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
                 isMonospace -> Typeface.MONOSPACE

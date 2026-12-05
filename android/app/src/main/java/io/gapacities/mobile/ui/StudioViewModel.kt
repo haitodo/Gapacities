@@ -11,6 +11,8 @@ import io.gapacities.mobile.bridge.GapacitiesNative
 import io.gapacities.mobile.data.*
 import io.gapacities.mobile.security.SensitiveClipboardHelper
 import io.gapacities.mobile.ui.theme.CapacitiesThemeMode
+import io.gapacities.mobile.ui.theme.accentColorForStorage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -18,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -26,6 +29,7 @@ import org.json.JSONObject
 import java.io.File
 import java.time.LocalDate
 import java.time.YearMonth
+import java.util.UUID
 
 enum class MobileTab {
     Home,
@@ -34,12 +38,15 @@ enum class MobileTab {
     SecuritySync,
 }
 
+enum class CalendarPanel { Note, Timeline, Created }
+
 data class StudioUiState(
     val isBooting: Boolean = true,
     val isStrongBoxBacked: Boolean = false,
     val security: SecurityStatusUi? = null,
     val themeMode: CapacitiesThemeMode = CapacitiesThemeMode.DarkDimmed,
     val currentTab: MobileTab = MobileTab.Home,
+    val showSpaceOverview: Boolean = false,
 
     val spaces: List<SpaceUi> = emptyList(),
     val activeSpace: SpaceUi? = null,
@@ -48,18 +55,22 @@ data class StudioUiState(
     val collections: List<CollectionUi> = emptyList(),
     val pinnedObjects: List<ObjectSummaryUi> = emptyList(),
     val recentObjects: List<ObjectSummaryUi> = emptyList(),
+    val homeActivityRevision: Long = 0,
     val selectedTypeFilterId: String? = null,
     val filteredObjects: List<ObjectSummaryUi> = emptyList(),
 
     val activeObject: ObjectDetailUi? = null,
+    val objectBackstack: List<String> = emptyList(),
+    val startQuickNote: Boolean = false,
+    val quickNoteDraft: String = "",
     val activeObjectRevisions: List<ObjectRevisionUi> = emptyList(),
     val hydratingAssetIds: Set<String> = emptySet(),
     val renderedBitmapsVersion: Int = 0,
 
     val calendarYearMonth: String = YearMonth.now().toString(),
     val selectedDate: String = LocalDate.now().toString(),
-    val calendarDays: List<CalendarDaySummaryUi> = emptyList(),
-    val selectedDayDetail: CalendarDayDetailUi? = null,
+    val calendarPanel: CalendarPanel = CalendarPanel.Note,
+    val calendarRead: CalendarRead? = null,
 
     val tasksOnlyOpen: Boolean = true,
     val tasks: List<TaskItemUi> = emptyList(),
@@ -70,6 +81,7 @@ data class StudioUiState(
     val showSearchSheet: Boolean = false,
     val searchQuery: String = "",
     val searchHits: List<SearchHitUi> = emptyList(),
+    val isSearching: Boolean = false,
 
     val syncStatus: SyncStatusUi? = null,
     val lastSyncReport: SyncCycleReportUi? = null,
@@ -89,6 +101,12 @@ data class StudioUiState(
     val bannerMessage: String? = null,
 )
 
+private fun StudioUiState.recordObjectHistory(nextId: String): List<String> {
+    val previousId = activeObject?.objectSummary?.id
+    return if (previousId.isNullOrBlank() || previousId == nextId) objectBackstack
+    else (objectBackstack + previousId).takeLast(24)
+}
+
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app: GapacitiesApp = application as GapacitiesApp
@@ -97,6 +115,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     private var runtimeOpenedOnce = false
     private var saveDebounceJob: Job? = null
+    private var dailyNoteSaveJob: Job? = null
+    private var dailyNoteOpenJob: Job? = null
     private var searchDebounceJob: Job? = null
     private var autoSyncDebounceJob: Job? = null
     private var pairingPollJob: Job? = null
@@ -139,8 +159,35 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(themeMode = mode) }
     }
 
+    fun toggleTheme() {
+        _uiState.update {
+            val mode = when (it.themeMode) {
+                CapacitiesThemeMode.Light -> CapacitiesThemeMode.Dark
+                CapacitiesThemeMode.LightDimmed -> CapacitiesThemeMode.DarkDimmed
+                CapacitiesThemeMode.DarkDimmed -> CapacitiesThemeMode.LightDimmed
+                CapacitiesThemeMode.Dark -> CapacitiesThemeMode.Light
+            }
+            it.copy(themeMode = mode)
+        }
+    }
+
     fun selectTab(tab: MobileTab) {
-        _uiState.update { it.copy(currentTab = tab, activeObject = null) }
+        dailyNoteOpenJob?.cancel()
+        if (dailyNoteSaveJob?.isActive == true) {
+            viewModelScope.launch {
+                dailyNoteSaveJob?.join()
+                if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed != true) selectTab(tab)
+            }
+            return
+        }
+        if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed == true) return
+        _uiState.update {
+            it.copy(
+                currentTab = tab, showSpaceOverview = false, activeObject = null,
+                activeObjectRevisions = emptyList(), objectBackstack = emptyList(),
+                startQuickNote = false, quickNoteDraft = "",
+            )
+        }
         when (tab) {
             MobileTab.Calendar -> loadCalendarForSelectedDate(_uiState.value.selectedDate)
             MobileTab.Tasks -> loadTasks(_uiState.value.tasksOnlyOpen)
@@ -152,6 +199,21 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun toggleSpaceOverview() {
+        val state = _uiState.value
+        when {
+            state.showSpaceOverview -> _uiState.update { it.copy(showSpaceOverview = false) }
+            state.activeObject != null || state.currentTab != MobileTab.Home -> {
+                _uiState.update {
+                    it.copy(showSpaceOverview = true, selectedTypeFilterId = null, filteredObjects = it.recentObjects)
+                }
+                refreshHomeQuietly()
+            }
+            state.selectedTypeFilterId != null -> setTypeFilter(null)
+            else -> setSpaceSwitcherVisible(true)
+        }
+    }
+
     fun setSpaceSwitcherVisible(visible: Boolean) {
         _uiState.update { it.copy(showSpaceSwitcherSheet = visible) }
     }
@@ -160,12 +222,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(showQuickCreateSheet = visible) }
     }
 
-    fun setSearchSheetVisible(visible: Boolean) {
+    fun setSearchVisible(visible: Boolean) {
+        if (!visible) searchDebounceJob?.cancel()
         _uiState.update {
             it.copy(
                 showSearchSheet = visible,
                 searchQuery = if (visible) it.searchQuery else "",
                 searchHits = if (visible) it.searchHits else emptyList(),
+                isSearching = visible && it.isSearching,
             )
         }
     }
@@ -329,7 +393,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         }
 
                         loadBootstrapLocked(spaceId = _uiState.value.activeSpace?.id)
-                        _uiState.value.activeObject?.objectSummary?.id?.let { oid ->
+                        _uiState.value.activeObject?.objectSummary?.id?.takeIf(String::isNotBlank)?.let { oid ->
                             val detail = GapacitiesParsers.parseObjectDetail(
                                 GapacitiesNative.rpcObject(
                                     "getObjectDetail",
@@ -361,7 +425,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             security = sec,
                             activeObject = if (dropActive) null else it.activeObject,
                             renderedBitmapsVersion = it.renderedBitmapsVersion + 1,
-                        )
+                        ).dropCalendarReadOutsideScope()
                     }
                     loadBootstrapLocked(spaceId = _uiState.value.activeSpace?.id)
                 }
@@ -370,6 +434,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun lockFullVaultNow() {
+        dailyNoteOpenJob?.cancel()
+        dailyNoteSaveJob?.cancel()
         viewModelScope.launch {
             saveDebounceJob?.cancel()
             app.purgeTransientVisualMemoryAndSandbox()
@@ -383,11 +449,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         it.copy(
                             security = sec,
                             activeObject = null,
+                            activeObjectRevisions = emptyList(),
+                            objectBackstack = emptyList(),
+                            showSpaceOverview = false,
+                            startQuickNote = false,
+                            quickNoteDraft = "",
                             pinnedObjects = emptyList(),
                             recentObjects = emptyList(),
                             filteredObjects = emptyList(),
                             tasks = emptyList(),
                             searchHits = emptyList(),
+                            calendarRead = null,
                             renderedBitmapsVersion = it.renderedBitmapsVersion + 1,
                         )
                     }
@@ -407,10 +479,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         val dropConf = sec.confidentialLocked &&
                             _uiState.value.activeObject?.objectSummary?.isConfidential == true
                         _uiState.update {
-                            it.copy(
-                                security = sec,
-                                activeObject = if (sec.isLocked || dropConf) null else it.activeObject,
-                            )
+                            val next = if (sec.isLocked || dropConf) {
+                                it.copy(
+                                    security = sec, activeObject = null, activeObjectRevisions = emptyList(),
+                                    objectBackstack = emptyList(), startQuickNote = false, quickNoteDraft = "",
+                                )
+                            } else {
+                                it.copy(security = sec)
+                            }
+                            next.dropCalendarReadOutsideScope()
                         }
                         if (!sec.isLocked) {
                             loadBootstrapLocked(spaceId = _uiState.value.activeSpace?.id)
@@ -435,7 +512,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val sec = GapacitiesParsers.parseSecurityStatus(payload.getJSONObject("security"))
         val bootJson = payload.optJSONObject("bootstrap")
         if (sec.isLocked || bootJson == null) {
-            _uiState.update { it.copy(security = sec) }
+            _uiState.update { it.copy(security = sec, calendarRead = null) }
             return
         }
         val boot = GapacitiesParsers.parseSpaceBootstrap(bootJson)
@@ -474,6 +551,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 collections = boot.collections,
                 pinnedObjects = boot.pinnedObjects,
                 recentObjects = boot.recentObjects,
+                homeActivityRevision = it.homeActivityRevision + 1,
                 selectedTypeFilterId = filterTypeId,
                 filteredObjects = filtered,
                 openTaskCount = openTasks.size,
@@ -484,7 +562,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     !sync?.pendingJoinSas.isNullOrBlank() -> sync?.pendingJoinSas
                     else -> it.pendingJoinSasCode
                 },
-            )
+            ).dropCalendarReadOutsideScope()
         }
     }
 
@@ -500,13 +578,52 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    internal suspend fun loadHomeActivity(spaceId: String, today: LocalDate): HomeActivity =
+        withContext(Dispatchers.IO) {
+            app.runtimeMutex.withLock {
+                HomeActivity.parse(GapacitiesNative.rpcObject(
+                    "getHomeActivity",
+                    JSONObject().put("spaceId", spaceId).put("today", today.toString()),
+                ))
+            }
+        }
+
+    fun openActivityDay(date: LocalDate, showCreated: Boolean) {
+        _uiState.update {
+            it.copy(
+                selectedDate = date.toString(),
+                calendarYearMonth = YearMonth.from(date).toString(),
+                calendarPanel = if (showCreated) CalendarPanel.Created else CalendarPanel.Note,
+            )
+        }
+        selectTab(MobileTab.Calendar)
+    }
+
+    fun selectCalendarPanel(panel: CalendarPanel) {
+        _uiState.update { it.copy(calendarPanel = panel) }
+    }
+
     fun switchSpace(spaceId: String) {
+        if (_uiState.value.activeSpace?.id == spaceId) {
+            setSpaceSwitcherVisible(false)
+            return
+        }
+        dailyNoteOpenJob?.cancel()
         viewModelScope.launch {
+            dailyNoteSaveJob?.join()
+            if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed == true) return@launch
+            saveDebounceJob?.join()
             app.purgeTransientVisualMemoryAndSandbox()
             _uiState.update {
                 it.copy(
                     showSpaceSwitcherSheet = false,
+                    currentTab = MobileTab.Home,
+                    showSpaceOverview = false,
                     activeObject = null,
+                    activeObjectRevisions = emptyList(),
+                    objectBackstack = emptyList(),
+                    startQuickNote = false,
+                    quickNoteDraft = "",
                     selectedTypeFilterId = null,
                 )
             }
@@ -520,7 +637,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun createNewSpace(name: String, icon: String, color: String) {
         if (name.isBlank()) return
+        dailyNoteOpenJob?.cancel()
         viewModelScope.launch {
+            dailyNoteSaveJob?.join()
+            if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed == true) return@launch
             withContext(Dispatchers.IO) {
                 app.runtimeMutex.withLock {
                     runCatching {
@@ -530,10 +650,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 JSONObject()
                                     .put("name", name.trim())
                                     .put("icon", icon.ifBlank { "🌌" })
-                                    .put("color", color.ifBlank { "indigo" })
+                                    .put("color", accentColorForStorage(color))
                                     .put("description", "")
                             )
                         )
+                        selectTab(MobileTab.Home)
                         loadBootstrapLocked(sp.id)
                     }.onFailure { e ->
                         _uiState.update { it.copy(bannerMessage = "スペース作成失敗: ${e.message}") }
@@ -547,24 +668,30 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setTypeFilter(typeId: String?) {
         val sid = _uiState.value.activeSpace?.id ?: return
-        _uiState.update { it.copy(selectedTypeFilterId = typeId) }
+        _uiState.update {
+            it.copy(
+                selectedTypeFilterId = typeId,
+                filteredObjects = if (typeId == null) it.recentObjects else emptyList(),
+            )
+        }
+        if (typeId == null) return
         viewModelScope.launch(Dispatchers.IO) {
             app.runtimeMutex.withLock {
                 runCatching {
-                    val objs = if (typeId == null) {
-                        _uiState.value.recentObjects
-                    } else {
-                        GapacitiesParsers.parseObjectSummaryList(
-                            GapacitiesNative.rpcArray(
-                                "listObjects",
-                                JSONObject()
-                                    .put("spaceId", sid)
-                                    .put("typeId", typeId)
-                                    .put("limit", 100)
-                            )
+                    val objs = GapacitiesParsers.parseObjectSummaryList(
+                        GapacitiesNative.rpcArray(
+                            "listObjects",
+                            JSONObject()
+                                .put("spaceId", sid)
+                                .put("typeId", typeId)
+                                .put("limit", 100)
                         )
+                    )
+                    _uiState.update {
+                        if (it.activeSpace?.id == sid && it.selectedTypeFilterId == typeId) {
+                            it.copy(filteredObjects = objs)
+                        } else it
                     }
-                    _uiState.update { it.copy(filteredObjects = objs) }
                 }
             }
         }
@@ -578,12 +705,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             ?: st.objectTypes.firstOrNull()
             ?: return
 
+        dailyNoteOpenJob?.cancel()
         viewModelScope.launch {
             _uiState.update { it.copy(showQuickCreateSheet = false) }
             if (chosenType.slug == "daily_note") {
                 openTodayDailyNote()
                 return@launch
             }
+            dailyNoteSaveJob?.join()
+            if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed == true) return@launch
+            saveDebounceJob?.join()
             withContext(Dispatchers.IO) {
                 app.runtimeMutex.withLock {
                     runCatching {
@@ -606,7 +737,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             )
                         )
                         loadBootstrapLocked(sid)
-                        _uiState.update { it.copy(activeObject = created, activeObjectRevisions = emptyList()) }
+                        _uiState.update {
+                            it.copy(
+                                activeObject = created, activeObjectRevisions = emptyList(),
+                                objectBackstack = it.recordObjectHistory(created.objectSummary.id),
+                                showSpaceOverview = false, startQuickNote = false, quickNoteDraft = "",
+                            )
+                        }
                     }.onFailure { e ->
                         _uiState.update { it.copy(bannerMessage = "オブジェクト作成エラー: ${e.message}") }
                     }
@@ -617,19 +754,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateSearchQuery(query: String) {
-        _uiState.update { it.copy(searchQuery = query) }
-        searchDebounceJob?.cancel()
         val sid = _uiState.value.activeSpace?.id ?: return
-        if (query.isBlank()) {
-            _uiState.update { it.copy(searchHits = emptyList()) }
-            return
+        searchDebounceJob?.cancel()
+        _uiState.update {
+            it.copy(searchQuery = query, searchHits = emptyList(), isSearching = query.isNotBlank())
         }
+        if (query.isBlank()) return
         searchDebounceJob = viewModelScope.launch {
             delay(140L)
             withContext(Dispatchers.IO) {
                 app.runtimeMutex.withLock {
-                    runCatching {
-                        val hits = GapacitiesParsers.parseSearchHits(
+                    val result = runCatching {
+                        GapacitiesParsers.parseSearchHits(
                             GapacitiesNative.rpcArray(
                                 "searchObjects",
                                 JSONObject()
@@ -638,7 +774,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                     .put("limit", 40)
                             )
                         )
-                        _uiState.update { it.copy(searchHits = hits) }
+                    }
+                    _uiState.update {
+                        if (it.showSearchSheet && it.activeSpace?.id == sid && it.searchQuery == query) {
+                            it.copy(
+                                searchHits = result.getOrDefault(emptyList()),
+                                isSearching = false,
+                                bannerMessage = if (result.isFailure) "検索できませんでした" else it.bannerMessage,
+                            )
+                        } else it
                     }
                 }
             }
@@ -650,9 +794,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     // =========================================================================
 
     fun openObject(objectId: String) {
-        saveDebounceJob?.cancel()
+        openObject(objectId, fromHistory = false)
+    }
+
+    private fun openObject(objectId: String, fromHistory: Boolean) {
+        dailyNoteOpenJob?.cancel()
+        setSearchVisible(false)
         viewModelScope.launch {
-            _uiState.update { it.copy(showSearchSheet = false) }
+            dailyNoteSaveJob?.join()
+            if (!fromHistory && _uiState.value.activeObject?.dailyNoteDraft?.saveFailed == true) return@launch
+            saveDebounceJob?.join()
             withContext(Dispatchers.IO) {
                 app.runtimeMutex.withLock {
                     runCatching {
@@ -676,11 +827,26 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             it.copy(
                                 activeObject = detail,
                                 activeObjectRevisions = revs,
+                                objectBackstack = if (fromHistory) {
+                                    if (it.objectBackstack.lastOrNull() == objectId) it.objectBackstack.dropLast(1)
+                                    else it.objectBackstack
+                                } else {
+                                    it.recordObjectHistory(objectId)
+                                },
+                                showSpaceOverview = false,
+                                startQuickNote = false,
+                                quickNoteDraft = "",
                             )
                         }
                     }.onFailure { e ->
                         _uiState.update {
-                            it.copy(bannerMessage = "オブジェクトを開けません（機密ロック中の可能性）: ${e.message}")
+                            val backstack = if (fromHistory && it.objectBackstack.lastOrNull() == objectId) {
+                                it.objectBackstack.dropLast(1)
+                            } else it.objectBackstack
+                            it.copy(
+                                objectBackstack = backstack,
+                                bannerMessage = "オブジェクトを開けません（機密ロック中の可能性）: ${e.message}",
+                            )
                         }
                     }
                 }
@@ -689,9 +855,31 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun closeActiveObject() {
-        saveDebounceJob?.cancel()
-        _uiState.update { it.copy(activeObject = null, activeObjectRevisions = emptyList()) }
-        refreshHomeQuietly()
+        dailyNoteOpenJob?.cancel()
+        if (dailyNoteSaveJob?.isActive == true) {
+            viewModelScope.launch {
+                dailyNoteSaveJob?.join()
+                if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed != true) closeActiveObject()
+            }
+            return
+        }
+        if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed == true) return
+        val previousId = _uiState.value.objectBackstack.lastOrNull()
+        if (previousId != null) {
+            openObject(previousId, fromHistory = true)
+            return
+        }
+        _uiState.update {
+            it.copy(activeObject = null, activeObjectRevisions = emptyList(), startQuickNote = false, quickNoteDraft = "")
+        }
+        viewModelScope.launch {
+            saveDebounceJob?.join()
+            refreshHomeQuietly()
+            val state = _uiState.value
+            if (state.currentTab == MobileTab.Calendar) {
+                loadCalendarForSelectedDate(state.selectedDate)
+            }
+        }
     }
 
     fun updateActiveObjectMetaDraft(
@@ -705,12 +893,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val current = _uiState.value.activeObject ?: return
         val sum = current.objectSummary
         val propsJson = runCatching { JSONObject(sum.rawPropertiesJson) }.getOrElse { JSONObject() }
+        val fieldValue = propertyPatch?.second
+        val clearProperty = fieldValue == null || fieldValue.toString().isEmpty() ||
+            (current.dailyNoteDraft != null && fieldValue.toString().isBlank())
         if (propertyPatch != null) {
-            val (k, v) = propertyPatch
-            if (v == null || v.toString().isEmpty()) {
-                propsJson.remove(k)
+            val key = propertyPatch.first
+            if (clearProperty) {
+                propsJson.remove(key)
             } else {
-                propsJson.put(k, v)
+                propsJson.put(key, fieldValue)
             }
         }
 
@@ -723,12 +914,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             rawPropertiesJson = propsJson.toString(),
             propertiesMap = sum.propertiesMap.toMutableMap().apply {
                 if (propertyPatch != null) {
-                    val (k, v) = propertyPatch
-                    if (v == null || v.toString().isEmpty()) remove(k) else put(k, v.toString())
+                    val key = propertyPatch.first
+                    if (clearProperty) remove(key) else put(key, fieldValue.toString())
                 }
             },
         )
         _uiState.update { it.copy(activeObject = current.copy(objectSummary = nextSummary)) }
+        if (current.dailyNoteDraft != null) {
+            scheduleDailyNoteDraftSave(immediate = title == null && subtitle == null)
+            return
+        }
 
         viewModelScope.launch(Dispatchers.IO) {
             app.runtimeMutex.withLock {
@@ -771,6 +966,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateActiveBlocks(newBlocks: List<BlockUi>, immediate: Boolean = false) {
         val current = _uiState.value.activeObject ?: return
+        if (current.dailyNoteDraft != null) {
+            val keyedBlocks = newBlocks.map { block ->
+                if (block.id.isBlank()) block.copy(id = UUID.randomUUID().toString()) else block
+            }
+            _uiState.update { it.copy(activeObject = current.copy(blocks = keyedBlocks)) }
+            scheduleDailyNoteDraftSave(immediate)
+            return
+        }
         val oid = current.objectSummary.id
         _uiState.update { it.copy(activeObject = current.copy(blocks = newBlocks)) }
 
@@ -820,6 +1023,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleActiveObjectConfidential() {
         val current = _uiState.value.activeObject ?: return
+        if (current.dailyNoteDraft != null) return
         val targetConf = !current.objectSummary.isConfidential
         viewModelScope.launch {
             app.purgeTransientVisualMemoryAndSandbox()
@@ -858,7 +1062,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteActiveObjectToTrash() {
-        val oid = _uiState.value.activeObject?.objectSummary?.id ?: return
+        val oid = _uiState.value.activeObject?.objectSummary?.id?.takeIf(String::isNotBlank) ?: return
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 app.runtimeMutex.withLock {
@@ -866,7 +1070,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         GapacitiesNative.rpcObject("softDeleteObject", JSONObject().put("objectId", oid))
                         loadBootstrapLocked(_uiState.value.activeSpace?.id)
                         _uiState.update {
-                            it.copy(activeObject = null, bannerMessage = "ゴミ箱へ移動しました。")
+                            it.copy(
+                                activeObject = null, activeObjectRevisions = emptyList(), objectBackstack = emptyList(),
+                                startQuickNote = false, quickNoteDraft = "", bannerMessage = "ゴミ箱へ移動しました。",
+                            )
                         }
                     }
                 }
@@ -875,7 +1082,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun loadActiveObjectRevisions() {
-        val oid = _uiState.value.activeObject?.objectSummary?.id ?: return
+        val oid = _uiState.value.activeObject?.objectSummary?.id?.takeIf(String::isNotBlank) ?: return
         viewModelScope.launch(Dispatchers.IO) {
             app.runtimeMutex.withLock {
                 runCatching {
@@ -892,7 +1099,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun restoreObjectRevision(revisionId: String) {
-        val oid = _uiState.value.activeObject?.objectSummary?.id ?: return
+        val oid = _uiState.value.activeObject?.objectSummary?.id?.takeIf(String::isNotBlank) ?: return
         viewModelScope.launch(Dispatchers.IO) {
             app.runtimeMutex.withLock {
                 runCatching {
@@ -916,7 +1123,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun dismissConflictBackups() {
-        val oid = _uiState.value.activeObject?.objectSummary?.id ?: return
+        val oid = _uiState.value.activeObject?.objectSummary?.id?.takeIf(String::isNotBlank) ?: return
         viewModelScope.launch(Dispatchers.IO) {
             app.runtimeMutex.withLock {
                 runCatching {
@@ -939,11 +1146,12 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun createTagAndAttachToActive(name: String, color: String) {
-        val sid = _uiState.value.activeSpace?.id ?: return
         val active = _uiState.value.activeObject ?: return
+        val sid = active.objectSummary.spaceId
         if (name.isBlank()) return
         viewModelScope.launch(Dispatchers.IO) {
             app.runtimeMutex.withLock {
+                if (!isActiveEditor(active)) return@withLock
                 runCatching {
                     val tag = GapacitiesParsers.parseTag(
                         GapacitiesNative.rpcObject(
@@ -951,14 +1159,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             JSONObject()
                                 .put("spaceId", sid)
                                 .put("name", name.trim())
-                                .put("color", color)
+                                .put("color", accentColorForStorage(color))
                                 .put("description", "")
                         )
                     )
                     loadBootstrapLocked(sid)
-                    val nextTags = (active.objectSummary.tagIds + tag.id).distinct()
                     withContext(Dispatchers.Main) {
-                        updateActiveObjectMetaDraft(tagIds = nextTags)
+                        if (isActiveEditor(active)) {
+                            val currentTags = _uiState.value.activeObject?.objectSummary?.tagIds.orEmpty()
+                            updateActiveObjectMetaDraft(tagIds = (currentTags + tag.id).distinct())
+                        }
                     }
                 }
             }
@@ -1003,54 +1213,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
                 val cleanName = displayName.substringBeforeLast('.', displayName) + ".png"
 
-                withContext(Dispatchers.IO) {
+                val asset = withContext(Dispatchers.IO) {
                     app.runtimeMutex.withLock {
+                        if (!isActiveEditor(active)) return@withLock null
                         val rawAssetJson = GapacitiesNative.nativeStoreSanitizedImageBytes(
                             spaceId = sid,
                             displayName = cleanName,
                             isConfidential = isConf,
                             sanitizedBytes = sanitized.cleanPngBytes,
                         )
-                        val asset = GapacitiesParsers.parseFileAsset(
+                        GapacitiesParsers.parseFileAsset(
                             GapacitiesNative.parseEnvelopeObject(rawAssetJson)
                         )
-                        sanitized.bitmap?.let { bmp ->
-                            app.cdrBitmapCache.put(asset.id, bmp)
-                        }
-
-                        val imgBlock = BlockUi(
-                            id = "",
-                            objectId = active.objectSummary.id,
-                            position = active.blocks.size.toLong(),
-                            sortKey = "",
-                            blockType = "image",
-                            content = cleanName,
-                            checked = false,
-                            mediaId = asset.id,
-                            assetId = null,
-                            calloutIcon = null,
-                            codeLanguage = null,
-                            rawPropsJson = JSONObject().put("mediaId", asset.id).toString(),
-                        )
-                        val nextBlocks = active.blocks + imgBlock
-                        val arr = JSONArray()
-                        nextBlocks.forEach { arr.put(it.toBlockInputJson()) }
-                        val saved = GapacitiesParsers.parseObjectDetail(
-                            GapacitiesNative.rpcObject(
-                                "saveObjectBlocks",
-                                JSONObject()
-                                    .put("objectId", active.objectSummary.id)
-                                    .put("blocks", arr)
-                            )
-                        )
-                        _uiState.update {
-                            it.copy(
-                                activeObject = saved,
-                                renderedBitmapsVersion = it.renderedBitmapsVersion + 1,
-                                bannerMessage = "隔離CDRサンドボックスでEXIF/メタデータを完全除去して画像を追加しました。",
-                            )
-                        }
                     }
+                } ?: return@launch
+                if (isActiveEditor(active)) {
+                    sanitized.bitmap?.let { app.cdrBitmapCache.put(asset.id, it) }
+                    appendIngestedAsset(active, asset, isImage = true)
                 }
             } catch (t: Throwable) {
                 _uiState.update { it.copy(bannerMessage = "画像CDR取り込み拒否: ${t.message}") }
@@ -1068,62 +1247,72 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             try {
-                withContext(Dispatchers.IO) {
+                val asset = withContext(Dispatchers.IO) {
                     val displayName = resolveUriDisplayName(uri)
-                    val pfd = app.contentResolver.openFileDescriptor(uri, "r")
-                        ?: error("ファイル記述子を取得できません。")
-                    // Detach raw FD; Rust `adopt_verified_external_fd` takes ownership & verifies `st_uid != getuid()`!
-                    val detachedFd = pfd.detachFd()
-
                     app.runtimeMutex.withLock {
+                        if (!isActiveEditor(active)) return@withLock null
+                        val pfd = app.contentResolver.openFileDescriptor(uri, "r")
+                            ?: error("ファイル記述子を取得できません。")
+                        // Rust takes ownership of the detached FD and verifies its UID.
+                        val detachedFd = pfd.use { it.detachFd() }
                         val rawAsset = GapacitiesNative.nativeIngestDetachedSafFd(
                             spaceId = sid,
                             detachedFd = detachedFd,
                             displayName = displayName,
                             isConfidential = isConf,
                         )
-                        val asset = GapacitiesParsers.parseFileAsset(
+                        GapacitiesParsers.parseFileAsset(
                             GapacitiesNative.parseEnvelopeObject(rawAsset)
                         )
-                        val attBlock = BlockUi(
-                            id = "",
-                            objectId = active.objectSummary.id,
-                            position = active.blocks.size.toLong(),
-                            sortKey = "",
-                            blockType = "attachment",
-                            content = asset.displayName,
-                            checked = false,
-                            mediaId = null,
-                            assetId = asset.id,
-                            calloutIcon = null,
-                            codeLanguage = null,
-                            rawPropsJson = JSONObject().put("assetId", asset.id).toString(),
-                        )
-                        val nextBlocks = active.blocks + attBlock
-                        val arr = JSONArray()
-                        nextBlocks.forEach { arr.put(it.toBlockInputJson()) }
-                        val saved = GapacitiesParsers.parseObjectDetail(
-                            GapacitiesNative.rpcObject(
-                                "saveObjectBlocks",
-                                JSONObject()
-                                    .put("objectId", active.objectSummary.id)
-                                    .put("blocks", arr)
-                            )
-                        )
-                        _uiState.update {
-                            it.copy(
-                                activeObject = saved,
-                                bannerMessage = "SAF FD検証（UID境界チェック）を通過し暗号化保存しました。",
-                            )
-                        }
                     }
-                }
+                } ?: return@launch
+                appendIngestedAsset(active, asset, isImage = false)
             } catch (t: Throwable) {
                 _uiState.update { it.copy(bannerMessage = "添付取り込みエラー: ${t.message}") }
             } finally {
                 _uiState.update { it.copy(isBusy = false) }
             }
         }
+    }
+
+    private fun isActiveEditor(origin: ObjectDetailUi): Boolean {
+        val state = _uiState.value
+        val active = state.activeObject ?: return false
+        return state.security?.isLocked == false &&
+            active.objectSummary.editorStateKey() == origin.objectSummary.editorStateKey() &&
+            active.objectSummary.isConfidential == origin.objectSummary.isConfidential &&
+            (active.dailyNoteDraft == null || active.dailyNoteDraft.originalBlocks === origin.dailyNoteDraft?.originalBlocks)
+    }
+
+    private fun appendIngestedAsset(origin: ObjectDetailUi, asset: FileAssetUi, isImage: Boolean) {
+        if (!isActiveEditor(origin)) return
+        val active = _uiState.value.activeObject ?: return
+        val block = BlockUi(
+            id = "",
+            objectId = active.objectSummary.id,
+            position = active.blocks.size.toLong(),
+            sortKey = "",
+            blockType = if (isImage) "image" else "attachment",
+            content = asset.displayName,
+            checked = false,
+            mediaId = asset.id.takeIf { isImage },
+            assetId = asset.id.takeUnless { isImage },
+            calloutIcon = null,
+            codeLanguage = null,
+            rawPropsJson = "{}",
+        )
+        _uiState.update { state ->
+            state.copy(
+                activeObject = active.copy(assetRefs = active.assetRefs + (asset.id to asset)),
+                renderedBitmapsVersion = state.renderedBitmapsVersion + if (isImage) 1 else 0,
+                bannerMessage = if (isImage) {
+                    "隔離CDRサンドボックスで画像のメタデータを除去しました。"
+                } else {
+                    "SAF FD検証を通過し、添付ファイルを暗号化保存しました。"
+                },
+            )
+        }
+        updateActiveBlocks(active.blocks + block, immediate = true)
     }
 
     /**
@@ -1161,7 +1350,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 if (!asset.storeAvailable) {
-                    _uiState.value.activeObject?.objectSummary?.id?.let { oid ->
+                    _uiState.value.activeObject?.objectSummary?.id?.takeIf(String::isNotBlank)?.let { oid ->
                         withContext(Dispatchers.IO) {
                             app.runtimeMutex.withLock {
                                 val refreshed = GapacitiesParsers.parseObjectDetail(
@@ -1197,7 +1386,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         JSONObject().put("assetId", assetId)
                     )
                     app.runtimeMutex.withLock {
-                        _uiState.value.activeObject?.objectSummary?.id?.let { oid ->
+                        _uiState.value.activeObject?.objectSummary?.id?.takeIf(String::isNotBlank)?.let { oid ->
                             val refreshed = GapacitiesParsers.parseObjectDetail(
                                 GapacitiesNative.rpcObject(
                                     "getObjectDetail",
@@ -1229,60 +1418,303 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         openDailyNoteForDate(LocalDate.now().toString())
     }
 
+    fun openQuickNote() {
+        setQuickCreateVisible(false)
+        openDailyNoteForDate(LocalDate.now().toString(), startQuickNote = true)
+    }
+
+    fun updateQuickNoteDraft(value: String) {
+        _uiState.update { it.copy(quickNoteDraft = value) }
+    }
+
+    fun dismissQuickNote() {
+        _uiState.update { it.copy(startQuickNote = false, quickNoteDraft = "") }
+    }
+
     fun openDailyNoteForDate(dateIso: String) {
+        openDailyNoteForDate(dateIso, startQuickNote = false)
+    }
+
+    private fun openDailyNoteForDate(dateIso: String, startQuickNote: Boolean) {
         val sid = _uiState.value.activeSpace?.id ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            app.runtimeMutex.withLock {
-                runCatching {
-                    val detail = GapacitiesParsers.parseObjectDetail(
-                        GapacitiesNative.rpcObject(
-                            "getOrCreateDailyNote",
-                            JSONObject().put("spaceId", sid).put("date", dateIso)
+        val active = _uiState.value.activeObject?.objectSummary
+        dailyNoteOpenJob?.cancel()
+        if (active?.spaceId == sid && active.dailyDate == dateIso) {
+            _uiState.update {
+                it.copy(
+                    showSpaceOverview = false,
+                    startQuickNote = startQuickNote,
+                    quickNoteDraft = if (startQuickNote && it.startQuickNote) it.quickNoteDraft else "",
+                )
+            }
+            return
+        }
+        dailyNoteOpenJob = viewModelScope.launch {
+            dailyNoteSaveJob?.join()
+            if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed == true) return@launch
+            saveDebounceJob?.join()
+            try {
+                val detail = withContext(Dispatchers.IO) {
+                    app.runtimeMutex.withLock {
+                        val opened = GapacitiesParsers.parseObjectDetail(
+                            GapacitiesNative.rpcObject(
+                                "getDailyNoteOrDraft",
+                                JSONObject().put("spaceId", sid).put("date", dateIso),
+                            )
                         )
+                        if (opened.objectSummary.id.isBlank()) {
+                            opened.copy(dailyNoteDraft = DailyNoteDraftUi(opened.objectSummary, opened.blocks))
+                        } else opened
+                    }
+                }
+                _uiState.update {
+                    if (it.activeSpace?.id != sid || it.security?.isLocked != false) it
+                    else it.copy(
+                        activeObject = detail,
+                        activeObjectRevisions = emptyList(),
+                        objectBackstack = it.recordObjectHistory(detail.objectSummary.id),
+                        showSpaceOverview = false,
+                        startQuickNote = startQuickNote,
+                        quickNoteDraft = "",
                     )
-                    loadBootstrapLocked(sid)
-                    _uiState.update { it.copy(activeObject = detail, activeObjectRevisions = emptyList()) }
-                }.onFailure { e ->
-                    _uiState.update { it.copy(bannerMessage = "デイリーノート取得失敗: ${e.message}") }
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _uiState.update { it.copy(bannerMessage = "デイリーノート取得失敗: ${e.message}") }
+            }
+        }
+    }
+
+    fun retryDailyNoteDraftSave() {
+        scheduleDailyNoteDraftSave(immediate = true)
+    }
+
+    fun discardFailedDailyNoteDraft() {
+        if (dailyNoteSaveJob?.isActive == true) return
+        _uiState.update { state ->
+            val draft = state.activeObject ?: return@update state
+            val baseline = draft.dailyNoteDraft?.takeIf { it.saveFailed } ?: return@update state
+            state.copy(activeObject = draft.copy(dailyNoteDraft = baseline.copy(saveFailed = false)), bannerMessage = null)
+        }
+        closeActiveObject()
+    }
+
+    private fun scheduleDailyNoteDraftSave(immediate: Boolean) {
+        if (dailyNoteSaveJob?.isActive == true) return
+        dailyNoteSaveJob = viewModelScope.launch {
+            if (!immediate) delay(320L)
+            val draft = _uiState.value.activeObject ?: return@launch
+            val baseline = draft.dailyNoteDraft ?: return@launch
+            var previousWrite = baseline.lastWrite
+            var submitted = draft
+            try {
+                while (true) {
+                    val before = previousWrite?.submittedSummary ?: baseline.originalSummary
+                    val meta = dailyNoteDraftMetaPatch(before, submitted.objectSummary)
+                    if (previousWrite == null && meta.length() == 0 &&
+                        !dailyNoteDraftBlocksChanged(baseline.originalBlocks, submitted.blocks)
+                    ) {
+                        if (baseline.saveFailed) {
+                            _uiState.update { st ->
+                                if (st.activeObject !== submitted) st
+                                else st.copy(activeObject = submitted.copy(dailyNoteDraft = baseline.copy(saveFailed = false)))
+                            }
+                        }
+                        return@launch
+                    }
+
+                    val prior = previousWrite
+                    val saved = withContext(Dispatchers.IO) {
+                        app.runtimeMutex.withLock {
+                            if (!isActiveEditor(submitted)) return@withLock null
+                            writeDailyNoteDraftLocked(submitted, meta, prior)
+                        }
+                    } ?: return@launch
+                    previousWrite = saved
+                    val latest = _uiState.value.activeObject ?: return@launch
+                    if (latest.dailyNoteDraft?.originalBlocks !== baseline.originalBlocks) return@launch
+                    if (latest.blocks == submitted.blocks && latest.objectSummary == submitted.objectSummary) {
+                        _uiState.update { st ->
+                            if (st.activeObject !== latest) st
+                            else st.copy(
+                                activeObject = saved.detail,
+                                bannerMessage = st.bannerMessage?.takeUnless { it.startsWith("デイリーノート保存エラー:") },
+                            )
+                        }
+                        if (_uiState.value.activeObject === saved.detail) {
+                            refreshHomeQuietly()
+                            val state = _uiState.value
+                            if (state.currentTab == MobileTab.Calendar) {
+                                loadCalendarForSelectedDate(state.selectedDate)
+                            }
+                            scheduleForegroundAutoSync()
+                            return@launch
+                        }
+                    }
+                    submitted = _uiState.value.activeObject?.takeIf {
+                        it.dailyNoteDraft?.originalBlocks === baseline.originalBlocks
+                    } ?: return@launch
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _uiState.update { st ->
+                    val current = st.activeObject
+                    if (current == null || current.dailyNoteDraft?.originalBlocks !== baseline.originalBlocks) st
+                    else st.copy(
+                        activeObject = current.copy(dailyNoteDraft = baseline.copy(saveFailed = true, lastWrite = previousWrite)),
+                        bannerMessage = "デイリーノート保存エラー: ${e.message}",
+                    )
                 }
             }
         }
     }
 
+    private fun dailyNoteDraftMetaPatch(before: ObjectSummaryUi, after: ObjectSummaryUi): JSONObject =
+        JSONObject().apply {
+            if (after.title.isNotBlank() && before.title != after.title) put("title", after.title)
+            val subtitle = after.subtitle.ifBlank { "" }
+            if (before.subtitle.ifBlank { "" } != subtitle) put("subtitle", subtitle)
+            if (before.pinned != after.pinned) put("pinned", after.pinned)
+            if (before.coverColor != after.coverColor) put("coverColor", after.coverColor ?: JSONObject.NULL)
+            if (before.tagIds != after.tagIds) put("tagIds", JSONArray(after.tagIds))
+            if (before.rawPropertiesJson != after.rawPropertiesJson) put("properties", JSONObject(after.rawPropertiesJson))
+        }
+
+    private fun writeDailyNoteDraftLocked(
+        draft: ObjectDetailUi,
+        meta: JSONObject,
+        prior: DailyNoteDraftWriteUi?,
+    ): DailyNoteDraftWriteUi {
+        val baseline = requireNotNull(draft.dailyNoteDraft)
+        val summary = draft.objectSummary
+        val date = requireNotNull(summary.dailyDate)
+        var persisted = if (prior == null) {
+            val result = GapacitiesNative.rpcObject(
+                "createDailyNoteFromDraft",
+                JSONObject()
+                    .put("spaceId", summary.spaceId)
+                    .put("typeId", summary.typeId)
+                    .put("dailyDate", date)
+                    .put("title", summary.title.ifBlank { baseline.originalSummary.title })
+                    .put("subtitle", summary.subtitle.ifBlank { "" })
+                    .put("pinned", summary.pinned)
+                    .put("icon", summary.icon)
+                    .put("coverColor", summary.coverColor)
+                    .put("coverMediaId", summary.coverMediaId)
+                    .put("wideMode", summary.wideMode)
+                    .put("properties", JSONObject(summary.rawPropertiesJson))
+                    .put("tagIds", JSONArray(summary.tagIds))
+                    .put("collectionIds", JSONArray(summary.collectionIds))
+                    .put("initialBlocks", draft.blocks.toBlockInputs()),
+            )
+            val detail = GapacitiesParsers.parseObjectDetail(result.getJSONObject("detail"))
+            if (result.getBoolean("created")) {
+                return DailyNoteDraftWriteUi(detail, summary, draft.blocks, createdHere = true)
+            }
+            detail
+        } else {
+            GapacitiesParsers.parseObjectDetail(
+                GapacitiesNative.rpcObject(
+                    "getDailyNoteOrDraft",
+                    JSONObject().put("spaceId", summary.spaceId).put("date", date),
+                )
+            ).also {
+                check(it.objectSummary.id == prior.detail.objectSummary.id) {
+                    "別の端末でこの日誌が置き換えられました。"
+                }
+            }
+        }
+
+        val remote = persisted.objectSummary
+        check(remote.isConfidential == summary.isConfidential) {
+            "別の端末で日誌の機密設定が変更されました。"
+        }
+        if (prior?.createdHere != true || prior.detail.objectSummary.revision != remote.revision) {
+            val before = prior?.detail?.objectSummary ?: baseline.originalSummary
+            // Refuse concurrent changes to the same field while preserving all untouched metadata.
+            fun preserveRemote(field: String, previous: Any?, current: Any?, wanted: Any?) {
+                check(!meta.has(field) || current == previous || current == wanted) {
+                    "同じ日誌の項目が別の端末で更新されました。"
+                }
+            }
+            preserveRemote("title", before.title, remote.title, summary.title)
+            preserveRemote("subtitle", before.subtitle, remote.subtitle, summary.subtitle.ifBlank { "" })
+            preserveRemote("coverColor", before.coverColor, remote.coverColor, summary.coverColor)
+            preserveRemote("properties", before.propertiesMap, remote.propertiesMap, summary.propertiesMap)
+        }
+        if (meta.has("tagIds")) {
+            val localTags = prior?.submittedSummary?.tagIds ?: baseline.originalSummary.tagIds
+            val removed = localTags.toSet() - summary.tagIds.toSet()
+            val added = summary.tagIds - localTags.toSet()
+            meta.put("tagIds", JSONArray((remote.tagIds - removed + added).distinct()))
+        }
+        val nextBlocks = when {
+            prior?.submittedBlocks == draft.blocks -> persisted.blocks
+            prior?.createdHere == true -> draft.blocks
+            else -> {
+                val writtenIds = prior?.let {
+                    mergeDailyNoteDraftBlocks(emptyList(), baseline.originalBlocks, it.submittedBlocks)
+                        .mapTo(mutableSetOf(), BlockUi::id)
+                }.orEmpty()
+                mergeDailyNoteDraftBlocks(persisted.blocks, baseline.originalBlocks, draft.blocks, writtenIds)
+            }
+        }
+        if (prior != null) {
+            check(!dailyNoteDraftHasBlockConflict(prior.detail.blocks, persisted.blocks, nextBlocks)) {
+                "同じ日誌の本文が別の端末で更新されました。"
+            }
+        }
+        if (meta.length() > 0) {
+            meta.put("id", remote.id).put("expectedRevision", remote.revision)
+            persisted = GapacitiesParsers.parseObjectDetail(GapacitiesNative.rpcObject("updateObjectMeta", meta))
+        }
+        if (nextBlocks != persisted.blocks) {
+            persisted = GapacitiesParsers.parseObjectDetail(
+                GapacitiesNative.rpcObject(
+                    "saveObjectBlocks",
+                    JSONObject()
+                        .put("objectId", remote.id)
+                        .put("expectedRevision", persisted.objectSummary.revision)
+                        .put("blocks", nextBlocks.toBlockInputs()),
+                )
+            )
+        }
+        return DailyNoteDraftWriteUi(persisted, summary, draft.blocks, createdHere = prior?.createdHere == true)
+    }
+
+    private fun List<BlockUi>.toBlockInputs(): JSONArray = JSONArray().also { array ->
+        forEach { array.put(it.toBlockInputJson()) }
+    }
+
     fun loadCalendarForSelectedDate(dateIso: String) {
-        val sid = _uiState.value.activeSpace?.id ?: return
         val localDate = runCatching { LocalDate.parse(dateIso) }.getOrDefault(LocalDate.now())
         val ym = YearMonth.from(localDate)
-        val start = ym.atDay(1).toString()
-        val end = ym.atEndOfMonth().toString()
-
-        _uiState.update {
-            it.copy(selectedDate = localDate.toString(), calendarYearMonth = ym.toString())
-        }
+        val started = _uiState.updateAndGet { it.startCalendarRead(localDate) }.currentCalendarRead ?: return
         viewModelScope.launch(Dispatchers.IO) {
             app.runtimeMutex.withLock {
-                runCatching {
-                    val days = GapacitiesParsers.parseCalendarRange(
+                if (_uiState.value.currentCalendarRead !== started) return@withLock
+                val days = runCatching {
+                    GapacitiesParsers.parseCalendarRange(
                         GapacitiesNative.rpcArray(
                             "getCalendarRange",
                             JSONObject()
-                                .put("spaceId", sid)
-                                .put("startDate", start)
-                                .put("endDate", end)
+                                .put("spaceId", started.spaceId)
+                                .put("startDate", ym.atDay(1).toString())
+                                .put("endDate", ym.atEndOfMonth().toString())
                         )
                     )
-                    val detail = GapacitiesParsers.parseCalendarDayDetail(
+                }.getOrDefault(emptyList())
+                val detail = runCatching {
+                    GapacitiesParsers.parseCalendarDayDetail(
                         GapacitiesNative.rpcObject(
                             "getCalendarDay",
                             JSONObject()
-                                .put("spaceId", sid)
+                                .put("spaceId", started.spaceId)
                                 .put("date", localDate.toString())
                         )
                     )
-                    _uiState.update {
-                        it.copy(calendarDays = days, selectedDayDetail = detail)
-                    }
-                }
+                }.getOrNull()
+                _uiState.update { it.finishCalendarRead(started, days, detail) }
             }
         }
     }
@@ -1375,7 +1807,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     if (rep.pulledCommits > 0 || rep.appliedNormalOps > 0 || rep.appliedConfidentialOps > 0) {
                         loadBootstrapLocked(_uiState.value.activeSpace?.id)
                         val openObj = _uiState.value.activeObject
-                        if (openObj != null && saveDebounceJob?.isActive != true) {
+                        if (openObj != null && openObj.dailyNoteDraft == null && saveDebounceJob?.isActive != true) {
                             runCatching {
                                 val fresh = GapacitiesParsers.parseObjectDetail(
                                     GapacitiesNative.rpcObject(
@@ -1384,7 +1816,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                     )
                                 )
                                 if (fresh.objectSummary.revision > openObj.objectSummary.revision) {
-                                    _uiState.update { it.copy(activeObject = fresh) }
+                                    _uiState.update { if (it.activeObject === openObj) it.copy(activeObject = fresh) else it }
                                 }
                             }
                         }

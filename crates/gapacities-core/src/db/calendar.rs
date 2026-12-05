@@ -19,6 +19,23 @@ use super::Database;
 impl Database {
     // ---------- Calendar & Daily Notes ----------
 
+    pub fn find_daily_note(
+        &self,
+        space_id: &str,
+        date: &str,
+        dek: Option<&[u8; 32]>,
+    ) -> AppResult<Option<ObjectDetail>> {
+        let valid_date = security::validate_date_yyyy_mm_dd(date)?;
+        let id: Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT id FROM objects WHERE space_id = ?1 AND daily_date = ?2 AND deleted_at IS NULL",
+            )?
+            .query_row(params![space_id, valid_date], |r| r.get(0))
+            .optional()?;
+        id.map(|id| self.get_object_detail(&id, dek)).transpose()
+    }
+
     pub fn get_or_create_daily_note(
         &mut self,
         space_id: &str,
@@ -26,17 +43,8 @@ impl Database {
         dek: Option<&[u8; 32]>,
     ) -> AppResult<ObjectDetail> {
         let valid_date = security::validate_date_yyyy_mm_dd(date)?;
-        let existing_id: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM objects WHERE space_id = ?1 AND daily_date = ?2 AND deleted_at IS NULL",
-                params![space_id, valid_date],
-                |r| r.get(0),
-            )
-            .optional()?;
-
-        if let Some(id) = existing_id {
-            return self.get_object_detail(&id, dek);
+        if let Some(detail) = self.find_daily_note(space_id, &valid_date, dek)? {
+            return Ok(detail);
         }
 
         let (daily_type_id, ui_json): (String, String) = self.conn.query_row(
@@ -341,18 +349,7 @@ impl Database {
         dek: Option<&[u8; 32]>,
     ) -> AppResult<CalendarDayDetail> {
         let valid_date = security::validate_date_yyyy_mm_dd(date)?;
-        let daily_id: Option<String> = self
-            .conn
-            .prepare_cached(
-                "SELECT id FROM objects WHERE space_id = ?1 AND daily_date = ?2 AND deleted_at IS NULL",
-            )?
-            .query_row(params![space_id, valid_date], |r| r.get(0))
-            .optional()?;
-
-        let daily_note = match daily_id {
-            Some(ref id) => Some(self.get_object_detail(id, dek)?),
-            None => None,
-        };
+        let daily_note = self.find_daily_note(space_id, &valid_date, dek)?;
 
         // Created today in local calendar date (`created_day`, excluding daily notes)
         let mut created_today: Vec<ObjectSummary> = Vec::new();
@@ -377,7 +374,8 @@ impl Database {
         self.hydrate_object_summaries(&mut created_today)?;
 
         // Preload source IDs linking to this day's Daily Note once (eliminates N+1 confidential check!)
-        let linked_to_daily: HashSet<String> = if let Some(ref did) = daily_id {
+        let linked_to_daily: HashSet<String> = if let Some(detail) = &daily_note {
+            let did = &detail.object.id;
             let mut lstmt = self.conn.prepare_cached(
                 "SELECT DISTINCT source_object_id FROM object_links WHERE target_object_id = ?1",
             )?;

@@ -19,34 +19,51 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.MergeType
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.gapacities.mobile.data.*
 import io.gapacities.mobile.ui.StudioUiState
+import io.gapacities.mobile.ui.editorStateKey
 import io.gapacities.mobile.ui.components.CapacitiesSheetDragHandle
 import io.gapacities.mobile.ui.components.HardenedIncognitoEditText
+import io.gapacities.mobile.ui.components.StudioHeader
+import io.gapacities.mobile.ui.components.StudioHeaderButton
+import io.gapacities.mobile.ui.components.StudioIcons
+import io.gapacities.mobile.ui.components.StudioMode
+import io.gapacities.mobile.ui.components.StudioModePicker
+import io.gapacities.mobile.ui.components.WorkspaceGlyph
 import io.gapacities.mobile.ui.theme.CAPACITIES_ACCENT_NAMES
 import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
 import io.gapacities.mobile.ui.theme.resolveCapacitiesAccent
 import org.json.JSONObject
+
+private enum class ObjectPanel(val mode: StudioMode) {
+    Properties(StudioMode("プロパティ", StudioIcons.Fields)),
+    Content(StudioMode("本文", StudioIcons.Content)),
+    Links(StudioMode("グラフ", StudioIcons.Graph)),
+}
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun ObjectEditorScreen(
     state: StudioUiState,
     detail: ObjectDetailUi,
+    keyboardVisible: Boolean,
     getCachedBitmap: (String) -> Bitmap?,
     onBack: () -> Unit,
     onUpdateMeta: (
@@ -58,6 +75,8 @@ fun ObjectEditorScreen(
         propertyPatch: Pair<String, Any?>?,
     ) -> Unit,
     onUpdateBlocks: (List<BlockUi>, Boolean) -> Unit,
+    onQuickNoteChange: (String) -> Unit,
+    onDismissQuickNote: () -> Unit,
     onToggleConfidential: () -> Unit,
     onDeleteObject: () -> Unit,
     onOpenLinkedObject: (String) -> Unit,
@@ -69,17 +88,32 @@ fun ObjectEditorScreen(
     onLoadRevisions: () -> Unit,
     onRestoreRevision: (String) -> Unit,
     onDismissConflictBackups: () -> Unit,
+    onRetryDailyNoteSave: () -> Unit,
+    onDiscardDailyNoteDraft: () -> Unit,
 ) {
-    BackHandler(onBack = onBack)
-
     val cap = LocalCapacitiesColors.current
     val obj = detail.objectSummary
+    val editorKey = obj.editorStateKey()
     val objectType = remember(state.objectTypes, obj.typeId) {
         state.objectTypes.firstOrNull { it.id == obj.typeId }
     }
     val typeAccent = resolveCapacitiesAccent(obj.typeColor, cap.mode.isDark)
 
-    var focusedBlockIndex by remember(obj.id) { mutableIntStateOf(0) }
+    var panel by rememberSaveable(editorKey) { mutableStateOf(ObjectPanel.Content) }
+    var showObjectMenu by remember(editorKey) { mutableStateOf(false) }
+    var showDeleteConfirmation by remember(editorKey) { mutableStateOf(false) }
+    var showFormatting by rememberSaveable(editorKey) { mutableStateOf(false) }
+    val showQuickNote = state.startQuickNote
+    val quickNote = state.quickNoteDraft
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val leaveEditor = {
+        keyboard?.hide()
+        focusManager.clearFocus()
+        onBack()
+    }
+    BackHandler(onBack = leaveEditor)
+    var focusedBlockIndex by rememberSaveable(editorKey) { mutableIntStateOf(0) }
     var showTagSheet by remember { mutableStateOf(false) }
     var showMentionSheet by remember { mutableStateOf(false) }
     var showRevisionsSheet by remember { mutableStateOf(false) }
@@ -100,79 +134,36 @@ fun ObjectEditorScreen(
     val bitmapTick = state.renderedBitmapsVersion
 
     Scaffold(
+        modifier = Modifier.imePadding(),
         containerColor = cap.bgCanvas,
         topBar = {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(cap.bgSurface)
-                    .statusBarsPadding()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                            contentDescription = "戻る",
-                            tint = cap.textPrimary,
-                        )
+            StudioHeader(
+                onBack = leaveEditor,
+                center = {
+                    StudioModePicker(ObjectPanel.entries.map { it.mode }, panel.ordinal) { index ->
+                        val nextPanel = ObjectPanel.entries[index]
+                        if (panel != nextPanel) {
+                            keyboard?.hide()
+                            focusManager.clearFocus()
+                            panel = nextPanel
+                        }
                     }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(typeAccent.softBg)
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                    ) {
-                        Text(
-                            text = "${obj.typeIcon} ${obj.typeName}",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = typeAccent.fg,
-                        )
-                    }
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { onUpdateMeta(null, null, !obj.pinned, null, null, null) }) {
-                        Icon(
-                            imageVector = if (obj.pinned) Icons.Outlined.Star else Icons.Outlined.StarBorder,
-                            contentDescription = "ピン留め",
-                            tint = if (obj.pinned) cap.confidentialAmber else cap.textSecondary,
-                        )
-                    }
-                    IconButton(onClick = onToggleConfidential) {
-                        Icon(
-                            imageVector = if (obj.isConfidential) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
-                            contentDescription = "機密保護ドメイン切替",
-                            tint = if (obj.isConfidential) cap.confidentialAmber else cap.textSecondary,
-                        )
-                    }
-                    IconButton(
+                },
+                end = {
+                    StudioHeaderButton(
+                        StudioIcons.Menu, "オブジェクトの操作",
+                        tint = if (detail.hasConflictBackups) cap.confidentialAmber else cap.textPrimary,
                         onClick = {
-                            onLoadRevisions()
-                            showRevisionsSheet = true
+                            keyboard?.hide()
+                            focusManager.clearFocus()
+                            showObjectMenu = true
                         },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.History,
-                            contentDescription = "履歴・競合バックアップ",
-                            tint = if (detail.hasConflictBackups) cap.confidentialAmber else cap.textSecondary,
-                        )
-                    }
-                    IconButton(onClick = onDeleteObject) {
-                        Icon(
-                            imageVector = Icons.Outlined.DeleteOutline,
-                            contentDescription = "ゴミ箱へ移動",
-                            tint = cap.dangerRed,
-                        )
-                    }
-                }
-            }
+                    )
+                },
+            )
         },
         bottomBar = {
-            CapacitiesEditorFormattingBar(
+            if (panel == ObjectPanel.Content && !showQuickNote && (keyboardVisible || showFormatting)) EditorFormattingBar(
                 blocks = detail.blocks,
                 focusedIndex = focusedBlockIndex.coerceIn(0, (detail.blocks.size - 1).coerceAtLeast(0)),
                 onMutateBlocks = { next -> onUpdateBlocks(next, true) },
@@ -187,9 +178,27 @@ fun ObjectEditorScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
+            contentPadding = PaddingValues(
+                start = 17.dp, end = 17.dp,
+                top = if (panel == ObjectPanel.Links) 14.dp else 27.dp,
+                bottom = 20.dp,
+            ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (detail.dailyNoteDraft?.saveFailed == true) {
+                item {
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                            .background(cap.confidentialAmberSoft).padding(10.dp),
+                    ) {
+                        Text("デイリーノートを保存できませんでした。", color = cap.textPrimary)
+                        Row(Modifier.align(Alignment.End)) {
+                            TextButton(onClick = onDiscardDailyNoteDraft) { Text("下書きを破棄") }
+                            TextButton(onClick = onRetryDailyNoteSave) { Text("再試行") }
+                        }
+                    }
+                }
+            }
             // 1. Automatic Conflict Backup Banner (Zero Silent Overwrite Guarantee)
             if (detail.hasConflictBackups) {
                 item {
@@ -203,7 +212,7 @@ fun ObjectEditorScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
-                            imageVector = Icons.Outlined.MergeType,
+                            imageVector = Icons.AutoMirrored.Outlined.MergeType,
                             contentDescription = null,
                             tint = cap.confidentialAmber,
                         )
@@ -233,16 +242,47 @@ fun ObjectEditorScreen(
                 }
             }
 
-            // 2. Title & Subtitle (Hardened Incognito IME)
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (panel != ObjectPanel.Links) item {
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Row(
+                        modifier = Modifier.padding(bottom = 4.dp),
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(62.dp)
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(cap.bgElevated)
+                                .border(0.8.dp, cap.borderSubtle, RoundedCornerShape(13.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            WorkspaceGlyph(
+                                obj.icon ?: obj.typeIcon,
+                                if (obj.typeSlug == "page") cap.textSecondary else typeAccent.fg,
+                                size = 30.dp,
+                            )
+                        }
+                        Text(
+                            obj.typeName,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(cap.bgSurface)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            color = cap.textSecondary,
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        if (obj.isConfidential) {
+                            Icon(Icons.Outlined.Lock, "機密", tint = cap.confidentialAmber, modifier = Modifier.size(16.dp))
+                        }
+                    }
                     HardenedIncognitoEditText(
                         value = obj.title,
                         onValueChange = { next -> onUpdateMeta(next, null, null, null, null, null) },
                         hint = "無題の${obj.typeName}",
                         textColor = cap.textPrimary,
                         hintColor = cap.textMuted,
-                        textSizeSp = 24f,
+                        textSizeSp = 29f,
                         isBold = true,
                         singleLine = true,
                     )
@@ -258,111 +298,120 @@ fun ObjectEditorScreen(
                 }
             }
 
-            // 3. Tags Row
-            item {
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    items(obj.tagIds, key = { "obj_tag_$it" }) { tid ->
-                        val tag = state.tags.firstOrNull { it.id == tid }
-                        if (tag != null) {
-                            val ac = resolveCapacitiesAccent(tag.color, cap.mode.isDark)
+            if (panel != ObjectPanel.Links) {
+                item {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        items(obj.tagIds, key = { "obj_tag_$it" }) { tid ->
+                            val tag = state.tags.firstOrNull { it.id == tid }
+                            if (tag != null) {
+                                val ac = resolveCapacitiesAccent(tag.color, cap.mode.isDark)
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(ac.softBg)
+                                        .clickable {
+                                            onUpdateMeta(null, null, null, null, obj.tagIds - tid, null)
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("#${tag.name}", fontSize = 12.sp, color = ac.fg)
+                                    Spacer(Modifier.width(4.dp))
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = "外す",
+                                        tint = ac.fg,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                }
+                            }
+                        }
+                        item {
                             Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(ac.softBg)
-                                    .clickable {
-                                        onUpdateMeta(null, null, null, null, obj.tagIds - tid, null)
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    .background(cap.bgSurface)
+                                    .border(1.dp, cap.borderSubtle, RoundedCornerShape(8.dp))
+                                    .clickable { showTagSheet = true }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
-                                Text("#${tag.name}", fontSize = 12.sp, color = ac.fg)
-                                Spacer(Modifier.width(4.dp))
                                 Icon(
-                                    imageVector = Icons.Outlined.Close,
-                                    contentDescription = "外す",
-                                    tint = ac.fg,
-                                    modifier = Modifier.size(12.dp),
+                                    Icons.Outlined.LocalOffer, null,
+                                    tint = cap.textSecondary, modifier = Modifier.size(13.dp),
                                 )
+                                Text("タグを追加", fontSize = 12.sp, color = cap.textSecondary)
                             }
                         }
                     }
-                    item {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(cap.bgSurface)
-                                .border(1.dp, cap.borderSubtle, RoundedCornerShape(8.dp))
-                                .clickable { showTagSheet = true }
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                        ) {
-                            Text("+ タグ", fontSize = 12.sp, color = cap.textSecondary)
-                        }
-                    }
                 }
+
             }
 
-            // 4. Capacities Object Properties Schema Section
-            val schema = objectType?.propertiesSchema.orEmpty()
-            if (schema.isNotEmpty()) {
-                item {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(cap.bgSurface)
-                            .border(1.dp, cap.borderSubtle, RoundedCornerShape(14.dp))
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            text = "プロパティ",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = cap.textMuted,
-                        )
-                        schema.forEach { prop ->
-                            val rawVal = obj.propertiesMap[prop.key].orEmpty()
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = prop.label,
-                                    fontSize = 13.sp,
-                                    color = cap.textSecondary,
-                                    modifier = Modifier.width(105.dp),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (prop.propType == "checkbox") {
-                                    Checkbox(
-                                        checked = rawVal == "true",
-                                        onCheckedChange = { checked ->
-                                            onUpdateMeta(null, null, null, null, null, prop.key to checked)
-                                        },
+            if (panel == ObjectPanel.Properties) {
+                val schema = objectType?.propertiesSchema.orEmpty()
+                if (schema.isNotEmpty()) {
+                    item {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(cap.bgSurface)
+                                .border(1.dp, cap.borderSubtle, RoundedCornerShape(14.dp))
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "プロパティ",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = cap.textMuted,
+                            )
+                            schema.forEach { prop ->
+                                val rawVal = obj.propertiesMap[prop.key].orEmpty()
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = prop.label,
+                                        fontSize = 13.sp,
+                                        color = cap.textSecondary,
+                                        modifier = Modifier.width(105.dp),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
-                                } else {
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(cap.bgElevated)
-                                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                                    ) {
-                                        HardenedIncognitoEditText(
-                                            value = rawVal,
-                                            onValueChange = { v ->
-                                                onUpdateMeta(null, null, null, null, null, prop.key to v)
+                                    if (prop.propType == "checkbox") {
+                                        Checkbox(
+                                            checked = rawVal == "true",
+                                            onCheckedChange = { checked ->
+                                                onUpdateMeta(null, null, null, null, null, prop.key to checked)
                                             },
-                                            hint = prop.propType,
-                                            textColor = cap.textPrimary,
-                                            hintColor = cap.textMuted,
-                                            textSizeSp = 13f,
-                                            singleLine = true,
                                         )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(cap.bgElevated)
+                                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        ) {
+                                            HardenedIncognitoEditText(
+                                                value = rawVal,
+                                                onValueChange = { v ->
+                                                    onUpdateMeta(null, null, null, null, null, prop.key to v)
+                                                },
+                                                hint = prop.propType,
+                                                textColor = cap.textPrimary,
+                                                hintColor = cap.textMuted,
+                                                textSizeSp = 13f,
+                                                singleLine = true,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -371,8 +420,60 @@ fun ObjectEditorScreen(
                 }
             }
 
-            // 5. Canonical Block AST Editor Stream
-            itemsIndexed(
+            if (panel == ObjectPanel.Content && showQuickNote) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(cap.accentPrimarySoft)
+                            .padding(12.dp),
+                    ) {
+                        Text("今日の日誌に追記", style = MaterialTheme.typography.titleSmall, color = cap.textPrimary)
+                        HardenedIncognitoEditText(
+                            value = quickNote,
+                            onValueChange = onQuickNoteChange,
+                            hint = "メモを入力",
+                            textColor = cap.textPrimary,
+                            hintColor = cap.textSecondary,
+                            modifier = Modifier.heightIn(min = 54.dp, max = 160.dp),
+                            focusOnAttach = true,
+                        )
+                        Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            TextButton(onClick = {
+                                onDismissQuickNote()
+                                keyboard?.hide()
+                            }) {
+                                Text("閉じる")
+                            }
+                            Button(
+                                enabled = quickNote.isNotBlank(),
+                                onClick = {
+                                    val note = quickNote.trim()
+                                    val blocks = detail.blocks
+                                    val lastBlock = blocks.lastOrNull()
+                                    val updatedBlocks = if (lastBlock?.let {
+                                            it.blockType == "paragraph" && it.content.isBlank() &&
+                                                it.assetId == null && it.mediaId == null
+                                        } == true
+                                    ) {
+                                        blocks.dropLast(1) + lastBlock.copy(content = note)
+                                    } else {
+                                        blocks + newTextBlock(obj.id, blocks.size, content = note)
+                                    }
+                                    onUpdateBlocks(updatedBlocks, true)
+                                    focusedBlockIndex = updatedBlocks.lastIndex
+                                    onDismissQuickNote()
+                                    keyboard?.hide()
+                                },
+                            ) {
+                                Text("追記")
+                            }
+                        }
+                    }
+                }
+            }
+            if (panel == ObjectPanel.Content) itemsIndexed(
                 items = detail.blocks,
                 key = { idx, blk -> blk.id.ifBlank { "draft_blk_$idx" } },
             ) { index, blk ->
@@ -400,54 +501,167 @@ fun ObjectEditorScreen(
                 )
             }
 
-            // 6. Backlinks Section (Capacities Bidirectional Graph Context)
-            if (detail.backlinks.isNotEmpty()) {
-                item {
-                    HorizontalDivider(color = cap.borderSubtle, modifier = Modifier.padding(vertical = 8.dp))
-                    Text(
-                        text = "バックリンク (${detail.backlinks.size})",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = cap.textSecondary,
-                        modifier = Modifier.padding(bottom = 6.dp),
-                    )
-                }
-                items(detail.backlinks, key = { "${it.sourceObjectId}_${it.updatedAt}" }) { bl ->
-                    val ac = resolveCapacitiesAccent(bl.sourceTypeColor, cap.mode.isDark)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(cap.bgSurface)
-                            .border(1.dp, cap.borderSubtle, RoundedCornerShape(12.dp))
-                            .clickable { onOpenLinkedObject(bl.sourceObjectId) }
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
+            if (panel == ObjectPanel.Links) {
+                item { ObjectLinkDiagram(detail, onOpenLinkedObject) }
+                if (detail.backlinks.isEmpty() && detail.outgoingLinks.isEmpty()) {
+                    item {
                         Text(
-                            text = "${bl.sourceTypeIcon} ${bl.sourceTitle.ifBlank { "無題" }}",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = ac.fg,
+                            "リンクされたオブジェクトはありません",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = cap.textSecondary,
                         )
-                        if (bl.contextSnippet.isNotBlank()) {
-                            Text(
-                                text = bl.contextSnippet,
-                                fontSize = 12.sp,
-                                color = cap.textSecondary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                    }
+                }
+                if (detail.outgoingLinks.isNotEmpty()) {
+                    item {
+                        Text("リンク先", style = MaterialTheme.typography.titleSmall, color = cap.textPrimary)
+                    }
+                    items(detail.outgoingLinks.distinctBy { it.id }, key = { "outgoing_${it.id}" }) { linked ->
+                        TextButton(onClick = { onOpenLinkedObject(linked.id) }) {
+                            WorkspaceGlyph(linked.typeIcon, cap.accentPrimary)
+                            Spacer(Modifier.width(8.dp))
+                            Text(linked.title.ifBlank { "無題" })
                         }
                     }
                 }
-            }
+                if (detail.backlinks.isNotEmpty()) {
+                    item {
+                        HorizontalDivider(color = cap.borderSubtle, modifier = Modifier.padding(vertical = 8.dp))
+                        Text(
+                            text = "バックリンク (${detail.backlinks.size})",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = cap.textSecondary,
+                            modifier = Modifier.padding(bottom = 6.dp),
+                        )
+                    }
+                    items(detail.backlinks, key = { "${it.sourceObjectId}_${it.updatedAt}" }) { bl ->
+                        val ac = resolveCapacitiesAccent(bl.sourceTypeColor, cap.mode.isDark)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(cap.bgSurface)
+                                .border(1.dp, cap.borderSubtle, RoundedCornerShape(12.dp))
+                                .clickable { onOpenLinkedObject(bl.sourceObjectId) }
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                WorkspaceGlyph(bl.sourceTypeIcon, ac.fg)
+                                Text(
+                                    text = bl.sourceTitle.ifBlank { "無題" },
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ac.fg,
+                                )
+                            }
+                            if (bl.contextSnippet.isNotBlank()) {
+                                Text(
+                                    text = bl.contextSnippet,
+                                    fontSize = 12.sp,
+                                    color = cap.textSecondary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
 
-            item { Spacer(Modifier.height(48.dp)) }
+            }
+            item { Spacer(Modifier.height(20.dp)) }
         }
     }
 
     // Inline Tag Picker / Creator Sheet (`#[[tagId|name]]` + Object Tag)
+    if (showObjectMenu) {
+        ModalBottomSheet(
+            onDismissRequest = { showObjectMenu = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = cap.bgSurface,
+            shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
+            dragHandle = { CapacitiesSheetDragHandle() },
+        ) {
+            Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 12.dp)) {
+                Text(
+                    "オブジェクトの操作",
+                    modifier = Modifier.padding(start = 10.dp, bottom = 6.dp),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = cap.textPrimary,
+                )
+                DropdownMenuItem(
+                    text = { Text(if (showFormatting) "編集ツールを閉じる" else "編集ツールを表示") },
+                    leadingIcon = { Icon(Icons.Outlined.Edit, null) },
+                    onClick = {
+                        showObjectMenu = false
+                        panel = ObjectPanel.Content
+                        showFormatting = !showFormatting
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(if (obj.pinned) "ピン留めを解除" else "ピン留め") },
+                    leadingIcon = { Icon(Icons.Outlined.PushPin, null) },
+                    onClick = {
+                        showObjectMenu = false
+                        onUpdateMeta(null, null, !obj.pinned, null, null, null)
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text(if (obj.isConfidential) "機密保護を解除" else "機密として保護") },
+                    leadingIcon = { Icon(Icons.Outlined.Lock, null) },
+                    enabled = detail.dailyNoteDraft == null,
+                    onClick = {
+                        showObjectMenu = false
+                        onToggleConfidential()
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("変更履歴") },
+                    leadingIcon = { Icon(Icons.Outlined.History, null) },
+                    enabled = detail.dailyNoteDraft == null,
+                    onClick = {
+                        showObjectMenu = false
+                        onLoadRevisions()
+                        showRevisionsSheet = true
+                    },
+                )
+                HorizontalDivider(color = cap.borderSubtle)
+                DropdownMenuItem(
+                    text = { Text("ゴミ箱へ移動", color = cap.dangerRed) },
+                    leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null, tint = cap.dangerRed) },
+                    enabled = detail.dailyNoteDraft == null,
+                    onClick = {
+                        showObjectMenu = false
+                        showDeleteConfirmation = true
+                    },
+                )
+            }
+        }
+    }
+
+    if (showDeleteConfirmation) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirmation = false },
+            title = { Text("オブジェクトをゴミ箱へ移動しますか？") },
+            text = { Text(obj.title.ifBlank { "無題" }) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteConfirmation = false
+                    onDeleteObject()
+                }) {
+                    Text("ゴミ箱へ移動", color = cap.dangerRed)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirmation = false }) { Text("キャンセル") }
+            },
+        )
+    }
+
     if (showTagSheet) {
         var newTagName by remember { mutableStateOf("") }
         var newTagColor by remember { mutableStateOf("indigo") }
@@ -587,7 +801,9 @@ fun ObjectEditorScreen(
                                 .padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("${target.typeIcon} ${target.title.ifBlank { "無題" }}", color = cap.textPrimary, fontSize = 14.sp)
+                            WorkspaceGlyph(target.typeIcon, cap.accentPrimary)
+                            Spacer(Modifier.width(8.dp))
+                            Text(target.title.ifBlank { "無題" }, color = cap.textPrimary, fontSize = 14.sp)
                         }
                     }
                 }
@@ -874,7 +1090,7 @@ private fun BlockRowEditor(
                                 text = "•",
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = cap.accentPrimary,
+                                color = cap.textSecondary,
                                 modifier = Modifier.padding(top = 4.dp, end = 8.dp),
                             )
                         }
@@ -883,7 +1099,7 @@ private fun BlockRowEditor(
                                 text = "${index + 1}.",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = cap.accentPrimary,
+                                color = cap.textSecondary,
                                 modifier = Modifier.padding(top = 6.dp, end = 8.dp),
                             )
                         }
@@ -913,13 +1129,14 @@ private fun BlockRowEditor(
                             textColor = cap.textPrimary,
                             hintColor = cap.textMuted,
                             textSizeSp = when {
-                                isHeading1 -> 20f
-                                isHeading2 -> 17f
+                                isHeading1 -> 22f
+                                isHeading2 -> 19f
                                 isCode -> 13.5f
-                                else -> 15.5f
+                                else -> 16f
                             },
                             isBold = isHeading1 || isHeading2,
                             isMonospace = isCode,
+                            lineSpacingMultiplier = if (isCode) 1.18f else 1.28f,
                             onFocusChanged = { hasFocus -> if (hasFocus) onFocused() },
                         )
                     }
@@ -978,8 +1195,28 @@ private fun BlockRowEditor(
     }
 }
 
+private fun newTextBlock(
+    objectId: String,
+    position: Int,
+    type: String = "paragraph",
+    content: String = "",
+) = BlockUi(
+    id = "",
+    objectId = objectId,
+    position = position.toLong(),
+    sortKey = "",
+    blockType = type,
+    content = content,
+    checked = false,
+    mediaId = null,
+    assetId = null,
+    calloutIcon = null,
+    codeLanguage = null,
+    rawPropsJson = "{}",
+)
+
 @Composable
-private fun CapacitiesEditorFormattingBar(
+private fun EditorFormattingBar(
     blocks: List<BlockUi>,
     focusedIndex: Int,
     onMutateBlocks: (List<BlockUi>) -> Unit,
@@ -1000,20 +1237,7 @@ private fun CapacitiesEditorFormattingBar(
 
     fun appendNewBlock(type: String = "paragraph") {
         val insertAt = (focusedIndex + 1).coerceAtMost(blocks.size)
-        val blank = BlockUi(
-            id = "",
-            objectId = blocks.firstOrNull()?.objectId.orEmpty(),
-            position = insertAt.toLong(),
-            sortKey = "",
-            blockType = type,
-            content = "",
-            checked = false,
-            mediaId = null,
-            assetId = null,
-            calloutIcon = null,
-            codeLanguage = null,
-            rawPropsJson = JSONObject().toString(),
-        )
+        val blank = newTextBlock(blocks.firstOrNull()?.objectId.orEmpty(), insertAt, type)
         val next = blocks.toMutableList().also { it.add(insertAt, blank) }
         onMutateBlocks(next)
     }
@@ -1033,7 +1257,6 @@ private fun CapacitiesEditorFormattingBar(
             .background(cap.bgSurface)
             .border(1.dp, cap.borderSubtle)
             .navigationBarsPadding()
-            .imePadding()
             .horizontalScroll(rememberScrollState())
             .padding(horizontal = 10.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),

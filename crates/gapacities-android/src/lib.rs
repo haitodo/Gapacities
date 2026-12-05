@@ -781,6 +781,56 @@ pub fn dispatch_rpc_on_runtime(
         }
 
         // ---------- Daily Notes, Calendar & Tasks Hub ----------
+        "getDailyNoteOrDraft" => {
+            let sid = req_str("spaceId")?;
+            let date = req_str("date")?;
+            let dek = rt.crypto.dek().copied();
+            let db = rt.db()?;
+            let detail = match db.find_daily_note(&sid, &date, dek.as_ref())? {
+                Some(detail) => detail,
+                None => {
+                    db.preview_object_draft(PreviewObjectDraftInput {
+                        space_id: sid,
+                        type_id: None,
+                        template_id: None,
+                        daily_date: Some(date),
+                        skip_default_template: false,
+                        title_override: None,
+                    })?
+                    .detail
+                }
+            };
+            Ok(serde_json::to_value(detail)?)
+        }
+        "createDailyNoteFromDraft" => {
+            let pinned = params
+                .get("pinned")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let wide_mode = params
+                .get("wideMode")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let input: CreateObjectInput = serde_json::from_value(params)?;
+            let date = input
+                .daily_date
+                .as_deref()
+                .ok_or_else(|| AppError::Validation("Missing 'dailyDate'".into()))?;
+            let dek = rt.crypto.dek().copied();
+            let db = rt.db_mut()?;
+            if let Some(detail) = db.find_daily_note(&input.space_id, date, dek.as_ref())? {
+                return Ok(json!({ "detail": detail, "created": false }));
+            }
+            let detail = db.create_object_with_initial_state(
+                input,
+                false,
+                true,
+                wide_mode,
+                pinned,
+                dek.as_ref(),
+            )?;
+            Ok(json!({ "detail": detail, "created": true }))
+        }
         "getOrCreateDailyNote" => {
             let sid = req_str("spaceId")?;
             let date = req_str("date")?;
@@ -806,6 +856,17 @@ pub fn dispatch_rpc_on_runtime(
             let dek = rt.crypto.dek().copied();
             let day = rt.db()?.get_calendar_day(&sid, &date, dek.as_ref())?;
             Ok(serde_json::to_value(day)?)
+        }
+        "getHomeActivity" => {
+            let sid = req_str("spaceId")?;
+            let today = params.get("today").and_then(Value::as_str);
+            let dek = rt.crypto.dek().copied();
+            let dashboard = rt.db()?.get_space_dashboard(&sid, today, dek.as_ref())?;
+            Ok(json!({
+                "today": dashboard.today,
+                "availableYears": dashboard.available_years,
+                "activityDays": dashboard.activity_days,
+            }))
         }
         "listTasks" => {
             let sid = req_str("spaceId")?;

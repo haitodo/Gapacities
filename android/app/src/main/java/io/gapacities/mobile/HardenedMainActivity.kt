@@ -4,6 +4,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
@@ -14,21 +15,29 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.fragment.app.FragmentActivity
+import io.gapacities.mobile.data.ObjectDetailUi
 import io.gapacities.mobile.ui.MobileTab
 import io.gapacities.mobile.ui.StudioUiState
 import io.gapacities.mobile.ui.StudioViewModel
+import io.gapacities.mobile.ui.editorStateKey
 import io.gapacities.mobile.ui.components.*
 import io.gapacities.mobile.ui.screens.*
 import io.gapacities.mobile.ui.theme.GapacitiesTheme
@@ -70,6 +79,12 @@ class HardenedMainActivity : FragmentActivity() {
 
         setContent {
             val state by viewModel.uiState.collectAsState()
+            SideEffect {
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !state.themeMode.isDark
+                    isAppearanceLightNavigationBars = !state.themeMode.isDark
+                }
+            }
             GapacitiesTheme(mode = state.themeMode) {
                 GapacitiesStudioRoot(
                     state = state,
@@ -167,94 +182,75 @@ private fun GapacitiesStudioRoot(
         return
     }
 
+    val destinationState = rememberSaveableStateHolder()
+    val knownEditorKeys = remember { mutableSetOf<String>() }
+    val editorKeysByObjectId = remember { mutableMapOf<String, String>() }
+    val activeSummary = state.activeObject?.objectSummary
+    val activeEditorKey = activeSummary?.editorStateKey()
+    SideEffect {
+        val activeId = activeSummary?.id?.takeIf(String::isNotBlank)
+        if (activeId != null && activeEditorKey != null) editorKeysByObjectId[activeId] = activeEditorKey
+        val retainedIds = state.objectBackstack.toSet() + listOfNotNull(activeId)
+        editorKeysByObjectId.keys.retainAll(retainedIds)
+        val retainedKeys = retainedIds.map { editorKeysByObjectId[it] ?: "object/$it" }.toSet() +
+            listOfNotNull(activeEditorKey)
+        for (key in knownEditorKeys - retainedKeys) destinationState.removeState(key)
+        knownEditorKeys.retainAll(retainedKeys)
+        knownEditorKeys.addAll(retainedKeys)
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(cap.bgCanvas),
     ) {
-        val activeDetail = state.activeObject
-        if (activeDetail != null) {
-            ObjectEditorScreen(
+        val activeDetail = state.activeObject?.takeUnless { state.showSpaceOverview }
+        val visibleTab = if (state.showSpaceOverview) MobileTab.Home else state.currentTab
+        if (state.showSearchSheet) {
+            WorkspaceSearchScreen(
                 state = state,
-                detail = activeDetail,
-                getCachedBitmap = viewModel::getCachedCdrBitmap,
-                onBack = viewModel::closeActiveObject,
-                onUpdateMeta = viewModel::updateActiveObjectMetaDraft,
-                onUpdateBlocks = viewModel::updateActiveBlocks,
-                onToggleConfidential = viewModel::toggleActiveObjectConfidential,
-                onDeleteObject = viewModel::deleteActiveObjectToTrash,
-                onOpenLinkedObject = viewModel::openObject,
-                onCreateTagAndAttach = viewModel::createTagAndAttachToActive,
-                onIngestCdrImageUri = viewModel::ingestImageIntoActiveObjectViaIsolatedCdr,
-                onIngestSafAttachmentUri = viewModel::ingestSafFileIntoActiveObject,
-                onLoadOrHydrateImage = viewModel::loadOrHydrateImageAsset,
-                onHydrateAttachment = viewModel::hydrateRemoteAttachment,
-                onLoadRevisions = viewModel::loadActiveObjectRevisions,
-                onRestoreRevision = viewModel::restoreObjectRevision,
-                onDismissConflictBackups = viewModel::dismissConflictBackups,
+                onQueryChange = viewModel::updateSearchQuery,
+                onSelectObject = viewModel::openObject,
+                onDismiss = { viewModel.setSearchVisible(false) },
             )
         } else {
-            when (state.currentTab) {
-                MobileTab.Home -> CapacitiesHomeScreen(
-                    state = state,
-                    onOpenSpaceSwitcher = { viewModel.setSpaceSwitcherVisible(true) },
-                    onOpenSecurityAndSync = { viewModel.selectTab(MobileTab.SecuritySync) },
-                    onRequestBiometricStepUp = onLaunchBiometricStepUp,
-                    onLockConfidential = viewModel::lockConfidentialSessionNow,
-                    onSelectTypeFilter = viewModel::setTypeFilter,
-                    onOpenObject = viewModel::openObject,
-                    onOpenTodayDailyNote = viewModel::openTodayDailyNote,
-                    onRunQuickSync = viewModel::runSyncNow,
-                )
-
-                MobileTab.Calendar -> CalendarAndDailyScreen(
-                    state = state,
-                    onSelectDate = viewModel::loadCalendarForSelectedDate,
-                    onShiftMonth = viewModel::shiftCalendarMonth,
-                    onOpenOrCreateDailyNote = viewModel::openDailyNoteForDate,
-                    onOpenObject = viewModel::openObject,
-                )
-
-                MobileTab.Tasks -> TasksHubScreen(
-                    state = state,
-                    onToggleFilterOnlyOpen = viewModel::loadTasks,
-                    onToggleTask = viewModel::toggleTaskItem,
-                    onOpenSourceObject = viewModel::openObject,
-                )
-
-                MobileTab.SecuritySync -> SecurityAndSyncScreen(
-                    state = state,
-                    onSelectTheme = viewModel::setThemeMode,
-                    onRequestBiometricStepUp = onLaunchBiometricStepUp,
-                    onLockConfidential = viewModel::lockConfidentialSessionNow,
-                    onLockFullVault = viewModel::lockFullVaultNow,
-                    onEnableHardwareTwoFactor = viewModel::enableHardwareTwoFactor,
-                    onInitSyncGenesis = viewModel::initSyncGenesis,
-                    onRunSyncNow = viewModel::runSyncNow,
-                    onCreatePairingInvite = viewModel::createPairingInviteToken,
-                    onApprovePairingJoin = viewModel::approveIncomingPairingJoin,
-                    onPrepareJoinFromInvite = viewModel::prepareJoiningFromInvite,
-                    onCompleteJoin = viewModel::completeJoiningVault,
-                    onCancelPendingJoin = viewModel::cancelPendingJoin,
-                    onRevokeMember = viewModel::revokeDeviceMember,
-                    onRecoverFromShamir = viewModel::recoverVaultFromShamirShares,
-                )
-            }
-
-            CapacitiesFloatingBottomBar(
-                currentTab = state.currentTab,
-                openTaskCount = state.openTaskCount,
-                onSelectTab = viewModel::selectTab,
-                onLongPressHome = { viewModel.setSpaceSwitcherVisible(true) },
-                onLongPressCalendar = viewModel::openTodayDailyNote,
-                onTapCreate = { viewModel.quickCreateObject(null) },
-                onLongPressCreate = { viewModel.setQuickCreateVisible(true) },
-                onTapSearch = { viewModel.setSearchSheetVisible(true) },
-                modifier = Modifier.align(Alignment.BottomCenter),
+            BackHandler(
+                enabled = activeDetail == null && (state.showSpaceOverview || visibleTab != MobileTab.Home),
+                onBack = viewModel::toggleSpaceOverview,
             )
+            val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+            Scaffold(
+                modifier = Modifier.imePadding(),
+                containerColor = cap.bgCanvas,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                bottomBar = {
+                    if (!keyboardVisible) StudioBottomBar(
+                        currentTab = visibleTab.takeIf { activeDetail == null },
+                        openTaskCount = state.openTaskCount,
+                        onToggleHome = viewModel::toggleSpaceOverview,
+                        homeReturnsToPage = state.showSpaceOverview,
+                        onSelectTab = viewModel::selectTab,
+                        onOpenSpaceSwitcher = { viewModel.setSpaceSwitcherVisible(true) },
+                        onQuickNote = viewModel::openQuickNote,
+                        onOpenCreate = { viewModel.setQuickCreateVisible(true) },
+                        onCreatePage = { viewModel.quickCreateObject() },
+                        onOpenSearch = { viewModel.setSearchVisible(true) },
+                    )
+                },
+            ) { innerPadding ->
+                Box(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding)) {
+                    if (activeDetail != null) {
+                        destinationState.SaveableStateProvider(activeDetail.objectSummary.editorStateKey()) {
+                            StudioObjectEditor(state, activeDetail, keyboardVisible, viewModel)
+                        }
+                    } else {
+                        destinationState.SaveableStateProvider(visibleTab.name) {
+                            StudioDestination(state, visibleTab, viewModel, onLaunchBiometricStepUp)
+                        }
+                    }
+                }
+            }
         }
 
-        // Top Floating Status Toast Banner
         state.bannerMessage?.let { msg ->
             Box(
                 modifier = Modifier
@@ -290,21 +286,111 @@ private fun GapacitiesStudioRoot(
         }
 
         if (state.showQuickCreateSheet) {
-            QuickCreateTypeBottomSheet(
+            CreateObjectBottomSheet(
                 objectTypes = state.objectTypes,
-                onSelectType = { ot -> viewModel.quickCreateObject(ot.id) },
+                onQuickNote = viewModel::openQuickNote,
+                onSelectType = { type -> viewModel.quickCreateObject(type.id) },
                 onDismiss = { viewModel.setQuickCreateVisible(false) },
             )
         }
+    }
+}
 
-        if (state.showSearchSheet) {
-            SearchPaletteBottomSheet(
-                query = state.searchQuery,
-                hits = state.searchHits,
-                onQueryChange = viewModel::updateSearchQuery,
-                onSelectObject = viewModel::openObject,
-                onDismiss = { viewModel.setSearchSheetVisible(false) },
+@Composable
+private fun StudioDestination(
+    state: StudioUiState,
+    tab: MobileTab,
+    viewModel: StudioViewModel,
+    onLaunchBiometricStepUp: () -> Unit,
+) {
+    when (tab) {
+        MobileTab.Home -> SpaceHomeScreen(
+            state = state,
+            onOpenSpaceSwitcher = { viewModel.setSpaceSwitcherVisible(true) },
+            onOpenSecurityAndSync = { viewModel.selectTab(MobileTab.SecuritySync) },
+            onRequestBiometricStepUp = onLaunchBiometricStepUp,
+            onLockConfidential = viewModel::lockConfidentialSessionNow,
+            onSelectTypeFilter = viewModel::setTypeFilter,
+            onOpenObject = viewModel::openObject,
+            onOpenTodayDailyNote = viewModel::openTodayDailyNote,
+            loadActivity = viewModel::loadHomeActivity,
+            onOpenActivityDay = viewModel::openActivityDay,
+            onRunQuickSync = viewModel::runSyncNow,
+            onOpenCreate = { viewModel.setQuickCreateVisible(true) },
+            onToggleTheme = viewModel::toggleTheme,
+        )
+
+        MobileTab.Calendar -> CalendarAndDailyScreen(
+            state = state,
+            onSelectPanel = viewModel::selectCalendarPanel,
+            onSelectDate = viewModel::loadCalendarForSelectedDate,
+            onShiftMonth = viewModel::shiftCalendarMonth,
+            onOpenOrCreateDailyNote = viewModel::openDailyNoteForDate,
+            onOpenObject = viewModel::openObject,
+            onBack = viewModel::toggleSpaceOverview,
+        )
+
+        MobileTab.Tasks -> {
+            val taskType = state.objectTypes.firstOrNull { it.slug == "task" }
+            TasksHubScreen(
+                state = state,
+                onBack = viewModel::toggleSpaceOverview,
+                onCreateTask = taskType?.let { type -> { viewModel.quickCreateObject(type.id) } },
+                onToggleFilterOnlyOpen = viewModel::loadTasks,
+                onToggleTask = viewModel::toggleTaskItem,
+                onOpenSourceObject = viewModel::openObject,
             )
         }
+
+        MobileTab.SecuritySync -> SecurityAndSyncScreen(
+            state = state,
+            onSelectTheme = viewModel::setThemeMode,
+            onRequestBiometricStepUp = onLaunchBiometricStepUp,
+            onLockConfidential = viewModel::lockConfidentialSessionNow,
+            onLockFullVault = viewModel::lockFullVaultNow,
+            onEnableHardwareTwoFactor = viewModel::enableHardwareTwoFactor,
+            onInitSyncGenesis = viewModel::initSyncGenesis,
+            onRunSyncNow = viewModel::runSyncNow,
+            onCreatePairingInvite = viewModel::createPairingInviteToken,
+            onApprovePairingJoin = viewModel::approveIncomingPairingJoin,
+            onPrepareJoinFromInvite = viewModel::prepareJoiningFromInvite,
+            onCompleteJoin = viewModel::completeJoiningVault,
+            onCancelPendingJoin = viewModel::cancelPendingJoin,
+            onRevokeMember = viewModel::revokeDeviceMember,
+            onRecoverFromShamir = viewModel::recoverVaultFromShamirShares,
+        )
     }
+}
+
+@Composable
+private fun StudioObjectEditor(
+    state: StudioUiState,
+    detail: ObjectDetailUi,
+    keyboardVisible: Boolean,
+    viewModel: StudioViewModel,
+) {
+    ObjectEditorScreen(
+        state = state,
+        detail = detail,
+        keyboardVisible = keyboardVisible,
+        getCachedBitmap = viewModel::getCachedCdrBitmap,
+        onBack = viewModel::closeActiveObject,
+        onUpdateMeta = viewModel::updateActiveObjectMetaDraft,
+        onUpdateBlocks = viewModel::updateActiveBlocks,
+        onQuickNoteChange = viewModel::updateQuickNoteDraft,
+        onDismissQuickNote = viewModel::dismissQuickNote,
+        onToggleConfidential = viewModel::toggleActiveObjectConfidential,
+        onDeleteObject = viewModel::deleteActiveObjectToTrash,
+        onOpenLinkedObject = viewModel::openObject,
+        onCreateTagAndAttach = viewModel::createTagAndAttachToActive,
+        onIngestCdrImageUri = viewModel::ingestImageIntoActiveObjectViaIsolatedCdr,
+        onIngestSafAttachmentUri = viewModel::ingestSafFileIntoActiveObject,
+        onLoadOrHydrateImage = viewModel::loadOrHydrateImageAsset,
+        onHydrateAttachment = viewModel::hydrateRemoteAttachment,
+        onLoadRevisions = viewModel::loadActiveObjectRevisions,
+        onRestoreRevision = viewModel::restoreObjectRevision,
+        onDismissConflictBackups = viewModel::dismissConflictBackups,
+        onRetryDailyNoteSave = viewModel::retryDailyNoteDraftSave,
+        onDiscardDailyNoteDraft = viewModel::discardFailedDailyNoteDraft,
+    )
 }

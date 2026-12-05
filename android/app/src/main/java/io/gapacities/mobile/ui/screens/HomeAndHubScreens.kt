@@ -1,37 +1,65 @@
 package io.gapacities.mobile.ui.screens
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Backspace
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.gapacities.mobile.data.*
+import io.gapacities.mobile.ui.CalendarPanel
 import io.gapacities.mobile.ui.StudioUiState
-import io.gapacities.mobile.ui.components.CapacitiesSheetDragHandle
+import io.gapacities.mobile.ui.currentCalendarRead
+import io.gapacities.mobile.ui.components.ActivityHeatmapCard
 import io.gapacities.mobile.ui.components.HardenedIncognitoEditText
+import io.gapacities.mobile.ui.components.StudioHeader
+import io.gapacities.mobile.ui.components.StudioHeaderButton
+import io.gapacities.mobile.ui.components.StudioIcons
+import io.gapacities.mobile.ui.components.StudioMode
+import io.gapacities.mobile.ui.components.StudioModePicker
+import io.gapacities.mobile.ui.components.studioChrome
+import io.gapacities.mobile.ui.components.WorkspaceBadge
+import io.gapacities.mobile.ui.components.WorkspaceGlyph
 import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
 import io.gapacities.mobile.ui.theme.resolveCapacitiesAccent
 import java.time.LocalDate
+import java.time.YearMonth
+import java.time.format.DateTimeFormatter
+import java.time.temporal.IsoFields
+import java.util.Locale
+import kotlinx.coroutines.CancellationException
+
+private val dayLabel = DateTimeFormatter.ofPattern("M月d日（E）", Locale.JAPANESE)
+private val weekdayLabel = DateTimeFormatter.ofPattern("E", Locale.JAPANESE)
 
 @Composable
-fun CapacitiesHomeScreen(
+internal fun SpaceHomeScreen(
     state: StudioUiState,
     onOpenSpaceSwitcher: () -> Unit,
     onOpenSecurityAndSync: () -> Unit,
@@ -40,819 +68,715 @@ fun CapacitiesHomeScreen(
     onSelectTypeFilter: (String?) -> Unit,
     onOpenObject: (String) -> Unit,
     onOpenTodayDailyNote: () -> Unit,
+    loadActivity: suspend (String, LocalDate) -> HomeActivity,
+    onOpenActivityDay: (LocalDate, Boolean) -> Unit,
     onRunQuickSync: () -> Unit,
+    onOpenCreate: () -> Unit,
+    onToggleTheme: () -> Unit,
 ) {
     val cap = LocalCapacitiesColors.current
     val space = state.activeSpace
-    val sec = state.security
+    val activeType = state.objectTypes.firstOrNull { it.id == state.selectedTypeFilterId }
+    val homeListState = rememberLazyListState()
+    val isConfidentialUnlocked = state.security?.confidentialLocked == false
+    val today = LocalDate.now()
     val sync = state.syncStatus
-    val tagMap = remember(state.tags) { state.tags.associateBy { it.id } }
+    val pendingConfidential = sync?.pendingConfidentialInboxPacks ?: 0L
+    var showSettingsMenu by remember { mutableStateOf(false) }
+    var activity by remember(space?.id, isConfidentialUnlocked) { mutableStateOf<HomeActivity?>(null) }
+    var activityLoadFailed by remember(space?.id, isConfidentialUnlocked) { mutableStateOf(false) }
+    var activityRetry by remember { mutableIntStateOf(0) }
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(cap.bgCanvas),
-        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 104.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        // 1. Top Space Header + Confidential Shield + Sync & Security Pills
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(cap.bgSurface)
-                        .border(1.dp, cap.borderSubtle, RoundedCornerShape(14.dp))
-                        .clickable { onOpenSpaceSwitcher() }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(space?.icon ?: "🌌", fontSize = 18.sp)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = space?.name ?: "Workspace",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = cap.textPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Icon(
-                        imageVector = Icons.Outlined.UnfoldMore,
-                        contentDescription = null,
-                        tint = cap.textMuted,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
+    LaunchedEffect(space?.id, activeType?.id, state.homeActivityRevision, isConfidentialUnlocked, today, activityRetry) {
+        if (space == null || activeType != null) return@LaunchedEffect
+        activityLoadFailed = false
+        try {
+            activity = loadActivity(space.id, today)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            activityLoadFailed = true
+        }
+    }
 
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val confLocked = sec?.confidentialLocked != false
+    BackHandler(enabled = activeType != null) { onSelectTypeFilter(null) }
+
+    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 6.dp)
+                .heightIn(min = 48.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (activeType == null) {
+                Box(Modifier.weight(1f)) {
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(if (confLocked) cap.bgSurface else cap.confidentialAmberSoft)
-                            .border(
-                                1.dp,
-                                if (confLocked) cap.borderSubtle else cap.confidentialAmber,
-                                RoundedCornerShape(20.dp),
-                            )
-                            .clickable {
-                                if (confLocked) onRequestBiometricStepUp() else onLockConfidential()
-                            }
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                            .heightIn(min = 48.dp)
+                            .studioChrome()
+                            .clickable(role = Role.Button, onClickLabel = "スペースを切り替え", onClick = onOpenSpaceSwitcher)
+                            .padding(start = 7.dp, end = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(
-                            imageVector = if (confLocked) Icons.Outlined.Shield else Icons.Outlined.VerifiedUser,
-                            contentDescription = "機密セッション",
-                            tint = if (confLocked) cap.textSecondary else cap.confidentialAmber,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
+                        space?.let { WorkspaceBadge(it.icon, it.color, size = 30.dp) }
                         Text(
-                            text = if (confLocked) "機密ロック" else "機密解錠中",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (confLocked) cap.textSecondary else cap.confidentialAmber,
+                            space?.name ?: "Gapacities",
+                            color = cap.textPrimary,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
+                        Icon(Icons.Outlined.UnfoldMore, null, tint = cap.textSecondary, modifier = Modifier.size(17.dp))
                     }
-
-                    if (sync?.initialized == true) {
-                        IconButton(
-                            onClick = onRunQuickSync,
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .background(cap.bgSurface)
-                                .border(1.dp, cap.borderSubtle, CircleShape),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.CloudSync,
-                                contentDescription = "R2同期",
-                                tint = if (sync.quarantinedReason != null) cap.dangerRed else cap.accentPrimary,
-                                modifier = Modifier.size(18.dp),
+                }
+                Row(
+                    modifier = Modifier.studioChrome(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StudioHeaderButton(
+                        if (cap.mode.isDark) StudioIcons.Sun else Icons.Outlined.DarkMode,
+                        if (cap.mode.isDark) "ライトテーマに切り替え" else "ダークテーマに切り替え",
+                        onClick = onToggleTheme,
+                        framed = false,
+                    )
+                    VerticalDivider(Modifier.height(20.dp), color = cap.borderSubtle)
+                    Box {
+                        StudioHeaderButton(
+                            Icons.Outlined.Settings, "設定メニュー",
+                            onClick = { showSettingsMenu = true },
+                            tint = if (isConfidentialUnlocked) cap.confidentialAmber else cap.textPrimary,
+                            framed = false,
+                            iconSize = 21.dp,
+                        )
+                        DropdownMenu(expanded = showSettingsMenu, onDismissRequest = { showSettingsMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("セキュリティ・R2同期設定") },
+                                leadingIcon = { Icon(Icons.Outlined.Security, null) },
+                                onClick = {
+                                    showSettingsMenu = false
+                                    onOpenSecurityAndSync()
+                                },
                             )
+                            DropdownMenuItem(
+                                text = { Text(if (isConfidentialUnlocked) "機密セッションをロック" else "機密セッションを解錠") },
+                                leadingIcon = { Icon(if (isConfidentialUnlocked) Icons.Outlined.LockOpen else Icons.Outlined.Lock, null) },
+                                onClick = {
+                                    showSettingsMenu = false
+                                    if (isConfidentialUnlocked) onLockConfidential() else onRequestBiometricStepUp()
+                                },
+                            )
+                            if (sync?.initialized == true) {
+                                DropdownMenuItem(
+                                    text = { Text("今すぐ同期") },
+                                    leadingIcon = { Icon(Icons.Outlined.CloudSync, null) },
+                                    onClick = {
+                                        showSettingsMenu = false
+                                        onRunQuickSync()
+                                    },
+                                )
+                            }
                         }
                     }
-
-                    IconButton(
-                        onClick = onOpenSecurityAndSync,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(cap.bgSurface)
-                            .border(1.dp, cap.borderSubtle, CircleShape),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Security,
-                            contentDescription = "セキュリティ・R2同期設定",
-                            tint = cap.textPrimary,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
                 }
-            }
-        }
-
-        // 2. Quick Today's Daily Note Card (Capacities Mobile Hero Entry)
-        item {
-            val today = remember { LocalDate.now().toString() }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(cap.bgSurface)
-                    .border(1.dp, cap.borderSubtle, RoundedCornerShape(18.dp))
-                    .clickable { onOpenTodayDailyNote() }
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(42.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(cap.accentPrimarySoft),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Today,
-                        contentDescription = null,
-                        tint = cap.accentPrimary,
-                    )
-                }
-                Spacer(Modifier.width(14.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "今日のデイリーノート",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = cap.textPrimary,
-                    )
-                    Text(
-                        text = "$today ・ タップして思考・タスクを記録",
-                        fontSize = 12.sp,
-                        color = cap.textSecondary,
-                    )
-                }
-                Icon(
-                    imageVector = Icons.Outlined.ChevronRight,
-                    contentDescription = null,
-                    tint = cap.textMuted,
+            } else {
+                StudioHeaderButton(
+                    StudioIcons.Back, "スペースに戻る",
+                    onClick = { onSelectTypeFilter(null) }, iconSize = 24.dp,
+                )
+                WorkspaceBadge(activeType.icon, activeType.color)
+                Text(
+                    activeType.pluralName.ifBlank { activeType.name },
+                    modifier = Modifier.weight(1f).padding(horizontal = 10.dp).semantics { heading() },
+                    style = MaterialTheme.typography.titleMedium,
+                    color = cap.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
-
-        // 3. Deferred Confidential Sync Inbox Notice (when locked & confidential packs arrived)
-        if ((sync?.pendingConfidentialInboxPacks ?: 0L) > 0L && sec?.confidentialLocked != false) {
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(cap.confidentialAmberSoft)
-                        .border(1.dp, cap.confidentialAmber, RoundedCornerShape(14.dp))
-                        .clickable { onRequestBiometricStepUp() }
-                        .padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.LockClock,
-                        contentDescription = null,
-                        tint = cap.confidentialAmber,
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = "保留中の機密E2EEパックが ${sync?.pendingConfidentialInboxPacks} 件あります。タップして生体認証で復号反映します。",
-                        fontSize = 12.sp,
-                        color = cap.confidentialAmber,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-        }
-
-        // 4. Capacities Object Type Horizontal Filter Pills
-        item {
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                item {
-                    val selected = state.selectedTypeFilterId == null
-                    FilterChipPill(
-                        icon = "📚",
-                        label = "すべて",
-                        count = null,
-                        selected = selected,
-                        accentColor = "blue",
-                        onClick = { onSelectTypeFilter(null) },
-                    )
-                }
-                items(state.objectTypes, key = { it.id }) { ot ->
-                    FilterChipPill(
-                        icon = ot.icon,
-                        label = ot.name,
-                        count = ot.objectCount,
-                        selected = state.selectedTypeFilterId == ot.id,
-                        accentColor = ot.color,
-                        onClick = { onSelectTypeFilter(ot.id) },
-                    )
-                }
-            }
-        }
-
-        // 5. Pinned Objects Carousel
-        if (state.pinnedObjects.isNotEmpty() && state.selectedTypeFilterId == null) {
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Outlined.PushPin,
-                            contentDescription = null,
-                            tint = cap.accentPrimary,
-                            modifier = Modifier.size(15.dp),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "ピン留め",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = cap.textSecondary,
-                        )
-                    }
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        items(state.pinnedObjects, key = { "pin_${it.id}" }) { obj ->
-                            val ac = resolveCapacitiesAccent(obj.typeColor, cap.mode.isDark)
-                            Column(
-                                modifier = Modifier
-                                    .width(190.dp)
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(cap.bgSurface)
-                                    .border(1.dp, cap.borderSubtle, RoundedCornerShape(16.dp))
-                                    .clickable { onOpenObject(obj.id) }
-                                    .padding(13.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(ac.softBg)
-                                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                                    ) {
-                                        Text(
-                                            text = "${obj.typeIcon} ${obj.typeName}",
-                                            fontSize = 10.sp,
-                                            color = ac.fg,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                    }
-                                    if (obj.isConfidential) {
-                                        Spacer(Modifier.width(6.dp))
-                                        Icon(
-                                            imageVector = Icons.Outlined.Lock,
-                                            contentDescription = "機密",
-                                            tint = cap.confidentialAmber,
-                                            modifier = Modifier.size(13.dp),
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = obj.title.ifBlank { "無題" },
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = cap.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = obj.excerpt.ifBlank { "内容なし" },
-                                    fontSize = 12.sp,
-                                    color = cap.textSecondary,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+        if (activeType != null) {
+            key(activeType.id) {
+                LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+                    if (state.filteredObjects.isEmpty()) {
+                        item {
+                            WorkspaceMessage(
+                                if (activeType.objectCount > 0) "表示できるオブジェクトがありません"
+                                else "このタイプのオブジェクトはまだありません",
+                            )
                         }
                     }
-                }
-            }
-        }
-
-        // 6. Object Stream (Recent or Filtered by ObjectType)
-        item {
-            val headerLabel = state.objectTypes
-                .firstOrNull { it.id == state.selectedTypeFilterId }
-                ?.pluralName
-                ?: "最近のオブジェクト"
-            Text(
-                text = headerLabel,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = cap.textSecondary,
-            )
-        }
-
-        if (state.filteredObjects.isEmpty()) {
-            item {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(cap.bgSurface)
-                        .border(1.dp, cap.borderSubtle, RoundedCornerShape(16.dp))
-                        .padding(28.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "オブジェクトがまだありません。画面下の「＋」ボタン（長押しでタイプ選択）から作成できます。",
-                        fontSize = 13.sp,
-                        color = cap.textMuted,
-                    )
+                    items(state.filteredObjects, key = { it.id }) { obj ->
+                        WorkspaceObjectRow(obj) { onOpenObject(obj.id) }
+                    }
                 }
             }
         } else {
-            items(state.filteredObjects, key = { it.id }) { obj ->
-                CapacitiesObjectCard(
-                    obj = obj,
-                    tagMap = tagMap,
-                    onClick = { onOpenObject(obj.id) },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun FilterChipPill(
-    icon: String,
-    label: String,
-    count: Long?,
-    selected: Boolean,
-    accentColor: String,
-    onClick: () -> Unit,
-) {
-    val cap = LocalCapacitiesColors.current
-    val ac = resolveCapacitiesAccent(accentColor, cap.mode.isDark)
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(20.dp))
-            .background(if (selected) ac.softBg else cap.bgSurface)
-            .border(
-                width = 1.dp,
-                color = if (selected) ac.fg else cap.borderSubtle,
-                shape = RoundedCornerShape(20.dp),
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(icon, fontSize = 13.sp)
-        Spacer(Modifier.width(5.dp))
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) ac.fg else cap.textPrimary,
-        )
-        if (count != null) {
-            Spacer(Modifier.width(5.dp))
-            Text(
-                text = count.toString(),
-                fontSize = 11.sp,
-                color = cap.textMuted,
-            )
-        }
-    }
-}
-
-@Composable
-fun CapacitiesObjectCard(
-    obj: ObjectSummaryUi,
-    tagMap: Map<String, TagUi>,
-    onClick: () -> Unit,
-) {
-    val cap = LocalCapacitiesColors.current
-    val ac = resolveCapacitiesAccent(obj.typeColor, cap.mode.isDark)
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(cap.bgSurface)
-            .border(1.dp, cap.borderSubtle, RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(7.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            LazyColumn(
+                state = homeListState,
+                contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 7.dp, bottom = 20.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(7.dp))
-                        .background(ac.softBg)
-                        .padding(horizontal = 7.dp, vertical = 3.dp),
-                ) {
-                    Text(
-                        text = "${obj.typeIcon} ${obj.typeName}",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = ac.fg,
-                    )
-                }
-                if (obj.isConfidential) {
-                    Box(
+                item {
+                    Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(cap.confidentialAmberSoft)
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(cap.bgSurface)
+                            .border(0.8.dp, cap.borderSubtle, RoundedCornerShape(14.dp))
+                            .clickable(role = Role.Button, onClick = onOpenTodayDailyNote)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Text(
-                            text = "🔒 機密",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = cap.confidentialAmber,
-                        )
+                        WorkspaceBadge("calendar", "slate")
+                        Column(Modifier.weight(1f)) {
+                            Text("今日の日誌", style = MaterialTheme.typography.titleMedium, color = cap.textPrimary)
+                            Text(today.format(dayLabel), style = MaterialTheme.typography.bodySmall, color = cap.textSecondary)
+                        }
+                        Icon(Icons.Outlined.ChevronRight, null, tint = cap.textSecondary, modifier = Modifier.size(20.dp))
                     }
                 }
-            }
-            if (obj.backlinkCount > 0L) {
-                Text(
-                    text = "⇄ ${obj.backlinkCount}",
-                    fontSize = 11.sp,
-                    color = cap.textMuted,
-                )
-            }
-        }
-
-        Text(
-            text = "${obj.icon?.let { "$it " }.orEmpty()}${obj.title.ifBlank { "無題" }}",
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = cap.textPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-
-        if (obj.excerpt.isNotBlank()) {
-            Text(
-                text = obj.excerpt,
-                fontSize = 13.sp,
-                color = cap.textSecondary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-
-        if (obj.tagIds.isNotEmpty()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                obj.tagIds.take(4).forEach { tid ->
-                    val tag = tagMap[tid]
-                    if (tag != null) {
-                        val tac = resolveCapacitiesAccent(tag.color, cap.mode.isDark)
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(tac.softBg)
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                if (pendingConfidential > 0L && !isConfidentialUnlocked) {
+                    item {
+                        TextButton(
+                            onClick = onRequestBiometricStepUp,
+                            modifier = Modifier.padding(top = 8.dp),
                         ) {
-                            Text(
-                                text = "#${tag.name}",
-                                fontSize = 11.sp,
-                                color = tac.fg,
-                            )
+                            Icon(Icons.Outlined.LockClock, null, tint = cap.confidentialAmber)
+                            Spacer(Modifier.width(8.dp))
+                            Text("保留中の機密データ ${pendingConfidential}件を反映", color = cap.confidentialAmber)
                         }
                     }
                 }
+                if (space != null) {
+                    item(key = "activity_${space.id}") {
+                        ActivityHeatmapCard(
+                            activity = activity,
+                            loadFailed = activityLoadFailed,
+                            onRetry = { activityRetry++ },
+                            onOpenDay = onOpenActivityDay,
+                        )
+                    }
+                }
+                if (state.pinnedObjects.isNotEmpty()) {
+                    item { WorkspaceHeading("ピン留め", count = state.pinnedObjects.size) }
+                    items(state.pinnedObjects, key = { "pin_${it.id}" }) { obj ->
+                        WorkspaceObjectRow(obj, compact = true) { onOpenObject(obj.id) }
+                    }
+                }
+                if (state.objectTypes.isNotEmpty()) {
+                    item { WorkspaceHeading("オブジェクトタイプ", count = state.objectTypes.size) }
+                    items(state.objectTypes, key = { "type_${it.id}" }) { type ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 46.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(role = Role.Button) { onSelectTypeFilter(type.id) }
+                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            WorkspaceBadge(type.icon, type.color, size = 24.dp)
+                            Text(
+                                type.pluralName.ifBlank { type.name },
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = cap.textPrimary,
+                            )
+                            Text(type.objectCount.toString(), style = MaterialTheme.typography.bodySmall, color = cap.textSecondary)
+                            Icon(Icons.Outlined.ChevronRight, null, tint = cap.textSecondary, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+                item { WorkspaceHeading("最近のオブジェクト") }
+                if (state.recentObjects.isEmpty()) {
+                    item { TextButton(onClick = onOpenCreate) { Text("オブジェクトを作成") } }
+                }
+                items(state.recentObjects, key = { "recent_${it.id}" }) { obj ->
+                    WorkspaceObjectRow(obj, compact = true) { onOpenObject(obj.id) }
+                }
             }
         }
     }
 }
 
-// ============================================================================
-// Calendar & Daily Notes Hub Screen
-// ============================================================================
+@Composable
+private fun WorkspaceHeading(title: String, count: Int? = null) {
+    val cap = LocalCapacitiesColors.current
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(top = 22.dp, bottom = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            title,
+            modifier = Modifier.weight(1f).semantics { heading() },
+            color = cap.textPrimary,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (count != null) {
+            Text(count.toString(), style = MaterialTheme.typography.bodySmall, color = cap.textSecondary)
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceMessage(message: String) {
+    Text(
+        message,
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 18.dp),
+        color = LocalCapacitiesColors.current.textSecondary,
+        style = MaterialTheme.typography.bodyMedium,
+    )
+}
+
+@Composable
+private fun WorkspaceObjectRow(obj: ObjectSummaryUi, compact: Boolean = false, onClick: () -> Unit) {
+    WorkspaceResultRow(
+        title = obj.title,
+        icon = obj.icon ?: obj.typeIcon,
+        typeName = obj.typeName,
+        typeColor = obj.typeColor,
+        preview = obj.excerpt,
+        onClick = onClick,
+        compact = compact,
+        isConfidential = obj.isConfidential,
+    )
+}
+
+@Composable
+private fun WorkspaceResultRow(
+    title: String,
+    icon: String,
+    typeName: String,
+    typeColor: String,
+    preview: String,
+    onClick: () -> Unit,
+    compact: Boolean = false,
+    isConfidential: Boolean = false,
+) {
+    val cap = LocalCapacitiesColors.current
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = if (compact) 46.dp else 60.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = if (compact) 12.dp else 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        WorkspaceBadge(icon, typeColor, size = if (compact) 24.dp else 32.dp)
+        Column(Modifier.weight(1f)) {
+            Text(
+                title.ifBlank { "無題" }, color = cap.textPrimary,
+                style = if (compact) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.titleSmall,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            if (!compact) Text(
+                if (preview.isBlank()) typeName else "$typeName · $preview",
+                color = cap.textSecondary, style = MaterialTheme.typography.bodySmall,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (isConfidential) {
+            Icon(Icons.Outlined.Lock, "機密", tint = cap.confidentialAmber, modifier = Modifier.size(16.dp))
+        }
+        Icon(Icons.Outlined.ChevronRight, null, tint = cap.textSecondary, modifier = Modifier.size(16.dp))
+    }
+    if (!compact) HorizontalDivider(color = cap.borderSubtle)
+}
+
+private val dailyPanelModes = listOf(
+    StudioMode("日誌", StudioIcons.DailyNote),
+    StudioMode("タイムライン", StudioIcons.Fields),
+    StudioMode("作成済み", Icons.Outlined.AddCircleOutline),
+)
 
 @Composable
 fun CalendarAndDailyScreen(
     state: StudioUiState,
+    onSelectPanel: (CalendarPanel) -> Unit,
     onSelectDate: (String) -> Unit,
     onShiftMonth: (Long) -> Unit,
     onOpenOrCreateDailyNote: (String) -> Unit,
     onOpenObject: (String) -> Unit,
+    onBack: () -> Unit,
 ) {
     val cap = LocalCapacitiesColors.current
-    val tagMap = remember(state.tags) { state.tags.associateBy { it.id } }
+    val selectedDate = LocalDate.parse(state.selectedDate)
+    val month = YearMonth.from(selectedDate)
+    val today = LocalDate.now()
+    val calendar = state.currentCalendarRead
+    val daySummaries = remember(calendar?.days) { calendar?.days.orEmpty().associateBy { it.date } }
+    val detail = calendar?.detail
+    var isMonthExpanded by rememberSaveable { mutableStateOf(false) }
+    var showCalendarMenu by remember { mutableStateOf(false) }
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(cap.bgCanvas),
-        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 104.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-    ) {
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "カレンダー & デイリーノート",
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = cap.textPrimary,
-                )
-                TextButton(onClick = { onSelectDate(LocalDate.now().toString()) }) {
-                    Text("今日へ", color = cap.accentPrimary)
-                }
-            }
-        }
+    LaunchedEffect(state.activeSpace?.id, state.security?.confidentialLocked) {
+        if (calendar == null) onSelectDate(state.selectedDate)
+    }
 
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(cap.bgSurface)
-                    .border(1.dp, cap.borderSubtle, RoundedCornerShape(16.dp))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = { onShiftMonth(-1L) }) {
-                    Icon(Icons.Outlined.ChevronLeft, contentDescription = "前月", tint = cap.textPrimary)
-                }
-                Text(
-                    text = state.calendarYearMonth,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = cap.textPrimary,
-                )
-                IconButton(onClick = { onShiftMonth(1L) }) {
-                    Icon(Icons.Outlined.ChevronRight, contentDescription = "翌月", tint = cap.textPrimary)
-                }
-            }
-        }
-
-        item {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(state.calendarDays, key = { it.date }) { d ->
-                    val isSelected = d.date == state.selectedDate
-                    val dayNumber = d.date.takeLast(2).removePrefix("0")
-                    Column(
-                        modifier = Modifier
-                            .width(52.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (isSelected) cap.accentPrimary else cap.bgSurface)
-                            .border(
-                                1.dp,
-                                if (isSelected) cap.accentPrimary else cap.borderSubtle,
-                                RoundedCornerShape(14.dp),
-                            )
-                            .clickable { onSelectDate(d.date) }
-                            .padding(vertical = 10.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = dayNumber,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (isSelected) {
-                                if (cap.mode.isDark) Color(0xFF071326) else Color.White
-                            } else cap.textPrimary,
+    Scaffold(
+        containerColor = cap.bgCanvas,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            StudioHeader(
+                onBack = onBack,
+                center = {
+                    StudioModePicker(dailyPanelModes, state.calendarPanel.ordinal) {
+                        onSelectPanel(CalendarPanel.entries[it])
+                    }
+                },
+                end = {
+                    Box {
+                        StudioHeaderButton(
+                            StudioIcons.Menu, "日誌の操作",
+                            onClick = { showCalendarMenu = true },
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            if (d.hasDailyContent) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(5.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isSelected) Color.White else cap.accentPrimary),
+                        DropdownMenu(expanded = showCalendarMenu, onDismissRequest = { showCalendarMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("今日へ移動") },
+                                leadingIcon = { Icon(Icons.Outlined.Today, null) },
+                                onClick = {
+                                    showCalendarMenu = false
+                                    onSelectDate(today.toString())
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (detail?.dailyNote == null) "この日の日誌を書く" else "この日の日誌を開く") },
+                                leadingIcon = { Icon(Icons.Outlined.EditNote, null) },
+                                onClick = {
+                                    showCalendarMenu = false
+                                    onOpenOrCreateDailyNote(selectedDate.toString())
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+        },
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().padding(innerPadding),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 7.dp, bottom = 18.dp),
+        ) {
+            val firstDate = if (isMonthExpanded) month.atDay(1) else selectedDate
+            val firstMonday = firstDate.minusDays((firstDate.dayOfWeek.value - 1).toLong())
+            val weekCount = if (isMonthExpanded) (month.lengthOfMonth() + firstDate.dayOfWeek.value + 5) / 7 else 1
+            items(weekCount) { weekIndex ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                    repeat(7) { dayIndex ->
+                        val day = firstMonday.plusDays(weekIndex * 7L + dayIndex)
+                        val summary = daySummaries[day.toString()]
+                        val selected = day == selectedDate
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 47.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (selected) cap.bgSurface else Color.Transparent)
+                                .border(
+                                    0.8.dp, if (selected) cap.borderSubtle else Color.Transparent,
+                                    RoundedCornerShape(12.dp),
+                                )
+                                .selectable(selected = selected, role = Role.Button) { onSelectDate(day.toString()) }
+                                .semantics { contentDescription = day.format(dayLabel) }
+                                .padding(vertical = 3.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Text(
+                                day.dayOfMonth.toString(),
+                                fontSize = 16.sp,
+                                lineHeight = 18.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                color = when {
+                                    day == today -> cap.accentPrimary
+                                    selected -> cap.textPrimary
+                                    YearMonth.from(day) == month -> cap.textPrimary
+                                    else -> cap.textSecondary
+                                },
+                            )
+                            if (weekIndex == 0) {
+                                Text(
+                                    day.format(weekdayLabel), color = cap.textSecondary,
+                                    fontSize = 10.sp, lineHeight = 13.sp,
                                 )
                             }
-                            if (d.openTaskCount > 0) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(5.dp)
-                                        .clip(CircleShape)
-                                        .background(cap.confidentialAmber),
-                                )
-                            }
+                            Spacer(Modifier.height(2.dp))
+                            Box(
+                                Modifier.size(3.dp).clip(CircleShape).background(
+                                    when {
+                                        summary?.hasDailyContent == true -> cap.accentPrimary
+                                        (summary?.openTaskCount ?: 0L) > 0 -> cap.confidentialAmber
+                                        else -> Color.Transparent
+                                    },
+                                ),
+                            )
                         }
                     }
                 }
             }
-        }
-
-        // Daily Note Entry for Selected Date
-        item {
-            val daily = state.selectedDayDetail?.dailyNote
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(cap.bgSurface)
-                    .border(1.dp, cap.borderSubtle, RoundedCornerShape(18.dp))
-                    .clickable { onOpenOrCreateDailyNote(state.selectedDate) }
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            item {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().height(35.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "📅 ${state.selectedDate} のデイリーノート",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = cap.textPrimary,
-                    )
-                    Text(
-                        text = if (daily == null) "新規作成" else "エディタで開く",
-                        fontSize = 12.sp,
-                        color = cap.accentPrimary,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                if (daily != null && daily.blocks.isNotEmpty()) {
-                    daily.blocks.take(4).forEach { blk ->
-                        if (blk.content.isNotBlank()) {
-                            Text(
-                                text = "• ${blk.content}",
-                                fontSize = 13.sp,
-                                color = cap.textSecondary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                    IconButton(
+                        modifier = Modifier.size(width = 48.dp, height = 35.dp),
+                        onClick = {
+                            if (isMonthExpanded) onShiftMonth(-1) else onSelectDate(selectedDate.minusWeeks(1).toString())
+                        },
+                    ) {
+                        Icon(Icons.Outlined.ChevronLeft, if (isMonthExpanded) "前月" else "前の週", tint = cap.textSecondary)
                     }
-                } else {
-                    Text(
-                        text = "この日の記録はまだありません。タップして書き始めましょう。",
-                        fontSize = 13.sp,
-                        color = cap.textMuted,
-                    )
+                    TextButton(
+                        onClick = { isMonthExpanded = !isMonthExpanded },
+                        modifier = Modifier.height(35.dp).semantics {
+                            contentDescription = if (isMonthExpanded) "週表示" else "月表示"
+                        },
+                    ) {
+                        Icon(
+                            if (isMonthExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                            contentDescription = null,
+                            tint = cap.textSecondary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            if (isMonthExpanded) "週表示" else "${month.monthValue}月",
+                            color = cap.textSecondary,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                    IconButton(
+                        modifier = Modifier.size(width = 48.dp, height = 35.dp),
+                        onClick = {
+                            if (isMonthExpanded) onShiftMonth(1) else onSelectDate(selectedDate.plusWeeks(1).toString())
+                        },
+                    ) {
+                        Icon(Icons.Outlined.ChevronRight, if (isMonthExpanded) "翌月" else "次の週", tint = cap.textSecondary)
+                    }
                 }
             }
-        }
-
-        val createdList = state.selectedDayDetail?.createdToday.orEmpty()
-        if (createdList.isNotEmpty()) {
             item {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(selectedDate.format(weekdayLabel) + "曜日", color = cap.textSecondary)
+                    if (selectedDate == today) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "今日",
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(cap.accentPrimarySoft)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                            color = cap.accentPrimary,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "第${selectedDate.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR)}週",
+                        color = cap.textSecondary,
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
                 Text(
-                    text = "この日に作成されたオブジェクト (${createdList.size})",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = cap.textSecondary,
+                    "${selectedDate.year}年${selectedDate.monthValue}月${selectedDate.dayOfMonth}日",
+                    modifier = Modifier.padding(top = 2.dp, bottom = 12.dp).semantics { heading() },
+                    style = MaterialTheme.typography.headlineLarge,
+                    fontSize = 30.sp,
+                    lineHeight = 36.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = cap.textPrimary,
                 )
             }
-            items(createdList, key = { "cal_created_${it.id}" }) { obj ->
-                CapacitiesObjectCard(obj = obj, tagMap = tagMap, onClick = { onOpenObject(obj.id) })
+            when (state.calendarPanel) {
+                CalendarPanel.Note -> item {
+                    val daily = detail?.dailyNote
+                    val preview = daily?.blocks.orEmpty().filter { it.content.isNotBlank() }.take(3)
+
+                    OutlinedButton(
+                        onClick = { onOpenOrCreateDailyNote(selectedDate.toString()) },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(0.8.dp, cap.borderSubtle),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = cap.bgSurface,
+                            contentColor = cap.textPrimary,
+                        ),
+                    ) {
+                        Icon(if (daily == null) Icons.Outlined.Add else Icons.Outlined.EditNote, null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (daily == null) "日誌を書く" else "日誌を開く")
+                    }
+                    preview.forEach { block ->
+                        Text(
+                            block.content,
+                            modifier = Modifier.padding(top = 12.dp),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = cap.textSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                CalendarPanel.Timeline -> {
+                    val references = detail?.dateReferences.orEmpty().distinctBy { it.id }
+                    if (references.isEmpty()) item { WorkspaceMessage("この日へのリンクはありません") }
+                    items(references, key = { it.id }) { obj -> WorkspaceObjectRow(obj) { onOpenObject(obj.id) } }
+                }
+                CalendarPanel.Created -> {
+                    val createdObjects = detail?.createdToday.orEmpty().distinctBy { it.id }
+                    if (createdObjects.isEmpty()) item { WorkspaceMessage("この日に作成されたオブジェクトはありません") }
+                    items(createdObjects, key = { it.id }) { obj -> WorkspaceObjectRow(obj) { onOpenObject(obj.id) } }
+                }
             }
         }
     }
 }
 
-// ============================================================================
-// Tasks Hub Screen
-// ============================================================================
-
 @Composable
 fun TasksHubScreen(
     state: StudioUiState,
+    onBack: () -> Unit,
+    onCreateTask: (() -> Unit)?,
     onToggleFilterOnlyOpen: (Boolean) -> Unit,
     onToggleTask: (TaskItemUi) -> Unit,
     onOpenSourceObject: (String) -> Unit,
 ) {
     val cap = LocalCapacitiesColors.current
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(cap.bgCanvas),
-        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 104.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "タスク管理",
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = cap.textPrimary,
-                )
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(cap.bgSurface)
-                        .border(1.dp, cap.borderSubtle, RoundedCornerShape(12.dp))
-                        .padding(3.dp),
-                ) {
-                    FilterTabSmall(
-                        text = "未完了",
-                        selected = state.tasksOnlyOpen,
-                        onClick = { onToggleFilterOnlyOpen(true) },
-                    )
-                    FilterTabSmall(
-                        text = "すべて",
-                        selected = !state.tasksOnlyOpen,
-                        onClick = { onToggleFilterOnlyOpen(false) },
-                    )
-                }
-            }
-        }
-
-        if (state.tasks.isEmpty()) {
-            item {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(cap.bgSurface)
-                        .border(1.dp, cap.borderSubtle, RoundedCornerShape(16.dp))
-                        .padding(28.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
+    Scaffold(
+        containerColor = cap.bgCanvas,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            StudioHeader(
+                onBack = onBack,
+                center = {
                     Text(
-                        text = if (state.tasksOnlyOpen) "未完了のタスクはありません 🎉" else "タスクがまだ登録されていません。",
-                        fontSize = 13.sp,
-                        color = cap.textMuted,
+                        "タスク管理", color = cap.textPrimary,
+                        style = MaterialTheme.typography.titleMedium,
                     )
+                },
+                end = {
+                    if (onCreateTask != null) {
+                        StudioHeaderButton(Icons.Outlined.Add, "新しいタスク", onCreateTask)
+                    } else {
+                        Spacer(Modifier.width(48.dp))
+                    }
+                },
+            )
+        },
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(cap.bgSurface)
+                            .border(1.dp, cap.borderSubtle, RoundedCornerShape(12.dp))
+                            .padding(3.dp),
+                    ) {
+                        FilterTabSmall(
+                            text = "未完了",
+                            selected = state.tasksOnlyOpen,
+                            onClick = { onToggleFilterOnlyOpen(true) },
+                        )
+                        FilterTabSmall(
+                            text = "すべて",
+                            selected = !state.tasksOnlyOpen,
+                            onClick = { onToggleFilterOnlyOpen(false) },
+                        )
+                    }
                 }
             }
-        } else {
-            items(state.tasks, key = { it.id }) { task ->
-                val ac = resolveCapacitiesAccent(task.objectTypeColor, cap.mode.isDark)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(cap.bgSurface)
-                        .border(1.dp, cap.borderSubtle, RoundedCornerShape(14.dp))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Checkbox(
-                        checked = task.completed,
-                        onCheckedChange = { onToggleTask(task) },
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Column(
+
+            if (state.tasks.isEmpty()) {
+                item {
+                    Box(
                         modifier = Modifier
-                            .weight(1f)
-                            .clickable { onOpenSourceObject(task.objectId) },
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(cap.bgSurface)
+                            .border(1.dp, cap.borderSubtle, RoundedCornerShape(16.dp))
+                            .padding(28.dp),
+                        contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = task.text.ifBlank { task.objectTitle },
-                            fontSize = 14.sp,
-                            color = if (task.completed) cap.textMuted else cap.textPrimary,
-                            textDecoration = if (task.completed) TextDecoration.LineThrough else TextDecoration.None,
+                            text = if (state.tasksOnlyOpen) "未完了のタスクはありません 🎉" else "タスクがまだ登録されていません。",
+                            fontSize = 13.sp,
+                            color = cap.textMuted,
                         )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                    }
+                }
+            } else {
+                items(state.tasks, key = { it.id }) { task ->
+                    val ac = resolveCapacitiesAccent(task.objectTypeColor, cap.mode.isDark)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(cap.bgSurface)
+                            .border(1.dp, cap.borderSubtle, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = task.completed,
+                            onCheckedChange = { onToggleTask(task) },
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { onOpenSourceObject(task.objectId) },
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
-                                text = "${task.objectTypeIcon} ${task.objectTitle.ifBlank { "無題" }}",
-                                fontSize = 11.sp,
-                                color = ac.fg,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                text = task.text.ifBlank { task.objectTitle },
+                                fontSize = 14.sp,
+                                color = if (task.completed) cap.textMuted else cap.textPrimary,
+                                textDecoration = if (task.completed) TextDecoration.LineThrough else TextDecoration.None,
                             )
-                            task.dueDate?.let { due ->
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                WorkspaceGlyph(task.objectTypeIcon, ac.fg)
                                 Text(
-                                    text = "期限: $due",
+                                    text = task.objectTitle.ifBlank { "無題" },
+                                    modifier = Modifier.weight(1f, fill = false),
                                     fontSize = 11.sp,
-                                    color = cap.confidentialAmber,
+                                    color = ac.fg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
+                                task.dueDate?.let { due ->
+                                    Text(
+                                        text = "期限: $due",
+                                        fontSize = 11.sp,
+                                        color = cap.confidentialAmber,
+                                    )
+                                }
                             }
                         }
                     }
@@ -881,114 +805,92 @@ private fun FilterTabSmall(text: String, selected: Boolean, onClick: () -> Unit)
     }
 }
 
-// ============================================================================
-// Offline Triple-FTS5 Search Sheet
-// ============================================================================
-
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SearchPaletteBottomSheet(
-    query: String,
-    hits: List<SearchHitUi>,
+fun WorkspaceSearchScreen(
+    state: StudioUiState,
     onQueryChange: (String) -> Unit,
     onSelectObject: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val cap = LocalCapacitiesColors.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val closeSearch = {
+        keyboard?.hide()
+        onDismiss()
+    }
+    BackHandler(onBack = closeSearch)
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = cap.bgSurface,
-        dragHandle = { CapacitiesSheetDragHandle() },
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .imePadding()
-                .padding(horizontal = 18.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+    Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 12.dp),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(cap.bgElevated)
-                    .border(1.dp, cap.borderSubtle, RoundedCornerShape(14.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Search,
-                    contentDescription = null,
-                    tint = cap.accentPrimary,
-                )
-                Spacer(Modifier.width(8.dp))
-                Box(Modifier.weight(1f)) {
-                    HardenedIncognitoEditText(
-                        value = query,
-                        onValueChange = onQueryChange,
-                        hint = "オフライン暗号化FTS5検索（タイトル・ブロック・タグ）...",
-                        textColor = cap.textPrimary,
-                        hintColor = cap.textMuted,
-                        singleLine = true,
+            if (state.searchQuery.isBlank()) {
+                item { WorkspaceHeading("最近のオブジェクト") }
+                if (state.recentObjects.isEmpty()) item { WorkspaceMessage("最近のオブジェクトはありません") }
+                items(state.recentObjects, key = { it.id }) { obj ->
+                    WorkspaceObjectRow(obj) {
+                        keyboard?.hide()
+                        onSelectObject(obj.id)
+                    }
+                }
+            } else {
+                item { WorkspaceHeading("検索結果") }
+                if (state.isSearching) {
+                    item { LinearProgressIndicator(Modifier.fillMaxWidth(), color = cap.accentPrimary) }
+                } else if (state.searchHits.isEmpty()) {
+                    item { WorkspaceMessage("一致するオブジェクトがありません") }
+                }
+                items(state.searchHits, key = { it.objectId }) { hit ->
+                    WorkspaceResultRow(
+                        title = hit.title,
+                        icon = hit.typeIcon,
+                        typeName = hit.typeName,
+                        typeColor = hit.typeColor,
+                        preview = hit.snippet.replace("<b>", "").replace("</b>", ""),
+                        onClick = {
+                            keyboard?.hide()
+                            onSelectObject(hit.objectId)
+                        },
                     )
                 }
             }
-
-            LazyColumn(
-                modifier = Modifier.heightIn(max = 380.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+        }
+        HorizontalDivider(color = cap.borderSubtle)
+        Row(
+            modifier = Modifier.fillMaxWidth().background(cap.bgSurface).padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(cap.bgElevated)
+                    .padding(start = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (query.isNotBlank() && hits.isEmpty()) {
-                    item {
-                        Text(
-                            text = "一致するオブジェクトが見つかりませんでした。",
-                            fontSize = 13.sp,
-                            color = cap.textMuted,
-                            modifier = Modifier.padding(vertical = 18.dp),
-                        )
-                    }
-                }
-                items(hits, key = { it.objectId }) { hit ->
-                    val ac = resolveCapacitiesAccent(hit.typeColor, cap.mode.isDark)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(cap.bgElevated)
-                            .clickable { onSelectObject(hit.objectId) }
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "${hit.typeIcon} ${hit.typeName}",
-                                fontSize = 11.sp,
-                                color = ac.fg,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
-                        Text(
-                            text = hit.title.ifBlank { "無題" },
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = cap.textPrimary,
-                        )
-                        if (hit.snippet.isNotBlank()) {
-                            Text(
-                                text = hit.snippet.replace("<b>", "").replace("</b>", ""),
-                                fontSize = 12.sp,
-                                color = cap.textSecondary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                Icon(Icons.Outlined.Search, null, tint = cap.accentPrimary)
+                Spacer(Modifier.width(8.dp))
+                HardenedIncognitoEditText(
+                    value = state.searchQuery,
+                    onValueChange = onQueryChange,
+                    modifier = Modifier.weight(1f),
+                    hint = "スペース内を検索",
+                    textColor = cap.textPrimary,
+                    hintColor = cap.textSecondary,
+                    singleLine = true,
+                    focusOnAttach = true,
+                )
+                if (state.searchQuery.isNotEmpty()) {
+                    IconButton(onClick = { onQueryChange("") }) {
+                        Icon(Icons.AutoMirrored.Outlined.Backspace, "検索語を消去", tint = cap.textSecondary)
                     }
                 }
             }
-            Spacer(Modifier.height(10.dp))
+            IconButton(onClick = closeSearch) {
+                Icon(Icons.Outlined.Close, "検索を閉じる", tint = cap.textPrimary)
+            }
         }
     }
 }

@@ -6,23 +6,28 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -34,108 +39,64 @@ import io.gapacities.mobile.ui.theme.CAPACITIES_ACCENT_NAMES
 import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
 import io.gapacities.mobile.ui.theme.resolveCapacitiesAccent
 
-/**
- * Capacities Mobile 1.74.3 Floating 5-Item Bottom Glass Navigation Bar:
- * - `Home`: Tap -> Space Home | Long-Press -> Space Switcher Sheet
- * - `Calendar`: Tap -> Calendar & Daily Hub | Long-Press -> Open Today's Daily Note directly
- * - `+ Create`: Tap -> Quick Page | Long-Press -> Object Type Picker Sheet
- * - `Tasks`: Tap -> Tasks Hub (displays live open-task badge)
- * - `Search`: Tap -> Instant Offline Triple-FTS5 Search Sheet
- */
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun CapacitiesFloatingBottomBar(
-    currentTab: MobileTab,
+fun StudioBottomBar(
+    currentTab: MobileTab?,
     openTaskCount: Int,
+    onToggleHome: () -> Unit,
+    homeReturnsToPage: Boolean,
     onSelectTab: (MobileTab) -> Unit,
-    onLongPressHome: () -> Unit,
-    onLongPressCalendar: () -> Unit,
-    onTapCreate: () -> Unit,
-    onLongPressCreate: () -> Unit,
-    onTapSearch: () -> Unit,
-    modifier: Modifier = Modifier,
+    onOpenSpaceSwitcher: () -> Unit,
+    onQuickNote: () -> Unit,
+    onOpenCreate: () -> Unit,
+    onCreatePage: () -> Unit,
+    onOpenSearch: () -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
-    val haptics = LocalHapticFeedback.current
-
     Box(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 18.dp, vertical = 10.dp),
+            .padding(start = 18.dp, end = 18.dp, bottom = 5.dp),
         contentAlignment = Alignment.Center,
     ) {
         Row(
             modifier = Modifier
+                .widthIn(max = 560.dp)
                 .fillMaxWidth()
-                .shadow(elevation = 16.dp, shape = RoundedCornerShape(28.dp))
-                .clip(RoundedCornerShape(28.dp))
-                .background(cap.bgGlassBar)
-                .border(1.dp, cap.borderSubtle, RoundedCornerShape(28.dp))
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
+                .studioChrome(RoundedCornerShape(23.dp))
+                .padding(horizontal = 5.dp, vertical = 3.dp),
         ) {
-            BottomNavIconSlot(
-                icon = Icons.Outlined.Home,
-                label = "ホーム",
+            StudioNavItem(
+                StudioIcons.Home, "ホーム", Modifier.weight(1f),
                 selected = currentTab == MobileTab.Home,
-                onClick = { onSelectTab(MobileTab.Home) },
-                onLongClick = {
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onLongPressHome()
-                },
+                returnIndicator = homeReturnsToPage,
+                onClickLabel = if (homeReturnsToPage) "開いていたページに戻る" else "ホームを開く",
+                onClick = onToggleHome,
+                onLongClick = onOpenSpaceSwitcher,
+                longClickLabel = "スペースを切り替え",
             )
-
-            BottomNavIconSlot(
-                icon = Icons.Outlined.CalendarMonth,
-                label = "日誌",
+            StudioNavItem(
+                StudioIcons.Calendar, "日誌", Modifier.weight(1f),
                 selected = currentTab == MobileTab.Calendar,
                 onClick = { onSelectTab(MobileTab.Calendar) },
-                onLongClick = {
-                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onLongPressCalendar()
-                },
+                onLongClick = onQuickNote,
+                longClickLabel = "今日のクイックメモ",
             )
-
-            // Center Capacities Accent Create Pill
-            Box(
-                modifier = Modifier
-                    .size(46.dp)
-                    .clip(CircleShape)
-                    .background(cap.accentPrimary)
-                    .combinedClickable(
-                        onClick = onTapCreate,
-                        onLongClick = {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onLongPressCreate()
-                        },
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Add,
-                    contentDescription = "作成（長押しでタイプ選択）",
-                    tint = if (cap.mode.isDark) Color(0xFF071326) else Color.White,
-                    modifier = Modifier.size(26.dp),
-                )
-            }
-
-            BottomNavIconSlot(
-                icon = Icons.Outlined.CheckCircle,
-                label = "タスク",
-                badgeCount = openTaskCount,
+            StudioNavItem(
+                StudioIcons.Tasks, "タスク", Modifier.weight(1f),
                 selected = currentTab == MobileTab.Tasks,
+                badgeCount = openTaskCount,
                 onClick = { onSelectTab(MobileTab.Tasks) },
-                onLongClick = null,
             )
-
-            BottomNavIconSlot(
-                icon = Icons.Outlined.Search,
-                label = "検索",
-                selected = false,
-                onClick = onTapSearch,
-                onLongClick = null,
+            StudioNavItem(
+                StudioIcons.Create, "作成", Modifier.weight(1f),
+                onClick = onOpenCreate,
+                onLongClick = onCreatePage,
+                longClickLabel = "ページを作成",
+            )
+            StudioNavItem(
+                StudioIcons.Search, "検索", Modifier.weight(1f),
+                onClick = onOpenSearch,
             )
         }
     }
@@ -143,65 +104,82 @@ fun CapacitiesFloatingBottomBar(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun BottomNavIconSlot(
+private fun StudioNavItem(
     icon: ImageVector,
     label: String,
-    selected: Boolean,
+    modifier: Modifier,
+    selected: Boolean = false,
+    returnIndicator: Boolean = false,
     badgeCount: Int = 0,
     onClick: () -> Unit,
-    onLongClick: (() -> Unit)?,
+    onClickLabel: String? = null,
+    onLongClick: (() -> Unit)? = null,
+    longClickLabel: String? = null,
 ) {
     val cap = LocalCapacitiesColors.current
-    val fg = if (selected) cap.accentPrimary else cap.textSecondary
+    val haptics = LocalHapticFeedback.current
+    val foreground = if (selected) cap.textPrimary else cap.textSecondary
+    val countLabel = if (badgeCount > 99) "99+" else badgeCount.toString()
 
-    Column(
-        modifier = Modifier
-            .clip(RoundedCornerShape(16.dp))
-            .background(if (selected) cap.accentPrimarySoft.copy(alpha = 0.55f) else Color.Transparent)
+    Box(
+        modifier = modifier
+            .heightIn(min = 50.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .semantics {
+                contentDescription = label
+                if (selected) this.selected = true
+                if (badgeCount > 0) stateDescription = "未完了 ${badgeCount}件"
+            }
             .combinedClickable(
+                role = Role.Button,
                 onClick = onClick,
-                onLongClick = onLongClick,
+                onClickLabel = onClickLabel,
+                onLongClickLabel = longClickLabel,
+                onLongClick = onLongClick?.let { action ->
+                    {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        action()
+                    }
+                },
             )
-            .padding(horizontal = 12.dp, vertical = 5.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
+            .padding(vertical = 3.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Box {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = fg,
-                modifier = Modifier.size(22.dp),
-            )
-            if (badgeCount > 0) {
+        Box(
+            modifier = Modifier.size(width = 52.dp, height = 44.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (selected) {
                 Box(
+                    Modifier.matchParentSize().background(cap.chromeSelection, RoundedCornerShape(19.dp)),
+                )
+            }
+            Icon(icon, null, tint = foreground, modifier = Modifier.size(26.dp))
+            if (returnIndicator) {
+                Icon(
+                    Icons.AutoMirrored.Outlined.KeyboardArrowRight, null,
+                    modifier = Modifier.align(Alignment.CenterEnd).size(13.dp),
+                    tint = cap.textSecondary,
+                )
+            }
+            if (badgeCount > 0) {
+                Text(
+                    countLabel,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .offset(x = 6.dp, y = (-3).dp)
                         .clip(CircleShape)
-                        .background(cap.accentPrimary)
-                        .padding(horizontal = 4.dp, vertical = 1.dp),
-                ) {
-                    Text(
-                        text = if (badgeCount > 99) "99+" else badgeCount.toString(),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (cap.mode.isDark) Color(0xFF071326) else Color.White,
-                    )
-                }
+                        .background(cap.chromeSelection)
+                        .clearAndSetSemantics { }
+                        .padding(horizontal = 4.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = cap.textPrimary,
+                    maxLines = 1,
+                )
             }
         }
-        Text(
-            text = label,
-            fontSize = 10.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = fg,
-        )
     }
 }
 
-/**
- * Capacities-style rounded-2xl Sheet Drag Handle (`w-8 h-[5px]`).
- */
 @Composable
 fun CapacitiesSheetDragHandle() {
     val cap = LocalCapacitiesColors.current
@@ -296,7 +274,7 @@ fun SpaceSwitcherBottomSheet(
                             .background(accent.softBg),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Text(sp.icon, fontSize = 17.sp)
+                        WorkspaceGlyph(sp.icon, accent.fg)
                     }
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
@@ -404,85 +382,95 @@ fun SpaceSwitcherBottomSheet(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun QuickCreateTypeBottomSheet(
+fun CreateObjectBottomSheet(
     objectTypes: List<ObjectTypeUi>,
+    onQuickNote: () -> Unit,
     onSelectType: (ObjectTypeUi) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val cap = LocalCapacitiesColors.current
+    var filter by remember { mutableStateOf("") }
+    val term = filter.trim()
+    val pageType = objectTypes.firstOrNull { it.slug == "page" }
+    val availableTypes = objectTypes.filter {
+        it.slug != "daily_note" &&
+            (term.isNotBlank() || it.id != pageType?.id) &&
+            (it.name.contains(term, ignoreCase = true) || it.slug.contains(term, ignoreCase = true))
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = cap.bgSurface,
         dragHandle = { CapacitiesSheetDragHandle() },
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 8.dp),
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().imePadding(),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 16.dp),
         ) {
-            Text(
-                text = "オブジェクトを作成",
-                fontSize = 17.sp,
-                fontWeight = FontWeight.Bold,
-                color = cap.textPrimary,
-            )
-            Text(
-                text = "Capacities オブジェクトタイプを選択",
-                fontSize = 12.sp,
-                color = cap.textSecondary,
-                modifier = Modifier.padding(top = 2.dp, bottom = 12.dp),
-            )
-
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(2),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.heightIn(max = 380.dp),
-            ) {
-                items(objectTypes, key = { it.id }) { ot ->
-                    val ac = resolveCapacitiesAccent(ot.color, cap.mode.isDark)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(cap.bgElevated)
-                            .border(1.dp, cap.borderSubtle, RoundedCornerShape(14.dp))
-                            .clickable { onSelectType(ot) }
-                            .padding(horizontal = 12.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(ac.softBg),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(ot.icon, fontSize = 17.sp)
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                text = ot.name,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = cap.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = "${ot.objectCount}件",
-                                fontSize = 11.sp,
-                                color = cap.textMuted,
-                            )
+            item {
+                Text("新規作成", style = MaterialTheme.typography.headlineSmall, color = cap.textPrimary)
+                Column(Modifier.padding(vertical = 8.dp)) {
+                    if (pageType != null) {
+                        TextButton(onClick = { onSelectType(pageType) }) {
+                            Icon(Icons.Outlined.Description, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("ページ")
                         }
                     }
+                    TextButton(onClick = onQuickNote) {
+                        Icon(Icons.Outlined.EditNote, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("今日の日誌にクイックメモ")
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(cap.bgElevated)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Outlined.Search, contentDescription = null, tint = cap.textSecondary)
+                    Spacer(Modifier.width(10.dp))
+                    HardenedIncognitoEditText(
+                        value = filter,
+                        onValueChange = { filter = it },
+                        modifier = Modifier.weight(1f),
+                        hint = "オブジェクトタイプを絞り込む",
+                        textColor = cap.textPrimary,
+                        hintColor = cap.textSecondary,
+                        singleLine = true,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            if (availableTypes.isEmpty()) {
+                item {
+                    Text(
+                    if (term.isBlank()) "ほかに作成できるタイプがありません" else "一致するタイプがありません",
+                        color = cap.textSecondary,
+                        modifier = Modifier.padding(vertical = 16.dp),
+                    )
                 }
             }
-            Spacer(Modifier.height(16.dp))
+            items(availableTypes, key = { it.id }) { type ->
+                val accent = resolveCapacitiesAccent(type.color, cap.mode.isDark)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(role = Role.Button) { onSelectType(type) }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    WorkspaceBadge(type.icon, type.color)
+                    Text(type.name, Modifier.weight(1f), color = cap.textPrimary)
+                    Icon(Icons.Outlined.Add, contentDescription = null, tint = accent.fg)
+                }
+            }
         }
     }
 }

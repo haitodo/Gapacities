@@ -155,6 +155,8 @@ data class ObjectSummaryUi(
     val propertiesMap: Map<String, String>,
     val rawPropertiesJson: String,
     val updatedAt: String,
+    val coverMediaId: String? = null,
+    val wideMode: Boolean = false,
 )
 
 data class ObjectDetailUi(
@@ -164,6 +166,21 @@ data class ObjectDetailUi(
     val outgoingLinks: List<ObjectSummaryUi>,
     val assetRefs: Map<String, FileAssetUi>,
     val hasConflictBackups: Boolean,
+    val dailyNoteDraft: DailyNoteDraftUi? = null,
+)
+
+data class DailyNoteDraftUi(
+    val originalSummary: ObjectSummaryUi,
+    val originalBlocks: List<BlockUi>,
+    val saveFailed: Boolean = false,
+    val lastWrite: DailyNoteDraftWriteUi? = null,
+)
+
+data class DailyNoteDraftWriteUi(
+    val detail: ObjectDetailUi,
+    val submittedSummary: ObjectSummaryUi,
+    val submittedBlocks: List<BlockUi>,
+    val createdHere: Boolean,
 )
 
 data class ObjectRevisionUi(
@@ -482,6 +499,8 @@ object GapacitiesParsers {
             propertiesMap = propsMap,
             rawPropertiesJson = propsObj.toString(),
             updatedAt = j.optString("updatedAt"),
+            coverMediaId = j.optNullableString("coverMediaId"),
+            wideMode = j.optBoolean("wideMode", false),
         )
     }
 

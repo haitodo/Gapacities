@@ -8,10 +8,10 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 
 /**
- * Capacities Mobile 1.74.3 4-mode theme palette (`Light`, `Light Dimmed`, `Dark Dimmed`, `Dark`)
- * + 18 Capacities semantic tag/object-type accent colors.
+ * Gapacities mobile appearance modes and workspace accent colors.
  */
 enum class CapacitiesThemeMode(val label: String, val isDark: Boolean) {
     Light("ライト", false),
@@ -26,7 +26,7 @@ data class CapacitiesColors(
     val bgCanvas: Color,
     val bgSurface: Color,
     val bgElevated: Color,
-    val bgGlassBar: Color,
+    val bgChrome: Color,
     val borderSubtle: Color,
     val textPrimary: Color,
     val textSecondary: Color,
@@ -37,7 +37,10 @@ data class CapacitiesColors(
     val confidentialAmberSoft: Color,
     val dangerRed: Color,
     val successGreen: Color,
-)
+) {
+    val chromeSelection: Color
+        get() = lerp(bgElevated, textPrimary, if (mode.isDark) 0.09f else 0.07f)
+}
 
 @Immutable
 data class AccentTonePair(
@@ -52,16 +55,16 @@ val LocalCapacitiesColors = staticCompositionLocalOf {
 fun paletteForMode(mode: CapacitiesThemeMode): CapacitiesColors = when (mode) {
     CapacitiesThemeMode.Light -> CapacitiesColors(
         mode = mode,
-        bgCanvas = Color(0xFFF8FAFC),
+        bgCanvas = Color(0xFFF8F8FA),
         bgSurface = Color(0xFFFFFFFF),
-        bgElevated = Color(0xFFF1F5F9),
-        bgGlassBar = Color(0xEBFFFFFF),
-        borderSubtle = Color(0xFFE2E8F0),
-        textPrimary = Color(0xFF0F172A),
-        textSecondary = Color(0xFF475569),
-        textMuted = Color(0xFF94A3B8),
-        accentPrimary = Color(0xFF2563EB),
-        accentPrimarySoft = Color(0xFFDBEAFE),
+        bgElevated = Color(0xFFEEEEF2),
+        bgChrome = Color(0xFFF2F2F6),
+        borderSubtle = Color(0xFFDDDEE4),
+        textPrimary = Color(0xFF1B1B21),
+        textSecondary = Color(0xFF565660),
+        textMuted = Color(0xFF686873),
+        accentPrimary = Color(0xFF48598E),
+        accentPrimarySoft = Color(0xFFE5EAF9),
         confidentialAmber = Color(0xFFB45309),
         confidentialAmberSoft = Color(0xFFFEF3C7),
         dangerRed = Color(0xFFDC2626),
@@ -73,13 +76,13 @@ fun paletteForMode(mode: CapacitiesThemeMode): CapacitiesColors = when (mode) {
         bgCanvas = Color(0xFFF3F1EC),
         bgSurface = Color(0xFFFAF9F6),
         bgElevated = Color(0xFFEAE6DF),
-        bgGlassBar = Color(0xEBFAF9F6),
+        bgChrome = Color(0xFFEFECE8),
         borderSubtle = Color(0xFFDDD8CE),
         textPrimary = Color(0xFF1C1917),
         textSecondary = Color(0xFF57534E),
-        textMuted = Color(0xFF8C867E),
-        accentPrimary = Color(0xFF2563EB),
-        accentPrimarySoft = Color(0xFFDCE7FE),
+        textMuted = Color(0xFF6B655E),
+        accentPrimary = Color(0xFF4C5986),
+        accentPrimarySoft = Color(0xFFE2E6F3),
         confidentialAmber = Color(0xFFB45309),
         confidentialAmberSoft = Color(0xFFFDE68A),
         dangerRed = Color(0xFFDC2626),
@@ -88,16 +91,16 @@ fun paletteForMode(mode: CapacitiesThemeMode): CapacitiesColors = when (mode) {
 
     CapacitiesThemeMode.DarkDimmed -> CapacitiesColors(
         mode = mode,
-        bgCanvas = Color(0xFF17191E),
-        bgSurface = Color(0xFF1F2229),
-        bgElevated = Color(0xFF282C35),
-        bgGlassBar = Color(0xEB1F2229),
-        borderSubtle = Color(0xFF303540),
-        textPrimary = Color(0xFFF1F5F9),
-        textSecondary = Color(0xFF94A3B8),
-        textMuted = Color(0xFF64748B),
-        accentPrimary = Color(0xFF60A5FA),
-        accentPrimarySoft = Color(0xFF1E3A5F),
+        bgCanvas = Color(0xFF18181C),
+        bgSurface = Color(0xFF212127),
+        bgElevated = Color(0xFF2B2B32),
+        bgChrome = Color(0xFF202026),
+        borderSubtle = Color(0xFF383840),
+        textPrimary = Color(0xFFF4F3F6),
+        textSecondary = Color(0xFFB5B4BE),
+        textMuted = Color(0xFF92919D),
+        accentPrimary = Color(0xFFA9B8EE),
+        accentPrimarySoft = Color(0xFF2F354C),
         confidentialAmber = Color(0xFFFBBF24),
         confidentialAmberSoft = Color(0xFF422C08),
         dangerRed = Color(0xFFF87171),
@@ -106,16 +109,16 @@ fun paletteForMode(mode: CapacitiesThemeMode): CapacitiesColors = when (mode) {
 
     CapacitiesThemeMode.Dark -> CapacitiesColors(
         mode = mode,
-        bgCanvas = Color(0xFF0B0D10),
-        bgSurface = Color(0xFF13161B),
-        bgElevated = Color(0xFF1C2027),
-        bgGlassBar = Color(0xEE13161B),
-        borderSubtle = Color(0xFF242933),
-        textPrimary = Color(0xFFF8FAFC),
-        textSecondary = Color(0xFF94A3B8),
-        textMuted = Color(0xFF64748B),
-        accentPrimary = Color(0xFF60A5FA),
-        accentPrimarySoft = Color(0xFF172554),
+        bgCanvas = Color(0xFF101013),
+        bgSurface = Color(0xFF1A1A20),
+        bgElevated = Color(0xFF24242B),
+        bgChrome = Color(0xFF1A1A20),
+        borderSubtle = Color(0xFF32323A),
+        textPrimary = Color(0xFFF7F6F8),
+        textSecondary = Color(0xFFB5B4BE),
+        textMuted = Color(0xFF92919D),
+        accentPrimary = Color(0xFFA9B8EE),
+        accentPrimarySoft = Color(0xFF293147),
         confidentialAmber = Color(0xFFFBBF24),
         confidentialAmberSoft = Color(0xFF3B2506),
         dangerRed = Color(0xFFF87171),
@@ -123,40 +126,39 @@ fun paletteForMode(mode: CapacitiesThemeMode): CapacitiesColors = when (mode) {
     )
 }
 
-/**
- * Resolves Capacities' 18 named accent colors (`blue`, `indigo`, `violet`, `emerald`, `amber`, `rose`, etc.)
- * or `#RRGGBB` hex strings into harmonious foreground & soft pill background pairs.
- */
+private fun accentPresetHex(name: String): String? = when (name.lowercase()) {
+    "red" -> "#EF4444"
+    "orange" -> "#F97316"
+    "amber" -> "#F59E0B"
+    "yellow" -> "#EAB308"
+    "lime" -> "#84CC16"
+    "green" -> "#22C55E"
+    "emerald" -> "#10B981"
+    "teal" -> "#14B8A6"
+    "cyan" -> "#06B6D4"
+    "sky" -> "#0EA5E9"
+    "blue" -> "#3B82F6"
+    "indigo" -> "#6366F1"
+    "violet" -> "#8B5CF6"
+    "purple" -> "#A855F7"
+    "fuchsia" -> "#D946EF"
+    "pink" -> "#EC4899"
+    "rose" -> "#F43F5E"
+    "stone", "gray", "slate" -> "#64748B"
+    else -> null
+}
+
+internal fun accentColorForStorage(color: String): String {
+    val selected = color.trim().ifEmpty { "indigo" }
+    return accentPresetHex(selected) ?: selected
+}
+
+/** Resolves named presets and #RRGGBB colors into theme-specific foreground and background tones. */
 fun resolveCapacitiesAccent(colorNameOrHex: String?, isDark: Boolean): AccentTonePair {
-    val key = colorNameOrHex?.trim()?.lowercase().orEmpty()
-    val base = when (key) {
-        "red" -> Color(0xFFEF4444)
-        "orange" -> Color(0xFFF97316)
-        "amber" -> Color(0xFFF59E0B)
-        "yellow" -> Color(0xFFEAB308)
-        "lime" -> Color(0xFF84CC16)
-        "green" -> Color(0xFF22C55E)
-        "emerald" -> Color(0xFF10B981)
-        "teal" -> Color(0xFF14B8A6)
-        "cyan" -> Color(0xFF06B6D4)
-        "sky" -> Color(0xFF0EA5E9)
-        "blue" -> Color(0xFF3B82F6)
-        "indigo" -> Color(0xFF6366F1)
-        "violet" -> Color(0xFF8B5CF6)
-        "purple" -> Color(0xFFA855F7)
-        "fuchsia" -> Color(0xFFD946EF)
-        "pink" -> Color(0xFFEC4899)
-        "rose" -> Color(0xFFF43F5E)
-        "stone", "gray", "slate" -> Color(0xFF64748B)
-        else -> {
-            if (key.startsWith("#") && key.length == 7) {
-                runCatching { Color(android.graphics.Color.parseColor(key)) }
-                    .getOrDefault(Color(0xFF3B82F6))
-            } else {
-                Color(0xFF3B82F6)
-            }
-        }
-    }
+    val key = colorNameOrHex?.trim().orEmpty()
+    val hex = accentPresetHex(key) ?: key
+    val rgb = hex.takeIf { it.startsWith("#") && it.length == 7 }?.substring(1)?.toLongOrNull(16)
+    val base = Color(0xFF000000L or (rgb ?: 0x3B82F6L))
     return if (isDark) {
         AccentTonePair(
             fg = base.copy(
