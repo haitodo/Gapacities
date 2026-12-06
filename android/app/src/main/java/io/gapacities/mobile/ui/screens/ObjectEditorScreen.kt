@@ -1433,24 +1433,31 @@ private fun EditorFormattingBar(
             .background(cap.bgSurface)
             .border(1.dp, cap.borderSubtle)
             .navigationBarsPadding()
-            .horizontalScroll(rememberScrollState())
             .padding(horizontal = 10.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FormatPill("+ 段落") { appendNewBlock("paragraph") }
-        FormatPill("H1", canSetType("heading1")) { setFocusedBlockType("heading1") }
-        FormatPill("H2", canSetType("heading2")) { setFocusedBlockType("heading2") }
-        FormatPill("☑ Todo", canSetType("todo")) { setFocusedBlockType("todo") }
-        FormatPill("• 箇条書き", canSetType("bullet")) { setFocusedBlockType("bullet") }
-        FormatPill("❝ 引用", canSetType("quote")) { setFocusedBlockType("quote") }
-        FormatPill("{ } Code", canSetType("code")) { setFocusedBlockType("code") }
-        FormatPill("@ リンク") { onInsertInlineMention() }
-        FormatPill("# タグ") { onInsertInlineTag() }
-        FormatPill("🖼 画像(CDR)") { onPickImageCdr() }
-        FormatPill("📎 添付(SAF)") { onPickFileSaf() }
-        FormatPill("↑") { moveFocusedBlock(-1) }
-        FormatPill("↓") { moveFocusedBlock(1) }
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FormatPill("H1", canSetType("heading1")) { setFocusedBlockType("heading1") }
+            FormatPill("H2", canSetType("heading2")) { setFocusedBlockType("heading2") }
+            FormatPill("☑ Todo", canSetType("todo")) { setFocusedBlockType("todo") }
+            FormatPill("• 箇条書き", canSetType("bullet")) { setFocusedBlockType("bullet") }
+            FormatPill("❝ 引用", canSetType("quote")) { setFocusedBlockType("quote") }
+            FormatPill("{ } Code", canSetType("code")) { setFocusedBlockType("code") }
+            FormatPill("@ リンク") { onInsertInlineMention() }
+            FormatPill("# タグ") { onInsertInlineTag() }
+            FormatPill("🖼 画像(CDR)") { onPickImageCdr() }
+            FormatPill("📎 添付(SAF)") { onPickFileSaf() }
+            FormatPill("↑") { moveFocusedBlock(-1) }
+            FormatPill("↓") { moveFocusedBlock(1) }
+        }
     }
 }
 
