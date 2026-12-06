@@ -1,0 +1,486 @@
+{
+  "windowsBlocks": [
+    {
+      "id": "aaaaaaaa-aa00-7000-8000-000000000001",
+      "sortKey": "I",
+      "blockType": "paragraph",
+      "content": "日本語 🧪 **「重要」** · *斜体* · <u>下線</u> · ~~取消~~ · ==強調== · `` const x = `y` `` · [公式資料](https://example.com/docs?q=notes#section) · @[[aaaaaaaa-aa00-7000-8000-000000000101|参照メモ]] · #[[aaaaaaaa-aa00-7000-8000-000000000201|設計]]\nLiteral **not bold** #not-a-tag and 👩🏽‍💻",
+      "props": {
+        "width": "wide",
+        "indent": 1,
+        "rich": [
+          {
+            "type": "text",
+            "text": "日本語 🧪 "
+          },
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "bold"
+              }
+            ],
+            "text": "「重要」"
+          },
+          {
+            "type": "text",
+            "text": " · "
+          },
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "italic"
+              }
+            ],
+            "text": "斜体"
+          },
+          {
+            "type": "text",
+            "text": " · "
+          },
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "underline"
+              }
+            ],
+            "text": "下線"
+          },
+          {
+            "type": "text",
+            "text": " · "
+          },
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "strike"
+              }
+            ],
+            "text": "取消"
+          },
+          {
+            "type": "text",
+            "text": " · "
+          },
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "highlight"
+              }
+            ],
+            "text": "強調"
+          },
+          {
+            "type": "text",
+            "text": " · "
+          },
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "code"
+              }
+            ],
+            "text": "const x = `y`"
+          },
+          {
+            "type": "text",
+            "text": " · "
+          },
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "link",
+                "attrs": {
+                  "href": "https://example.com/docs?q=notes#section"
+                }
+              }
+            ],
+            "text": "公式資料"
+          },
+          {
+            "type": "text",
+            "text": " · "
+          },
+          {
+            "type": "mention",
+            "attrs": {
+              "objectId": "aaaaaaaa-aa00-7000-8000-000000000101",
+              "label": "参照メモ"
+            }
+          },
+          {
+            "type": "text",
+            "text": " · "
+          },
+          {
+            "type": "tag",
+            "attrs": {
+              "tagId": "aaaaaaaa-aa00-7000-8000-000000000201",
+              "name": "設計"
+            }
+          },
+          {
+            "type": "hard_break"
+          },
+          {
+            "type": "text",
+            "text": "Literal **not bold** #not-a-tag and 👩🏽‍💻"
+          }
+        ],
+        "extensionMetadata": {
+          "source": "paragraph",
+          "flags": [
+            true,
+            null
+          ]
+        }
+      }
+    },
+    {
+      "id": "aaaaaaaa-aa00-7000-8000-000000000002",
+      "sortKey": "a1",
+      "blockType": "table",
+      "content": "| Service | X \\| Y | Rating |\n| :--- | :---: | ---: |\n| Alpha | 68 \\| 90 | R&D |\n| ☕ | #literal | 🙂 |",
+      "props": {
+        "headers": [
+          "Service",
+          "X | Y",
+          "Rating"
+        ],
+        "alignments": [
+          "left",
+          "center",
+          "right"
+        ],
+        "rows": [
+          [
+            "Alpha",
+            "68 | 90",
+            "R&D"
+          ],
+          [
+            "☕",
+            "#literal",
+            "🙂"
+          ]
+        ],
+        "colWidths": [
+          150,
+          220,
+          140
+        ],
+        "fitMode": "full",
+        "extensionMetadata": {
+          "source": "table",
+          "flags": [
+            true,
+            null
+          ]
+        }
+      }
+    },
+    {
+      "id": "aaaaaaaa-aa00-7000-8000-000000000003",
+      "sortKey": "a2",
+      "blockType": "toggle",
+      "content": "**概要**",
+      "props": {
+        "collapsed": true,
+        "details": "*詳細* @[[aaaaaaaa-aa00-7000-8000-000000000101|関連項目]]\n**still literal** #still-literal",
+        "rich": [
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "bold"
+              }
+            ],
+            "text": "概要"
+          }
+        ],
+        "detailsRich": [
+          {
+            "type": "text",
+            "marks": [
+              {
+                "type": "italic"
+              }
+            ],
+            "text": "詳細"
+          },
+          {
+            "type": "text",
+            "text": " "
+          },
+          {
+            "type": "mention",
+            "attrs": {
+              "objectId": "aaaaaaaa-aa00-7000-8000-000000000101",
+              "label": "関連項目"
+            }
+          },
+          {
+            "type": "hard_break"
+          },
+          {
+            "type": "text",
+            "text": "**still literal** #still-literal"
+          }
+        ],
+        "extensionMetadata": {
+          "source": "toggle",
+          "flags": [
+            true,
+            null
+          ]
+        }
+      }
+    }
+  ],
+  "edit": {
+    "blockId": "aaaaaaaa-aa00-7000-8000-000000000001",
+    "nodeIndex": 1,
+    "expectedText": "「重要」",
+    "replacementText": "UpdatedViaAndroid42"
+  },
+  "expectedAndroidBlock": {
+    "id": "aaaaaaaa-aa00-7000-8000-000000000001",
+    "sortKey": "I",
+    "blockType": "paragraph",
+    "content": "日本語 🧪 **UpdatedViaAndroid42** · *斜体* · <u>下線</u> · ~~取消~~ · ==強調== · `` const x = `y` `` · [公式資料](https://example.com/docs?q=notes#section) · @[[aaaaaaaa-aa00-7000-8000-000000000101|参照メモ]] · #[[aaaaaaaa-aa00-7000-8000-000000000201|設計]]\nLiteral **not bold** #not-a-tag and 👩🏽‍💻",
+    "props": {
+      "width": "wide",
+      "indent": 1,
+      "rich": [
+        {
+          "type": "text",
+          "text": "日本語 🧪 "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "bold"
+            }
+          ],
+          "text": "UpdatedViaAndroid42"
+        },
+        {
+          "type": "text",
+          "text": " · "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "italic"
+            }
+          ],
+          "text": "斜体"
+        },
+        {
+          "type": "text",
+          "text": " · "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "underline"
+            }
+          ],
+          "text": "下線"
+        },
+        {
+          "type": "text",
+          "text": " · "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "strike"
+            }
+          ],
+          "text": "取消"
+        },
+        {
+          "type": "text",
+          "text": " · "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "highlight"
+            }
+          ],
+          "text": "強調"
+        },
+        {
+          "type": "text",
+          "text": " · "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "code"
+            }
+          ],
+          "text": "const x = `y`"
+        },
+        {
+          "type": "text",
+          "text": " · "
+        },
+        {
+          "type": "text",
+          "marks": [
+            {
+              "type": "link",
+              "attrs": {
+                "href": "https://example.com/docs?q=notes#section"
+              }
+            }
+          ],
+          "text": "公式資料"
+        },
+        {
+          "type": "text",
+          "text": " · "
+        },
+        {
+          "type": "mention",
+          "attrs": {
+            "objectId": "aaaaaaaa-aa00-7000-8000-000000000101",
+            "label": "参照メモ"
+          }
+        },
+        {
+          "type": "text",
+          "text": " · "
+        },
+        {
+          "type": "tag",
+          "attrs": {
+            "tagId": "aaaaaaaa-aa00-7000-8000-000000000201",
+            "name": "設計"
+          }
+        },
+        {
+          "type": "hard_break"
+        },
+        {
+          "type": "text",
+          "text": "Literal **not bold** #not-a-tag and 👩🏽‍💻"
+        }
+      ],
+      "extensionMetadata": {
+        "source": "paragraph",
+        "flags": [
+          true,
+          null
+        ]
+      }
+    }
+  },
+  "nonCanonicalLinks": [
+    {
+      "href": "https://EXAMPLE.com/notes",
+      "canonicalHref": "https://example.com/notes",
+      "block": {
+        "id": "aaaaaaaa-aa00-7000-8000-000000000001",
+        "sortKey": "I",
+        "blockType": "paragraph",
+        "content": "[See](https://EXAMPLE.com/notes) **literal** #not-a-tag",
+        "props": {
+          "rich": [
+            {
+              "type": "text",
+              "marks": [
+                {
+                  "type": "link",
+                  "attrs": {
+                    "href": "https://EXAMPLE.com/notes"
+                  }
+                }
+              ],
+              "text": "See"
+            },
+            {
+              "type": "text",
+              "text": " **literal** #not-a-tag"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "href": "https://example.com",
+      "canonicalHref": "https://example.com/",
+      "block": {
+        "id": "aaaaaaaa-aa00-7000-8000-000000000001",
+        "sortKey": "I",
+        "blockType": "paragraph",
+        "content": "[See](https://example.com) **literal** #not-a-tag",
+        "props": {
+          "rich": [
+            {
+              "type": "text",
+              "marks": [
+                {
+                  "type": "link",
+                  "attrs": {
+                    "href": "https://example.com"
+                  }
+                }
+              ],
+              "text": "See"
+            },
+            {
+              "type": "text",
+              "text": " **literal** #not-a-tag"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "href": "https://example.com:443/port",
+      "canonicalHref": "https://example.com/port",
+      "block": {
+        "id": "aaaaaaaa-aa00-7000-8000-000000000001",
+        "sortKey": "I",
+        "blockType": "paragraph",
+        "content": "[See](https://example.com:443/port) **literal** #not-a-tag",
+        "props": {
+          "rich": [
+            {
+              "type": "text",
+              "marks": [
+                {
+                  "type": "link",
+                  "attrs": {
+                    "href": "https://example.com:443/port"
+                  }
+                }
+              ],
+              "text": "See"
+            },
+            {
+              "type": "text",
+              "text": " **literal** #not-a-tag"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

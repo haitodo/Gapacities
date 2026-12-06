@@ -51,12 +51,15 @@ import io.gapacities.mobile.ui.theme.CAPACITIES_ACCENT_NAMES
 import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
 import io.gapacities.mobile.ui.theme.resolveCapacitiesAccent
 import org.json.JSONObject
+import java.util.UUID
 
 private enum class ObjectPanel(val mode: StudioMode) {
     Properties(StudioMode("プロパティ", StudioIcons.Fields)),
     Content(StudioMode("本文", StudioIcons.Content)),
     Links(StudioMode("グラフ", StudioIcons.Graph)),
 }
+
+private data class RichBlockEdit(val block: BlockUi, val runIndex: Int?)
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -74,7 +77,8 @@ fun ObjectEditorScreen(
         tagIds: List<String>?,
         propertyPatch: Pair<String, Any?>?,
     ) -> Unit,
-    onUpdateBlocks: (List<BlockUi>, Boolean) -> Unit,
+    onUpdateBlocks: ((List<BlockUi>) -> List<BlockUi>, Boolean) -> Boolean,
+    onEditRichRun: (BlockUi, Int, String, String) -> Boolean,
     onQuickNoteChange: (String) -> Unit,
     onDismissQuickNote: () -> Unit,
     onToggleConfidential: () -> Unit,
@@ -90,6 +94,8 @@ fun ObjectEditorScreen(
     onDismissConflictBackups: () -> Unit,
     onRetryDailyNoteSave: () -> Unit,
     onDiscardDailyNoteDraft: () -> Unit,
+    onRetryBodySave: () -> Unit,
+    onDiscardBodySave: () -> Unit,
 ) {
     val cap = LocalCapacitiesColors.current
     val obj = detail.objectSummary
@@ -113,7 +119,8 @@ fun ObjectEditorScreen(
         onBack()
     }
     BackHandler(onBack = leaveEditor)
-    var focusedBlockIndex by rememberSaveable(editorKey) { mutableIntStateOf(0) }
+    var focusedBlockId by rememberSaveable(editorKey) { mutableStateOf<String?>(null) }
+    var richBlockEdit by remember(editorKey) { mutableStateOf<RichBlockEdit?>(null) }
     var showTagSheet by remember { mutableStateOf(false) }
     var showMentionSheet by remember { mutableStateOf(false) }
     var showRevisionsSheet by remember { mutableStateOf(false) }
@@ -165,8 +172,8 @@ fun ObjectEditorScreen(
         bottomBar = {
             if (panel == ObjectPanel.Content && !showQuickNote && (keyboardVisible || showFormatting)) EditorFormattingBar(
                 blocks = detail.blocks,
-                focusedIndex = focusedBlockIndex.coerceIn(0, (detail.blocks.size - 1).coerceAtLeast(0)),
-                onMutateBlocks = { next -> onUpdateBlocks(next, true) },
+                focusedBlockId = focusedBlockId,
+                onMutateBlocks = { edit -> onUpdateBlocks(edit, true) },
                 onInsertInlineMention = { showMentionSheet = true },
                 onInsertInlineTag = { showTagSheet = true },
                 onPickImageCdr = { imagePickerLauncher.launch("image/*") },
@@ -185,16 +192,23 @@ fun ObjectEditorScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (detail.dailyNoteDraft?.saveFailed == true) {
+            val failedDailyNote = detail.dailyNoteDraft?.saveFailed == true
+            val failedBody = detail.bodySaveDraft?.saveFailed == true
+            if (failedDailyNote || failedBody) {
                 item {
                     Column(
                         Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                             .background(cap.confidentialAmberSoft).padding(10.dp),
                     ) {
-                        Text("デイリーノートを保存できませんでした。", color = cap.textPrimary)
+                        Text(
+                            if (failedDailyNote) "デイリーノートを保存できませんでした。" else "本文を保存できませんでした。",
+                            color = cap.textPrimary,
+                        )
                         Row(Modifier.align(Alignment.End)) {
-                            TextButton(onClick = onDiscardDailyNoteDraft) { Text("下書きを破棄") }
-                            TextButton(onClick = onRetryDailyNoteSave) { Text("再試行") }
+                            TextButton(onClick = if (failedDailyNote) onDiscardDailyNoteDraft else onDiscardBodySave) {
+                                Text(if (failedDailyNote) "下書きを破棄" else "変更を破棄")
+                            }
+                            TextButton(onClick = if (failedDailyNote) onRetryDailyNoteSave else onRetryBodySave) { Text("再試行") }
                         }
                     }
                 }
@@ -450,19 +464,14 @@ fun ObjectEditorScreen(
                                 enabled = quickNote.isNotBlank(),
                                 onClick = {
                                     val note = quickNote.trim()
-                                    val blocks = detail.blocks
-                                    val lastBlock = blocks.lastOrNull()
-                                    val updatedBlocks = if (lastBlock?.let {
-                                            it.blockType == "paragraph" && it.content.isBlank() &&
-                                                it.assetId == null && it.mediaId == null
-                                        } == true
-                                    ) {
-                                        blocks.dropLast(1) + lastBlock.copy(content = note)
-                                    } else {
-                                        blocks + newTextBlock(obj.id, blocks.size, content = note)
-                                    }
-                                    onUpdateBlocks(updatedBlocks, true)
-                                    focusedBlockIndex = updatedBlocks.lastIndex
+                                    onUpdateBlocks({ blocks ->
+                                        val last = blocks.lastOrNull()
+                                        if (last?.canReceiveQuickNote() == true) {
+                                            blocks.dropLast(1) + last.copy(content = note)
+                                        } else {
+                                            blocks + newTextBlock(obj.id, blocks.size, content = note)
+                                        }
+                                    }, true)
                                     onDismissQuickNote()
                                     keyboard?.hide()
                                 },
@@ -484,16 +493,25 @@ fun ObjectEditorScreen(
                     hydratingAssetIds = state.hydratingAssetIds,
                     bitmapTick = bitmapTick,
                     getCachedBitmap = getCachedBitmap,
-                    onFocused = { focusedBlockIndex = index },
-                    onBlockChanged = { updatedBlk, immediate ->
-                        val next = detail.blocks.toMutableList().also { it[index] = updatedBlk }
-                        onUpdateBlocks(next, immediate)
+                    linkedObjects = detail.outgoingLinks,
+                    onFocused = { focusedBlockId = blk.id },
+                    onBlockChanged = { edit, immediate ->
+                        onUpdateBlocks({ blocks -> blocks.map { if (it.id == blk.id) edit(it) else it } }, immediate)
                     },
                     onDeleteBlock = {
-                        if (detail.blocks.size > 1) {
-                            val next = detail.blocks.toMutableList().also { it.removeAt(index) }
-                            onUpdateBlocks(next, true)
-                        }
+                        onUpdateBlocks({ blocks ->
+                            if (blocks.size > 1) blocks.filterNot { it.id == blk.id && it.bodyMode != BodyEditMode.Protected }
+                            else blocks
+                        }, true)
+                    },
+                    onInsertParagraphAfter = {
+                        val paragraph = newTextBlock(obj.id, index + 1)
+                        onUpdateBlocks({ blocks -> blocks.insertAfter(blk.id, paragraph) }, true)
+                        focusedBlockId = paragraph.id
+                    },
+                    onEditRichRun = { runIndex ->
+                        focusedBlockId = blk.id
+                        richBlockEdit = RichBlockEdit(blk, runIndex)
                     },
                     onLoadOrHydrateImage = onLoadOrHydrateImage,
                     onHydrateAttachment = onHydrateAttachment,
@@ -613,7 +631,7 @@ fun ObjectEditorScreen(
                 DropdownMenuItem(
                     text = { Text(if (obj.isConfidential) "機密保護を解除" else "機密として保護") },
                     leadingIcon = { Icon(Icons.Outlined.Lock, null) },
-                    enabled = detail.dailyNoteDraft == null,
+                    enabled = detail.dailyNoteDraft == null && detail.bodySaveDraft == null,
                     onClick = {
                         showObjectMenu = false
                         onToggleConfidential()
@@ -633,7 +651,7 @@ fun ObjectEditorScreen(
                 DropdownMenuItem(
                     text = { Text("ゴミ箱へ移動", color = cap.dangerRed) },
                     leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null, tint = cap.dangerRed) },
-                    enabled = detail.dailyNoteDraft == null,
+                    enabled = detail.dailyNoteDraft == null && detail.bodySaveDraft == null,
                     onClick = {
                         showObjectMenu = false
                         showDeleteConfirmation = true
@@ -701,15 +719,8 @@ fun ObjectEditorScreen(
                             ) { Text("オブジェクトへ付与") }
                             TextButton(
                                 onClick = {
-                                    val idx = focusedBlockIndex.coerceIn(0, (detail.blocks.size - 1).coerceAtLeast(0))
-                                    if (detail.blocks.isNotEmpty()) {
-                                        val b = detail.blocks[idx]
-                                        val token = GapacitiesParsers.formatInlineTagToken(t.id, t.name)
-                                        val next = detail.blocks.toMutableList().also {
-                                            it[idx] = b.copy(content = "${b.content} $token".trimStart())
-                                        }
-                                        onUpdateBlocks(next, true)
-                                    }
+                                    val ref = InlineAstSegment.InlineTagRef(t.id, t.name)
+                                    onUpdateBlocks({ blocks -> blocks.insertBodyReference(focusedBlockId, obj.id, ref) }, true)
                                     showTagSheet = false
                                 },
                             ) { Text("本文へ挿入") }
@@ -787,15 +798,8 @@ fun ObjectEditorScreen(
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(cap.bgElevated)
                                 .clickable {
-                                    val idx = focusedBlockIndex.coerceIn(0, (detail.blocks.size - 1).coerceAtLeast(0))
-                                    if (detail.blocks.isNotEmpty()) {
-                                        val b = detail.blocks[idx]
-                                        val token = GapacitiesParsers.formatInlineObjectMention(target.id, target.title)
-                                        val next = detail.blocks.toMutableList().also {
-                                            it[idx] = b.copy(content = "${b.content} $token".trimStart())
-                                        }
-                                        onUpdateBlocks(next, true)
-                                    }
+                                    val ref = InlineAstSegment.InlineObjectMention(target.id, target.title)
+                                    onUpdateBlocks({ blocks -> blocks.insertBodyReference(focusedBlockId, obj.id, ref) }, true)
                                     showMentionSheet = false
                                 }
                                 .padding(12.dp),
@@ -810,6 +814,19 @@ fun ObjectEditorScreen(
                 Spacer(Modifier.height(12.dp))
             }
         }
+    }
+
+    richBlockEdit?.let { target ->
+        RichBlockEditSheet(
+            target = target,
+            onChoose = { richBlockEdit = target.copy(runIndex = it) },
+            onDismiss = { richBlockEdit = null },
+            onApply = { index, previous, replacement ->
+                onEditRichRun(target.block, index, previous, replacement).also { saved ->
+                    if (saved) richBlockEdit = null
+                }
+            },
+        )
     }
 
     // Revision History & Conflict Backup Sheet
@@ -900,6 +917,65 @@ fun ObjectEditorScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RichBlockEditSheet(
+    target: RichBlockEdit,
+    onChoose: (Int) -> Unit,
+    onDismiss: () -> Unit,
+    onApply: (Int, String, String) -> Boolean,
+) {
+    val cap = LocalCapacitiesColors.current
+    val body = remember(target.block) { target.block.verifiedRichBody() } ?: return
+    val selected = target.runIndex?.let { body.nodes.getOrNull(it) as? BodyInlineNode.Text }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = cap.bgSurface,
+        dragHandle = { CapacitiesSheetDragHandle() },
+    ) {
+        Column(
+            Modifier.fillMaxWidth().imePadding().navigationBarsPadding().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (selected == null) {
+                Text("編集する箇所を選択", style = MaterialTheme.typography.titleMedium, color = cap.textPrimary)
+                val runs = body.nodes.withIndex().filter { it.value is BodyInlineNode.Text }
+                LazyColumn(Modifier.heightIn(max = 300.dp)) {
+                    items(runs, key = { it.index }) { entry ->
+                        val text = entry.value as BodyInlineNode.Text
+                        TextButton(onClick = { onChoose(entry.index) }, modifier = Modifier.fillMaxWidth()) {
+                            Text(text.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            } else {
+                var value by remember(target) { mutableStateOf(selected.text) }
+                var rejected by remember(target) { mutableStateOf(false) }
+                Text("書式付きテキストを編集", style = MaterialTheme.typography.titleMedium, color = cap.textPrimary)
+                HardenedIncognitoEditText(
+                    value = value,
+                    onValueChange = { value = it },
+                    modifier = Modifier.heightIn(min = 52.dp, max = 180.dp),
+                    textColor = cap.textPrimary,
+                    hintColor = cap.textMuted,
+                    focusOnAttach = true,
+                )
+                if (rejected) {
+                    Text("本文が更新されたため適用できません。入力はここからコピーできます。", color = cap.dangerRed)
+                }
+                Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = onDismiss) { Text("キャンセル") }
+                    Button(
+                        onClick = { rejected = !onApply(requireNotNull(target.runIndex), selected.text, value) },
+                        enabled = value != selected.text,
+                    ) { Text("適用") }
+                }
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BlockRowEditor(
@@ -909,14 +985,28 @@ private fun BlockRowEditor(
     hydratingAssetIds: Set<String>,
     bitmapTick: Int,
     getCachedBitmap: (String) -> Bitmap?,
+    linkedObjects: List<ObjectSummaryUi>,
     onFocused: () -> Unit,
-    onBlockChanged: (BlockUi, Boolean) -> Unit,
+    onBlockChanged: ((BlockUi) -> BlockUi, Boolean) -> Unit,
     onDeleteBlock: () -> Unit,
+    onInsertParagraphAfter: () -> Unit,
+    onEditRichRun: (Int?) -> Unit,
     onLoadOrHydrateImage: (FileAssetUi, Boolean) -> Unit,
     onHydrateAttachment: (String) -> Unit,
     onOpenLinkedObject: (String) -> Unit,
 ) {
     val cap = LocalCapacitiesColors.current
+    val bodyMode = remember(block) { block.bodyMode }
+    if (bodyMode == BodyEditMode.Protected) {
+        val linkedId = remember(block.rawPropsJson) {
+            runCatching { JSONObject(block.rawPropsJson).optString("refObjectId") }.getOrNull()
+        }
+        Column {
+            StructuredBlockPreview(block, onOpenLinkedObject, linkedObjects.firstOrNull { it.id == linkedId })
+            TextButton(onClick = onInsertParagraphAfter) { Text("この下に段落を追加") }
+        }
+        return
+    }
 
     when (block.blockType) {
         "divider" -> {
@@ -1056,7 +1146,7 @@ private fun BlockRowEditor(
 
         else -> {
             val isHeading1 = block.blockType == "heading1"
-            val isHeading2 = block.blockType == "heading2" || block.blockType == "heading3"
+            val isHeading2 = block.blockType in setOf("heading2", "heading3", "heading4")
             val isQuote = block.blockType == "quote" || block.blockType == "callout"
             val isCode = block.blockType == "code"
 
@@ -1080,7 +1170,11 @@ private fun BlockRowEditor(
                             Checkbox(
                                 checked = block.checked,
                                 onCheckedChange = { chk ->
-                                    onBlockChanged(block.copy(checked = chk), true)
+                                    onBlockChanged({ latest ->
+                                        if (latest.blockType == "todo" && latest.bodyMode != BodyEditMode.Protected) {
+                                            latest.copy(checked = chk)
+                                        } else latest
+                                    }, true)
                                 },
                                 modifier = Modifier.size(28.dp).padding(top = 4.dp, end = 6.dp),
                             )
@@ -1113,11 +1207,27 @@ private fun BlockRowEditor(
                         }
                     }
 
-                    Box(Modifier.weight(1f)) {
+                    val rich = remember(block) { block.verifiedRichBody() }
+                    if (bodyMode == BodyEditMode.Rich && rich != null) {
+                        RichBlockText(
+                            body = rich,
+                            onOpenLinkedObject = onOpenLinkedObject,
+                            onEditRun = { run, _ -> onEditRichRun(run) },
+                            modifier = Modifier.weight(1f).padding(vertical = 5.dp),
+                            fontSize = if (isHeading1) 22.sp else if (isHeading2) 19.sp else 16.sp,
+                        )
+                        if (rich.nodes.any { it is BodyInlineNode.Text }) {
+                            IconButton(onClick = { onEditRichRun(null) }, modifier = Modifier.size(32.dp)) {
+                                Icon(Icons.Outlined.Edit, contentDescription = "書式付きテキストを編集", tint = cap.textSecondary)
+                            }
+                        }
+                    } else Box(Modifier.weight(1f)) {
                         HardenedIncognitoEditText(
                             value = block.content,
                             onValueChange = { next ->
-                                onBlockChanged(block.copy(content = next), false)
+                                onBlockChanged({ latest ->
+                                    if (latest.bodyMode == BodyEditMode.Source) latest.copy(content = next) else latest
+                                }, false)
                             },
                             hint = when (block.blockType) {
                                 "heading1" -> "見出し 1"
@@ -1143,8 +1253,9 @@ private fun BlockRowEditor(
                 }
 
                 // Render interactive inline AST pills (`@[[objId|label]]` & `#[[tagId|name]]`) present in this block!
-                val astPills = remember(block.content) {
-                    GapacitiesParsers.parseInlineAstSegments(block.content)
+                val astPills = remember(block.content, bodyMode, isCode) {
+                    if (bodyMode != BodyEditMode.Source || isCode) emptyList() else
+                        GapacitiesParsers.parseInlineAstSegments(block.content)
                         .filter { it !is InlineAstSegment.PlainText }
                 }
                 if (astPills.isNotEmpty()) {
@@ -1201,7 +1312,7 @@ private fun newTextBlock(
     type: String = "paragraph",
     content: String = "",
 ) = BlockUi(
-    id = "",
+    id = UUID.randomUUID().toString(),
     objectId = objectId,
     position = position.toLong(),
     sortKey = "",
@@ -1215,40 +1326,65 @@ private fun newTextBlock(
     rawPropsJson = "{}",
 )
 
+private fun List<BlockUi>.insertAfter(anchorId: String, block: BlockUi): List<BlockUi> {
+    val anchor = indexOfFirst { it.id == anchorId }
+    if (anchor < 0) return this
+    return toMutableList().apply { add(anchor + 1, block) }
+}
+
+private fun List<BlockUi>.insertBodyReference(
+    focusedBlockId: String?,
+    objectId: String,
+    reference: InlineAstSegment,
+): List<BlockUi> {
+    val focused = firstOrNull { it.id == focusedBlockId } ?: firstOrNull()
+    if (focused != null) {
+        focused.appendBodyReference(reference)?.let { edited -> return map { if (it.id == focused.id) edited else it } }
+    }
+    val paragraph = newTextBlock(objectId, size).appendBodyReference(reference) ?: return this
+    return if (focused == null) this + paragraph else insertAfter(focused.id, paragraph)
+}
+
 @Composable
 private fun EditorFormattingBar(
     blocks: List<BlockUi>,
-    focusedIndex: Int,
-    onMutateBlocks: (List<BlockUi>) -> Unit,
+    focusedBlockId: String?,
+    onMutateBlocks: ((List<BlockUi>) -> List<BlockUi>) -> Unit,
     onInsertInlineMention: () -> Unit,
     onInsertInlineTag: () -> Unit,
     onPickImageCdr: () -> Unit,
     onPickFileSaf: () -> Unit,
 ) {
     val cap = LocalCapacitiesColors.current
+    val focused = blocks.firstOrNull { it.id == focusedBlockId } ?: blocks.firstOrNull()
 
     fun setFocusedBlockType(type: String) {
-        if (blocks.isEmpty()) return
-        val cur = blocks[focusedIndex]
-        val nextType = if (cur.blockType == type) "paragraph" else type
-        val next = blocks.toMutableList().also { it[focusedIndex] = cur.copy(blockType = nextType) }
-        onMutateBlocks(next)
+        onMutateBlocks { current ->
+            current.map { block ->
+                val nextType = if (block.blockType == type) "paragraph" else type
+                if (block.id == focused?.id && block.canConvertBodyTo(nextType)) block.copy(blockType = nextType)
+                else block
+            }
+        }
     }
 
+    fun canSetType(type: String): Boolean =
+        focused?.canConvertBodyTo(if (focused.blockType == type) "paragraph" else type) == true
+
     fun appendNewBlock(type: String = "paragraph") {
-        val insertAt = (focusedIndex + 1).coerceAtMost(blocks.size)
-        val blank = newTextBlock(blocks.firstOrNull()?.objectId.orEmpty(), insertAt, type)
-        val next = blocks.toMutableList().also { it.add(insertAt, blank) }
-        onMutateBlocks(next)
+        onMutateBlocks { current ->
+            val blank = newTextBlock(current.firstOrNull()?.objectId.orEmpty(), current.size, type)
+            if (focused == null) current + blank else current.insertAfter(focused.id, blank)
+        }
     }
 
     fun moveFocusedBlock(delta: Int) {
-        val target = focusedIndex + delta
-        if (target !in blocks.indices || focusedIndex !in blocks.indices) return
-        val next = blocks.toMutableList()
-        val item = next.removeAt(focusedIndex)
-        next.add(target, item)
-        onMutateBlocks(next)
+        onMutateBlocks { current ->
+            val source = current.indexOfFirst { it.id == focused?.id }
+            val target = source + delta
+            if (source < 0 || target !in current.indices) current
+            else current.toMutableList().apply { add(target, removeAt(source)) }
+        }
     }
 
     Row(
@@ -1263,12 +1399,12 @@ private fun EditorFormattingBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FormatPill("+ 段落") { appendNewBlock("paragraph") }
-        FormatPill("H1") { setFocusedBlockType("heading1") }
-        FormatPill("H2") { setFocusedBlockType("heading2") }
-        FormatPill("☑ Todo") { setFocusedBlockType("todo") }
-        FormatPill("• 箇条書き") { setFocusedBlockType("bullet") }
-        FormatPill("❝ 引用") { setFocusedBlockType("quote") }
-        FormatPill("{ } Code") { setFocusedBlockType("code") }
+        FormatPill("H1", canSetType("heading1")) { setFocusedBlockType("heading1") }
+        FormatPill("H2", canSetType("heading2")) { setFocusedBlockType("heading2") }
+        FormatPill("☑ Todo", canSetType("todo")) { setFocusedBlockType("todo") }
+        FormatPill("• 箇条書き", canSetType("bullet")) { setFocusedBlockType("bullet") }
+        FormatPill("❝ 引用", canSetType("quote")) { setFocusedBlockType("quote") }
+        FormatPill("{ } Code", canSetType("code")) { setFocusedBlockType("code") }
         FormatPill("@ リンク") { onInsertInlineMention() }
         FormatPill("# タグ") { onInsertInlineTag() }
         FormatPill("🖼 画像(CDR)") { onPickImageCdr() }
@@ -1279,21 +1415,21 @@ private fun EditorFormattingBar(
 }
 
 @Composable
-private fun FormatPill(label: String, onClick: () -> Unit) {
+private fun FormatPill(label: String, enabled: Boolean = true, onClick: () -> Unit) {
     val cap = LocalCapacitiesColors.current
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(9.dp))
             .background(cap.bgElevated)
             .border(1.dp, cap.borderSubtle, RoundedCornerShape(9.dp))
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 6.dp),
     ) {
         Text(
             text = label,
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
-            color = cap.textPrimary,
+            color = if (enabled) cap.textPrimary else cap.textMuted,
         )
     }
 }

@@ -377,6 +377,7 @@ private fun StudioObjectEditor(
         onBack = viewModel::closeActiveObject,
         onUpdateMeta = viewModel::updateActiveObjectMetaDraft,
         onUpdateBlocks = viewModel::updateActiveBlocks,
+        onEditRichRun = viewModel::editActiveRichBodyRun,
         onQuickNoteChange = viewModel::updateQuickNoteDraft,
         onDismissQuickNote = viewModel::dismissQuickNote,
         onToggleConfidential = viewModel::toggleActiveObjectConfidential,
@@ -392,5 +393,7 @@ private fun StudioObjectEditor(
         onDismissConflictBackups = viewModel::dismissConflictBackups,
         onRetryDailyNoteSave = viewModel::retryDailyNoteDraftSave,
         onDiscardDailyNoteDraft = viewModel::discardFailedDailyNoteDraft,
+        onRetryBodySave = viewModel::retryBodySave,
+        onDiscardBodySave = viewModel::discardFailedBodySave,
     )
 }

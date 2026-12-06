@@ -16,6 +16,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -107,6 +108,9 @@ private fun StudioUiState.recordObjectHistory(nextId: String): List<String> {
     else (objectBackstack + previousId).takeLast(24)
 }
 
+internal fun StudioUiState.editorSaveFailed(): Boolean =
+    activeObject?.dailyNoteDraft?.saveFailed == true || activeObject?.bodySaveDraft?.saveFailed == true
+
 class StudioViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app: GapacitiesApp = application as GapacitiesApp
@@ -173,14 +177,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectTab(tab: MobileTab) {
         dailyNoteOpenJob?.cancel()
-        if (dailyNoteSaveJob?.isActive == true) {
+        if (dailyNoteSaveJob?.isActive == true || saveDebounceJob?.isActive == true) {
             viewModelScope.launch {
                 dailyNoteSaveJob?.join()
-                if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed != true) selectTab(tab)
+                saveDebounceJob?.join()
+                if (!_uiState.value.editorSaveFailed()) selectTab(tab)
             }
             return
         }
-        if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed == true) return
+        if (_uiState.value.editorSaveFailed()) return
         _uiState.update {
             it.copy(
                 currentTab = tab, showSpaceOverview = false, activeObject = null,
@@ -393,14 +398,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         }
 
                         loadBootstrapLocked(spaceId = _uiState.value.activeSpace?.id)
-                        _uiState.value.activeObject?.objectSummary?.id?.takeIf(String::isNotBlank)?.let { oid ->
+                        val active = _uiState.value.activeObject
+                        active?.takeIf { it.bodySaveDraft == null }?.objectSummary?.id?.takeIf(String::isNotBlank)?.let { oid ->
                             val detail = GapacitiesParsers.parseObjectDetail(
                                 GapacitiesNative.rpcObject(
                                     "getObjectDetail",
                                     JSONObject().put("objectId", oid)
                                 )
                             )
-                            _uiState.update { it.copy(activeObject = detail) }
+                            _uiState.update { if (it.activeObject === active) it.copy(activeObject = detail) else it }
                         }
                     }
                 }
@@ -611,8 +617,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         dailyNoteOpenJob?.cancel()
         viewModelScope.launch {
             dailyNoteSaveJob?.join()
-            if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed == true) return@launch
             saveDebounceJob?.join()
+            if (_uiState.value.editorSaveFailed()) return@launch
             app.purgeTransientVisualMemoryAndSandbox()
             _uiState.update {
                 it.copy(
@@ -640,7 +646,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         dailyNoteOpenJob?.cancel()
         viewModelScope.launch {
             dailyNoteSaveJob?.join()
-            if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed == true) return@launch
+            saveDebounceJob?.join()
+            if (_uiState.value.editorSaveFailed()) return@launch
             withContext(Dispatchers.IO) {
                 app.runtimeMutex.withLock {
                     runCatching {
@@ -713,8 +720,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
             dailyNoteSaveJob?.join()
-            if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed == true) return@launch
             saveDebounceJob?.join()
+            if (_uiState.value.editorSaveFailed()) return@launch
             withContext(Dispatchers.IO) {
                 app.runtimeMutex.withLock {
                     runCatching {
@@ -738,6 +745,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         )
                         loadBootstrapLocked(sid)
                         _uiState.update {
+                            if (it.activeObject?.bodySaveDraft != null) return@update it
                             it.copy(
                                 activeObject = created, activeObjectRevisions = emptyList(),
                                 objectBackstack = it.recordObjectHistory(created.objectSummary.id),
@@ -802,8 +810,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         setSearchVisible(false)
         viewModelScope.launch {
             dailyNoteSaveJob?.join()
-            if (!fromHistory && _uiState.value.activeObject?.dailyNoteDraft?.saveFailed == true) return@launch
             saveDebounceJob?.join()
+            if (_uiState.value.editorSaveFailed()) return@launch
             withContext(Dispatchers.IO) {
                 app.runtimeMutex.withLock {
                     runCatching {
@@ -824,6 +832,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             emptyList()
                         }
                         _uiState.update {
+                            if (it.activeObject?.bodySaveDraft != null) return@update it
                             it.copy(
                                 activeObject = detail,
                                 activeObjectRevisions = revs,
@@ -856,14 +865,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun closeActiveObject() {
         dailyNoteOpenJob?.cancel()
-        if (dailyNoteSaveJob?.isActive == true) {
+        if (dailyNoteSaveJob?.isActive == true || saveDebounceJob?.isActive == true) {
             viewModelScope.launch {
                 dailyNoteSaveJob?.join()
-                if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed != true) closeActiveObject()
+                saveDebounceJob?.join()
+                if (!_uiState.value.editorSaveFailed()) closeActiveObject()
             }
             return
         }
-        if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed == true) return
+        if (_uiState.value.editorSaveFailed()) return
         val previousId = _uiState.value.objectBackstack.lastOrNull()
         if (previousId != null) {
             openObject(previousId, fromHistory = true)
@@ -873,7 +883,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(activeObject = null, activeObjectRevisions = emptyList(), startQuickNote = false, quickNoteDraft = "")
         }
         viewModelScope.launch {
-            saveDebounceJob?.join()
             refreshHomeQuietly()
             val state = _uiState.value
             if (state.currentTab == MobileTab.Calendar) {
@@ -964,56 +973,83 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun updateActiveBlocks(newBlocks: List<BlockUi>, immediate: Boolean = false) {
-        val current = _uiState.value.activeObject ?: return
-        if (current.dailyNoteDraft != null) {
-            val keyedBlocks = newBlocks.map { block ->
+    fun updateActiveBlocks(edit: (List<BlockUi>) -> List<BlockUi>, immediate: Boolean = false): Boolean {
+        var submitted: ObjectDetailUi? = null
+        _uiState.update { state ->
+            submitted = null
+            val active = state.activeObject ?: return@update state
+            val next = edit(active.blocks)
+            if (next == active.blocks) return@update state
+            val updated = active.copy(blocks = next.map { block ->
                 if (block.id.isBlank()) block.copy(id = UUID.randomUUID().toString()) else block
-            }
-            _uiState.update { it.copy(activeObject = current.copy(blocks = keyedBlocks)) }
-            scheduleDailyNoteDraftSave(immediate)
-            return
+            }, bodySaveDraft = if (active.dailyNoteDraft == null) {
+                active.bodySaveDraft ?: BodySaveDraftUi(active.blocks)
+            } else null)
+            submitted = updated
+            state.copy(activeObject = updated)
         }
-        val oid = current.objectSummary.id
-        _uiState.update { it.copy(activeObject = current.copy(blocks = newBlocks)) }
+        val changed = submitted ?: return false
+        if (changed.dailyNoteDraft != null) {
+            scheduleDailyNoteDraftSave(immediate)
+            return true
+        }
+        scheduleBodySave(changed, immediate)
+        return true
+    }
+
+    private fun scheduleBodySave(changed: ObjectDetailUi, immediate: Boolean) {
+        val oid = changed.objectSummary.id
+        val observed = requireNotNull(changed.bodySaveDraft)
 
         saveDebounceJob?.cancel()
         saveDebounceJob = viewModelScope.launch {
             if (!immediate) delay(320L)
             withContext(Dispatchers.IO) {
                 app.runtimeMutex.withLock {
+                    ensureActive()
                     runCatching {
-                        val arr = JSONArray()
-                        newBlocks.forEach { arr.put(it.toBlockInputJson()) }
+                        val active = _uiState.value.activeObject?.takeIf { it.objectSummary.id == oid }
+                        val baseline = active?.bodySaveDraft?.baseBlocks ?: observed.baseBlocks
+                        val request = JSONObject().put("objectId", oid)
+                        val latest = GapacitiesParsers.parseObjectDetail(GapacitiesNative.rpcObject("getObjectDetail", request))
+                        check(!latest.objectSummary.isDeleted && latest.objectSummary.isConfidential == changed.objectSummary.isConfidential) {
+                            "このオブジェクトの状態が変更されました。"
+                        }
+                        check(!dailyNoteDraftHasBlockConflict(baseline, latest.blocks, changed.blocks)) {
+                            "別の端末で本文が更新されました。"
+                        }
+                        ensureActive()
                         val saved = GapacitiesParsers.parseObjectDetail(
                             GapacitiesNative.rpcObject(
                                 "saveObjectBlocks",
-                                JSONObject()
-                                    .put("objectId", oid)
-                                    .put("blocks", arr)
+                                request.put("expectedRevision", latest.objectSummary.revision)
+                                    .put("blocks", changed.blocks.toBlockInputs())
                             )
                         )
                         _uiState.update { st ->
                             val cur = st.activeObject
                             if (cur != null && cur.objectSummary.id == oid) {
-                                // Preserve live cursor text while adopting assigned IDs, sortKeys, revision & backlinks
-                                val mergedBlocks = if (cur.blocks.size == saved.blocks.size) {
-                                    cur.blocks.mapIndexed { idx, localBlk ->
-                                        val srvBlk = saved.blocks[idx]
-                                        localBlk.copy(
-                                            id = srvBlk.id,
-                                            sortKey = srvBlk.sortKey,
-                                            position = srvBlk.position,
-                                        )
-                                    }
-                                } else saved.blocks
+                                val newerEdit = cur.blocks != changed.blocks
                                 st.copy(
-                                    activeObject = saved.copy(blocks = mergedBlocks)
+                                    activeObject = if (!newerEdit) saved else saved.copy(
+                                        blocks = cur.blocks,
+                                        assetRefs = cur.assetRefs + saved.assetRefs,
+                                        bodySaveDraft = BodySaveDraftUi(saved.blocks),
+                                    ),
+                                    bannerMessage = st.bannerMessage?.takeUnless { it.startsWith("ブロック保存エラー:") },
                                 )
                             } else st
                         }
                     }.onFailure { e ->
-                        _uiState.update { it.copy(bannerMessage = "ブロック保存エラー: ${e.message}") }
+                        if (e is CancellationException) throw e
+                        _uiState.update { st ->
+                            val active = st.activeObject?.takeIf { it.objectSummary.id == oid } ?: return@update st
+                            val draft = active.bodySaveDraft ?: return@update st
+                            st.copy(
+                                activeObject = active.copy(bodySaveDraft = draft.copy(saveFailed = true)),
+                                bannerMessage = "ブロック保存エラー: ${e.message}",
+                            )
+                        }
                     }
                 }
             }
@@ -1021,9 +1057,43 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun retryBodySave() {
+        val draft = _uiState.value.activeObject?.takeIf { it.bodySaveDraft?.saveFailed == true } ?: return
+        if (saveDebounceJob?.isActive != true) scheduleBodySave(draft, immediate = true)
+    }
+
+    fun discardFailedBodySave() {
+        val draft = _uiState.value.activeObject?.takeIf { it.bodySaveDraft?.saveFailed == true } ?: return
+        if (saveDebounceJob?.isActive == true) return
+        saveDebounceJob = viewModelScope.launch(Dispatchers.IO) {
+            app.runtimeMutex.withLock {
+                runCatching {
+                    val detail = GapacitiesParsers.parseObjectDetail(GapacitiesNative.rpcObject(
+                        "getObjectDetail", JSONObject().put("objectId", draft.objectSummary.id),
+                    ))
+                    _uiState.update { st ->
+                        if (st.activeObject !== draft) st else st.copy(activeObject = detail, bannerMessage = null)
+                    }
+                }.onFailure { e ->
+                    _uiState.update { it.copy(bannerMessage = "本文を再読み込みできません: ${e.message}") }
+                }
+            }
+        }
+    }
+
+    fun editActiveRichBodyRun(expected: BlockUi, index: Int, text: String, replacement: String): Boolean {
+        return updateActiveBlocks({ blocks ->
+            blocks.map { block ->
+                if (block.id == expected.id && block.blockType == expected.blockType &&
+                    block.content == expected.content && block.rawPropsJson == expected.rawPropsJson
+                ) block.editRichBodyRun(index, text, replacement) ?: block else block
+            }
+        }, immediate = true)
+    }
+
     fun toggleActiveObjectConfidential() {
         val current = _uiState.value.activeObject ?: return
-        if (current.dailyNoteDraft != null) return
+        if (current.dailyNoteDraft != null || current.bodySaveDraft != null) return
         val targetConf = !current.objectSummary.isConfidential
         viewModelScope.launch {
             app.purgeTransientVisualMemoryAndSandbox()
@@ -1062,7 +1132,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteActiveObjectToTrash() {
-        val oid = _uiState.value.activeObject?.objectSummary?.id?.takeIf(String::isNotBlank) ?: return
+        val oid = _uiState.value.activeObject?.takeIf { it.bodySaveDraft == null }
+            ?.objectSummary?.id?.takeIf(String::isNotBlank) ?: return
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 app.runtimeMutex.withLock {
@@ -1099,7 +1170,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun restoreObjectRevision(revisionId: String) {
-        val oid = _uiState.value.activeObject?.objectSummary?.id?.takeIf(String::isNotBlank) ?: return
+        val oid = _uiState.value.activeObject?.takeIf { it.bodySaveDraft == null }
+            ?.objectSummary?.id?.takeIf(String::isNotBlank) ?: return
         viewModelScope.launch(Dispatchers.IO) {
             app.runtimeMutex.withLock {
                 runCatching {
@@ -1138,7 +1210,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     )
                     _uiState.update {
-                        it.copy(activeObject = detail, activeObjectRevisions = emptyList())
+                        val current = it.activeObject?.takeIf { active -> active.objectSummary.id == oid } ?: return@update it
+                        val updated = if (current.bodySaveDraft == null) detail else current.copy(hasConflictBackups = false)
+                        it.copy(activeObject = updated, activeObjectRevisions = emptyList())
                     }
                 }
             }
@@ -1312,7 +1386,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 },
             )
         }
-        updateActiveBlocks(active.blocks + block, immediate = true)
+        updateActiveBlocks({ it + block }, immediate = true)
     }
 
     /**
@@ -1359,7 +1433,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                         JSONObject().put("objectId", oid)
                                     )
                                 )
-                                _uiState.update { it.copy(activeObject = refreshed) }
+                                publishRefreshedAssets(oid, refreshed)
                             }
                         }
                     }
@@ -1393,12 +1467,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                     JSONObject().put("objectId", oid)
                                 )
                             )
-                            _uiState.update {
-                                it.copy(
-                                    activeObject = refreshed,
-                                    bannerMessage = "R2から暗号化チャンクを検証付きで取得しました。",
-                                )
-                            }
+                            publishRefreshedAssets(oid, refreshed, "R2から暗号化チャンクを検証付きで取得しました。")
                         }
                     }
                 }
@@ -1407,6 +1476,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             } finally {
                 _uiState.update { it.copy(hydratingAssetIds = it.hydratingAssetIds - assetId) }
             }
+        }
+    }
+
+    private fun publishRefreshedAssets(objectId: String, detail: ObjectDetailUi, message: String? = null) {
+        _uiState.update { state ->
+            val active = state.activeObject?.takeIf { it.objectSummary.id == objectId } ?: return@update state
+            val refreshed = if (active.bodySaveDraft == null) detail else active.copy(assetRefs = active.assetRefs + detail.assetRefs)
+            state.copy(activeObject = refreshed, bannerMessage = message ?: state.bannerMessage)
         }
     }
 
@@ -1451,8 +1528,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         dailyNoteOpenJob = viewModelScope.launch {
             dailyNoteSaveJob?.join()
-            if (_uiState.value.activeObject?.dailyNoteDraft?.saveFailed == true) return@launch
             saveDebounceJob?.join()
+            if (_uiState.value.editorSaveFailed()) return@launch
             try {
                 val detail = withContext(Dispatchers.IO) {
                     app.runtimeMutex.withLock {
@@ -1468,7 +1545,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 _uiState.update {
-                    if (it.activeSpace?.id != sid || it.security?.isLocked != false) it
+                    if (it.activeSpace?.id != sid || it.security?.isLocked != false || it.activeObject?.bodySaveDraft != null) it
                     else it.copy(
                         activeObject = detail,
                         activeObjectRevisions = emptyList(),
@@ -1807,7 +1884,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     if (rep.pulledCommits > 0 || rep.appliedNormalOps > 0 || rep.appliedConfidentialOps > 0) {
                         loadBootstrapLocked(_uiState.value.activeSpace?.id)
                         val openObj = _uiState.value.activeObject
-                        if (openObj != null && openObj.dailyNoteDraft == null && saveDebounceJob?.isActive != true) {
+                        if (openObj != null && openObj.dailyNoteDraft == null && openObj.bodySaveDraft == null &&
+                            saveDebounceJob?.isActive != true
+                        ) {
                             runCatching {
                                 val fresh = GapacitiesParsers.parseObjectDetail(
                                     GapacitiesNative.rpcObject(

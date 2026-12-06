@@ -101,14 +101,16 @@ data class BlockUi(
     val rawPropsJson: String,
 ) {
     fun toBlockInputJson(): JSONObject {
-        val props = runCatching { JSONObject(rawPropsJson) }.getOrElse { JSONObject() }
-        if (blockType == "todo") {
-            props.put("checked", checked)
+        val props = runCatching { org.json.JSONTokener(rawPropsJson).nextValue() }.getOrElse { JSONObject() }
+        if (props is JSONObject) {
+            if (blockType == "todo" && checked != props.optBoolean("checked", false)) {
+                props.put("checked", checked)
+            }
+            if (!props.has("mediaId")) mediaId?.let { props.put("mediaId", it) }
+            if (!props.has("assetId") && !props.has("fileAssetId")) assetId?.let { props.put("assetId", it) }
+            if (!props.has("icon")) calloutIcon?.let { props.put("icon", it) }
+            if (!props.has("language")) codeLanguage?.let { props.put("language", it) }
         }
-        mediaId?.let { props.put("mediaId", it) }
-        assetId?.let { props.put("assetId", it) }
-        calloutIcon?.let { props.put("icon", it) }
-        codeLanguage?.let { props.put("language", it) }
 
         return JSONObject().apply {
             if (id.isNotBlank()) put("id", id)
@@ -167,7 +169,10 @@ data class ObjectDetailUi(
     val assetRefs: Map<String, FileAssetUi>,
     val hasConflictBackups: Boolean,
     val dailyNoteDraft: DailyNoteDraftUi? = null,
+    val bodySaveDraft: BodySaveDraftUi? = null,
 )
+
+data class BodySaveDraftUi(val baseBlocks: List<BlockUi>, val saveFailed: Boolean = false)
 
 data class DailyNoteDraftUi(
     val originalSummary: ObjectSummaryUi,
@@ -447,7 +452,8 @@ object GapacitiesParsers {
     )
 
     fun parseBlock(j: JSONObject): BlockUi {
-        val props = j.optJSONObject("props") ?: JSONObject()
+        val rawProps = j.opt("props") ?: JSONObject()
+        val props = rawProps as? JSONObject ?: JSONObject()
         return BlockUi(
             id = j.optString("id"),
             objectId = j.optString("objectId"),
@@ -460,7 +466,7 @@ object GapacitiesParsers {
             assetId = props.optNullableString("assetId") ?: props.optNullableString("fileAssetId"),
             calloutIcon = props.optNullableString("icon"),
             codeLanguage = props.optNullableString("language"),
-            rawPropsJson = props.toString(),
+            rawPropsJson = if (rawProps is String) JSONObject.quote(rawProps) else rawProps.toString(),
         )
     }
 
