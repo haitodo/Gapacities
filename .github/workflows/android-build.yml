@@ -29,6 +29,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
 
       - name: Set up Android SDK and NDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
@@ -57,9 +58,28 @@ jobs:
       - name: Assemble the release APK
         id: release
         if: inputs.build_type == 'release'
+        shell: bash
         working-directory: android
         run: |
-          bash ./gradlew --no-daemon :app:assembleRelease -PreleaseBuildNumber="$GITHUB_RUN_NUMBER"
+          gradle_log="$(mktemp)"
+          trap 'rm -f -- "$gradle_log"' EXIT
+
+          for attempt in 1 2 3; do
+            if bash ./gradlew --no-daemon :app:assembleRelease -PreleaseBuildNumber="$GITHUB_RUN_NUMBER" 2>&1 | tee "$gradle_log"; then
+              break
+            else
+              build_status=$?
+            fi
+
+            if [[ "$attempt" == 3 ]] || ! grep -Eq 'https://repo\.maven\.apache\.org/maven2/.*Received status code 429' "$gradle_log"; then
+              exit "$build_status"
+            fi
+
+            retry_delay=$((30 * attempt))
+            echo "::warning::Maven Central returned HTTP 429. Retrying the release build in ${retry_delay}s."
+            sleep "$retry_delay"
+          done
+
           version_name="$(jq -er '.elements[0].versionName' app/build/outputs/apk/release/output-metadata.json)"
           echo "version_name=$version_name" >> "$GITHUB_OUTPUT"
 
