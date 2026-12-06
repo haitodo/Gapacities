@@ -159,6 +159,7 @@ data class ObjectSummaryUi(
     val updatedAt: String,
     val coverMediaId: String? = null,
     val wideMode: Boolean = false,
+    val deletedAt: String? = null,
 )
 
 data class ObjectDetailUi(
@@ -507,6 +508,7 @@ object GapacitiesParsers {
             updatedAt = j.optString("updatedAt"),
             coverMediaId = j.optNullableString("coverMediaId"),
             wideMode = j.optBoolean("wideMode", false),
+            deletedAt = j.optNullableString("deletedAt"),
         )
     }
 

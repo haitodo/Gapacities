@@ -750,6 +750,20 @@ pub fn dispatch_rpc_on_runtime(
         "restoreObject" => {
             let oid = req_str("objectId")?;
             let dek = rt.crypto.dek().copied();
+            if params.get("spaceId").is_some() {
+                let sid = req_str("spaceId")?;
+                // The Android runtime lock spans this check and the restore transaction.
+                let object = rt.db()?.get_object_summary(&oid, None)?;
+                if object.space_id != sid {
+                    return Err(AppError::NotFound("object in this space".into()));
+                }
+                if object.is_confidential && dek.is_none() {
+                    return Err(AppError::VaultLocked);
+                }
+                if !object.is_deleted {
+                    return Ok(json!({ "restored": false }));
+                }
+            }
             rt.db_mut()?.restore_object(&oid, dek.as_ref())?;
             Ok(json!({ "restored": true }))
         }

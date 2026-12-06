@@ -2598,7 +2598,7 @@ impl Database {
             Some("asc") => "ASC",
             _ => "DESC",
         };
-        sql.push_str(&format!(" ORDER BY {order_col} {order_dir}"));
+        sql.push_str(&format!(" ORDER BY {order_col} {order_dir}, o.id ASC"));
 
         let limit = filter.limit.unwrap_or(500).clamp(1, 2000) as usize;
         let offset = filter.offset.unwrap_or(0).max(0) as usize;

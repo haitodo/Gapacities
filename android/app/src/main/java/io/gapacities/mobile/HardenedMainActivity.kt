@@ -215,7 +215,10 @@ private fun GapacitiesStudioRoot(
         } else {
             BackHandler(
                 enabled = activeDetail == null && (state.showSpaceOverview || visibleTab != MobileTab.Home),
-                onBack = viewModel::toggleSpaceOverview,
+                onBack = {
+                    if (visibleTab == MobileTab.Trash) viewModel.selectTab(MobileTab.Home)
+                    else viewModel.toggleSpaceOverview()
+                },
             )
             val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
             Scaffold(
@@ -226,7 +229,10 @@ private fun GapacitiesStudioRoot(
                     if (!keyboardVisible) StudioBottomBar(
                         currentTab = visibleTab.takeIf { activeDetail == null },
                         openTaskCount = state.openTaskCount,
-                        onToggleHome = viewModel::toggleSpaceOverview,
+                        onToggleHome = {
+                            if (visibleTab == MobileTab.Trash && activeDetail == null) viewModel.selectTab(MobileTab.Home)
+                            else viewModel.toggleSpaceOverview()
+                        },
                         homeReturnsToPage = state.showSpaceOverview,
                         onSelectTab = viewModel::selectTab,
                         onOpenSpaceSwitcher = { viewModel.setSpaceSwitcherVisible(true) },
@@ -308,9 +314,12 @@ private fun StudioDestination(
             state = state,
             onOpenSpaceSwitcher = { viewModel.setSpaceSwitcherVisible(true) },
             onOpenSecurityAndSync = { viewModel.selectTab(MobileTab.SecuritySync) },
+            onOpenTrash = { viewModel.selectTab(MobileTab.Trash) },
             onRequestBiometricStepUp = onLaunchBiometricStepUp,
             onLockConfidential = viewModel::lockConfidentialSessionNow,
             onSelectTypeFilter = viewModel::setTypeFilter,
+            onMoveTypePage = viewModel::moveTypePage,
+            onRetryTypePage = viewModel::retryTypePage,
             onOpenObject = viewModel::openObject,
             onOpenTodayDailyNote = viewModel::openTodayDailyNote,
             loadActivity = viewModel::loadHomeActivity,
@@ -341,6 +350,14 @@ private fun StudioDestination(
                 onOpenSourceObject = viewModel::openObject,
             )
         }
+
+        MobileTab.Trash -> TrashScreen(
+            state = state,
+            onBack = { viewModel.selectTab(MobileTab.Home) },
+            onLoadPage = viewModel::loadTrashPage,
+            onRestore = viewModel::restoreTrashedObject,
+            onUnlockConfidential = onLaunchBiometricStepUp,
+        )
 
         MobileTab.SecuritySync -> SecurityAndSyncScreen(
             state = state,

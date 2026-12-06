@@ -37,6 +37,7 @@ enum class MobileTab {
     Calendar,
     Tasks,
     SecuritySync,
+    Trash,
 }
 
 enum class CalendarPanel { Note, Timeline, Created }
@@ -58,7 +59,7 @@ data class StudioUiState(
     val recentObjects: List<ObjectSummaryUi> = emptyList(),
     val homeActivityRevision: Long = 0,
     val selectedTypeFilterId: String? = null,
-    val filteredObjects: List<ObjectSummaryUi> = emptyList(),
+    val typeListRead: TypeListRead? = null,
 
     val activeObject: ObjectDetailUi? = null,
     val objectBackstack: List<String> = emptyList(),
@@ -76,6 +77,7 @@ data class StudioUiState(
     val tasksOnlyOpen: Boolean = true,
     val tasks: List<TaskItemUi> = emptyList(),
     val openTaskCount: Int = 0,
+    val trash: TrashState? = null,
 
     val showSpaceSwitcherSheet: Boolean = false,
     val showQuickCreateSheet: Boolean = false,
@@ -201,6 +203,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 ensurePairingRendezvousPolling()
             }
             MobileTab.Home -> refreshHomeQuietly()
+            MobileTab.Trash -> loadTrashPage(more = false)
         }
     }
 
@@ -210,7 +213,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             state.showSpaceOverview -> _uiState.update { it.copy(showSpaceOverview = false) }
             state.activeObject != null || state.currentTab != MobileTab.Home -> {
                 _uiState.update {
-                    it.copy(showSpaceOverview = true, selectedTypeFilterId = null, filteredObjects = it.recentObjects)
+                    it.copy(showSpaceOverview = true, selectedTypeFilterId = null, typeListRead = null)
                 }
                 refreshHomeQuietly()
             }
@@ -431,7 +434,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             security = sec,
                             activeObject = if (dropActive) null else it.activeObject,
                             renderedBitmapsVersion = it.renderedBitmapsVersion + 1,
-                        ).dropCalendarReadOutsideScope()
+                        ).dropCalendarReadOutsideScope().dropTypeListReadOutsideScope().dropTrashOutsideScope()
                     }
                     loadBootstrapLocked(spaceId = _uiState.value.activeSpace?.id)
                 }
@@ -462,10 +465,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             quickNoteDraft = "",
                             pinnedObjects = emptyList(),
                             recentObjects = emptyList(),
-                            filteredObjects = emptyList(),
+                            typeListRead = null,
                             tasks = emptyList(),
                             searchHits = emptyList(),
                             calendarRead = null,
+                            trash = null,
                             renderedBitmapsVersion = it.renderedBitmapsVersion + 1,
                         )
                     }
@@ -493,7 +497,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             } else {
                                 it.copy(security = sec)
                             }
-                            next.dropCalendarReadOutsideScope()
+                            next.dropCalendarReadOutsideScope().dropTypeListReadOutsideScope().dropTrashOutsideScope()
                         }
                         if (!sec.isLocked) {
                             loadBootstrapLocked(spaceId = _uiState.value.activeSpace?.id)
@@ -518,7 +522,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val sec = GapacitiesParsers.parseSecurityStatus(payload.getJSONObject("security"))
         val bootJson = payload.optJSONObject("bootstrap")
         if (sec.isLocked || bootJson == null) {
-            _uiState.update { it.copy(security = sec, calendarRead = null) }
+            _uiState.update { it.copy(security = sec, calendarRead = null, typeListRead = null, trash = null) }
             return
         }
         val boot = GapacitiesParsers.parseSpaceBootstrap(bootJson)
@@ -531,24 +535,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             GapacitiesParsers.parseSyncStatus(GapacitiesNative.rpcObject("getSyncStatus"))
         }.getOrNull()
 
-        val filterTypeId = _uiState.value.selectedTypeFilterId
-            ?.takeIf { tid -> boot.objectTypes.any { it.id == tid } }
-        val filtered = if (filterTypeId != null) {
-            GapacitiesParsers.parseObjectSummaryList(
-                GapacitiesNative.rpcArray(
-                    "listObjects",
-                    JSONObject()
-                        .put("spaceId", boot.activeSpace.id)
-                        .put("typeId", filterTypeId)
-                        .put("limit", 100)
-                )
-            )
-        } else {
-            boot.recentObjects
-        }
-
-        _uiState.update {
-            it.copy(
+        val refreshed = _uiState.updateAndGet {
+            val filterTypeId = it.selectedTypeFilterId?.takeIf { typeId ->
+                it.activeSpace?.id == boot.activeSpace.id && boot.objectTypes.any { type -> type.id == typeId }
+            }
+            val next = it.copy(
                 security = sec,
                 spaces = boot.spaces,
                 activeSpace = boot.activeSpace,
@@ -559,7 +550,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 recentObjects = boot.recentObjects,
                 homeActivityRevision = it.homeActivityRevision + 1,
                 selectedTypeFilterId = filterTypeId,
-                filteredObjects = filtered,
                 openTaskCount = openTasks.size,
                 tasks = if (it.tasksOnlyOpen) openTasks else it.tasks,
                 syncStatus = sync ?: it.syncStatus,
@@ -568,8 +558,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     !sync?.pendingJoinSas.isNullOrBlank() -> sync?.pendingJoinSas
                     else -> it.pendingJoinSasCode
                 },
-            ).dropCalendarReadOutsideScope()
+            ).dropCalendarReadOutsideScope().dropTypeListReadOutsideScope().dropTrashOutsideScope()
+            if (filterTypeId == null) next else next.startTypeListRead(next.currentTypeListRead?.requestedIndex ?: 0)
         }
+        refreshed.currentTypeListRead?.let(::loadTypePageLocked)
     }
 
     // =========================================================================
@@ -631,6 +623,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     startQuickNote = false,
                     quickNoteDraft = "",
                     selectedTypeFilterId = null,
+                    typeListRead = null,
                 )
             }
             withContext(Dispatchers.IO) {
@@ -674,33 +667,57 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setTypeFilter(typeId: String?) {
-        val sid = _uiState.value.activeSpace?.id ?: return
-        _uiState.update {
-            it.copy(
-                selectedTypeFilterId = typeId,
-                filteredObjects = if (typeId == null) it.recentObjects else emptyList(),
-            )
+        if (typeId == null) {
+            _uiState.update { it.copy(selectedTypeFilterId = null, typeListRead = null) }
+            return
         }
-        if (typeId == null) return
+        requestTypeListRead { state ->
+            if (state.objectTypes.none { it.id == typeId } || state.security?.isLocked != false) state
+            else state.copy(selectedTypeFilterId = typeId, typeListRead = null).startTypeListRead(0)
+        }
+    }
+
+    fun moveTypePage(direction: Int) {
+        requestTypeListRead { it.moveTypeListPage(direction) }
+    }
+
+    fun retryTypePage() {
+        requestTypeListRead { state ->
+            val read = state.currentTypeListRead
+            if (read?.status == TypeListLoadStatus.Failed) state.startTypeListRead(read.requestedIndex) else state
+        }
+    }
+
+    private fun requestTypeListRead(update: (StudioUiState) -> StudioUiState) {
+        val previous = _uiState.value.currentTypeListRead
+        val started = _uiState.updateAndGet(update).currentTypeListRead ?: return
+        if (started === previous || started.status != TypeListLoadStatus.Loading) return
         viewModelScope.launch(Dispatchers.IO) {
-            app.runtimeMutex.withLock {
-                runCatching {
-                    val objs = GapacitiesParsers.parseObjectSummaryList(
-                        GapacitiesNative.rpcArray(
-                            "listObjects",
-                            JSONObject()
-                                .put("spaceId", sid)
-                                .put("typeId", typeId)
-                                .put("limit", 100)
-                        )
-                    )
-                    _uiState.update {
-                        if (it.activeSpace?.id == sid && it.selectedTypeFilterId == typeId) {
-                            it.copy(filteredObjects = objs)
-                        } else it
-                    }
-                }
+            app.runtimeMutex.withLock { loadTypePageLocked(started) }
+        }
+    }
+
+    private fun loadTypePageLocked(started: TypeListRead) {
+        if (_uiState.value.currentTypeListRead !== started) return
+        try {
+            val page = loadTypeListPage(started.requestedIndex) { index ->
+                GapacitiesParsers.parseObjectSummaryList(GapacitiesNative.rpcArray(
+                    "listObjects",
+                    JSONObject()
+                        .put("spaceId", started.spaceId)
+                        .put("typeId", started.typeId)
+                        .put("includeDeleted", false)
+                        .put("sortBy", "updated_at")
+                        .put("sortDir", "desc")
+                        .put("limit", TYPE_PAGE_SIZE + 1)
+                        .put("offset", index.toLong() * TYPE_PAGE_SIZE),
+                ))
             }
+            _uiState.update { it.finishTypeListRead(started, page) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            _uiState.update { it.failTypeListRead(started) }
         }
     }
 
@@ -1149,6 +1166,132 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
             }
+        }
+    }
+
+    fun loadTrashPage(more: Boolean) {
+        val request = TrashPageRequest(more)
+        val started = _uiState.updateAndGet { state ->
+            val scope = state.trashScope ?: return@updateAndGet state
+            if (state.currentTab != MobileTab.Trash) return@updateAndGet state
+            val current = state.currentTrash ?: TrashState(scope)
+            val pending = current.pageRequest
+            // A refresh replaces an append whose offset was computed before the workspace changed.
+            val blocksNewPage = pending != null && (more || !pending.more)
+            if (blocksNewPage || current.restoreRequest != null || (more && !current.hasMore)) {
+                return@updateAndGet state
+            }
+            state.copy(trash = current.copy(pageRequest = request, failedPage = null))
+        }.currentTrash?.takeIf { it.pageRequest === request } ?: return
+        val offset = if (more) started.nextOffset else 0
+        val pageSize = 50
+        viewModelScope.launch(Dispatchers.IO) {
+            app.runtimeMutex.withLock {
+                if (_uiState.value.currentTrash?.pageRequest !== request) return@withLock
+                val result = runCatching {
+                    GapacitiesParsers.parseObjectSummaryList(GapacitiesNative.rpcArray(
+                        "listObjects",
+                        JSONObject()
+                            .put("spaceId", started.scope.spaceId)
+                            .put("includeDeleted", true)
+                            .put("sortBy", "updated_at")
+                            .put("sortDir", "desc")
+                            .put("limit", pageSize + 1)
+                            .put("offset", offset),
+                    ))
+                }
+                _uiState.update { state ->
+                    val current = state.currentTrash?.takeIf { it.pageRequest === request } ?: return@update state
+                    val page = result.getOrNull()
+                        ?: return@update state.copy(trash = current.copy(pageRequest = null, failedPage = request))
+                    val received = page.take(pageSize)
+                    val rows = received.filter { it.spaceId == current.scope.spaceId && it.isDeleted }
+                    state.copy(trash = current.copy(
+                        rows = if (request.more) (current.rows + rows).distinctBy { it.id } else rows,
+                        nextOffset = offset + received.size,
+                        hasMore = page.size > pageSize,
+                        pageRequest = null,
+                    ))
+                }
+            }
+        }
+    }
+
+    fun restoreTrashedObject(objectId: String) {
+        val request = TrashRestoreRequest(objectId)
+        val started = _uiState.updateAndGet { state ->
+            val current = state.currentTrash ?: return@updateAndGet state
+            if (state.currentTab != MobileTab.Trash || current.restoreRequest != null || current.pageRequest != null) {
+                return@updateAndGet state
+            }
+            val row = current.rows.firstOrNull { it.id == objectId } ?: return@updateAndGet state
+            if (row.isConfidential && current.scope.confidentialLocked) return@updateAndGet state
+            state.copy(trash = current.copy(restoreRequest = request, restoreError = null))
+        }.currentTrash?.takeIf { it.restoreRequest === request } ?: return
+
+        viewModelScope.launch {
+            val committed = withContext(Dispatchers.IO) {
+                app.runtimeMutex.withLock {
+                    if (_uiState.value.currentTrash?.restoreRequest !== request) return@withLock null
+                    val result = runCatching {
+                        GapacitiesNative.rpcObject(
+                            "restoreObject",
+                            JSONObject().put("objectId", request.objectId).put("spaceId", started.scope.spaceId),
+                        ).getBoolean("restored")
+                    }
+                    if (result.isFailure) {
+                        val code = (result.exceptionOrNull() as? GapacitiesNative.NativeException)?.code
+                        val message = when (code) {
+                            "VAULT_LOCKED" -> "復元するには機密セッションを解錠してください。"
+                            "NOT_FOUND" -> "このスペースで対象が見つかりません。ゴミ箱を再読み込みしてください。"
+                            "VALIDATION_ERROR" -> "同じ日付の日誌など、既存のオブジェクトと競合しています。"
+                            else -> "復元に失敗しました。もう一度お試しください。"
+                        }
+                        _uiState.update { state ->
+                            val current = state.currentTrash?.takeIf { it.restoreRequest === request }
+                                ?: return@update state
+                            state.copy(trash = current.copy(restoreRequest = null, restoreError = message))
+                        }
+                        return@withLock null
+                    }
+
+                    val changed = result.getOrThrow()
+                    val successMessage = if (changed) "オブジェクトを復元しました。" else "オブジェクトは復元済みです。"
+                    _uiState.update { state ->
+                        val current = state.currentTrash?.takeIf { it.restoreRequest === request }
+                            ?: return@update state
+                        state.copy(
+                            trash = current.copy(
+                                rows = current.rows.filterNot { it.id == request.objectId },
+                                nextOffset = (current.nextOffset - 1).coerceAtLeast(0),
+                                restoreRequest = null,
+                            ),
+                            calendarRead = null,
+                            bannerMessage = successMessage,
+                        )
+                    }
+                    if (_uiState.value.trashScope == started.scope) {
+                        runCatching { loadBootstrapLocked(started.scope.spaceId) }.onFailure {
+                            _uiState.update { state ->
+                                if (state.trashScope != started.scope) state else
+                                    state.copy(bannerMessage = "$successMessage ワークスペースを再読み込みできませんでした。")
+                            }
+                        }
+                    }
+                    changed
+                }
+            }
+            if (committed == null) return@launch
+            if (committed) scheduleForegroundAutoSync()
+            val current = _uiState.value
+            if (current.trashScope != started.scope) return@launch
+            when (current.currentTab) {
+                MobileTab.Trash -> loadTrashPage(more = false)
+                MobileTab.Calendar -> loadCalendarForSelectedDate(current.selectedDate)
+                MobileTab.Tasks -> loadTasks(current.tasksOnlyOpen)
+                else -> Unit
+            }
+            if (current.showSearchSheet && current.searchQuery.isNotBlank()) updateSearchQuery(current.searchQuery)
         }
     }
 

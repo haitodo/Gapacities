@@ -35,7 +35,9 @@ import androidx.compose.ui.unit.sp
 import io.gapacities.mobile.data.*
 import io.gapacities.mobile.ui.CalendarPanel
 import io.gapacities.mobile.ui.StudioUiState
+import io.gapacities.mobile.ui.TypeListLoadStatus
 import io.gapacities.mobile.ui.currentCalendarRead
+import io.gapacities.mobile.ui.currentTypeListRead
 import io.gapacities.mobile.ui.components.ActivityHeatmapCard
 import io.gapacities.mobile.ui.components.HardenedIncognitoEditText
 import io.gapacities.mobile.ui.components.StudioHeader
@@ -63,9 +65,12 @@ internal fun SpaceHomeScreen(
     state: StudioUiState,
     onOpenSpaceSwitcher: () -> Unit,
     onOpenSecurityAndSync: () -> Unit,
+    onOpenTrash: () -> Unit,
     onRequestBiometricStepUp: () -> Unit,
     onLockConfidential: () -> Unit,
     onSelectTypeFilter: (String?) -> Unit,
+    onMoveTypePage: (Int) -> Unit,
+    onRetryTypePage: () -> Unit,
     onOpenObject: (String) -> Unit,
     onOpenTodayDailyNote: () -> Unit,
     loadActivity: suspend (String, LocalDate) -> HomeActivity,
@@ -155,6 +160,14 @@ internal fun SpaceHomeScreen(
                         )
                         DropdownMenu(expanded = showSettingsMenu, onDismissRequest = { showSettingsMenu = false }) {
                             DropdownMenuItem(
+                                text = { Text("ゴミ箱") },
+                                leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null) },
+                                onClick = {
+                                    showSettingsMenu = false
+                                    onOpenTrash()
+                                },
+                            )
+                            DropdownMenuItem(
                                 text = { Text("セキュリティ・R2同期設定") },
                                 leadingIcon = { Icon(Icons.Outlined.Security, null) },
                                 onClick = {
@@ -200,17 +213,41 @@ internal fun SpaceHomeScreen(
             }
         }
         if (activeType != null) {
-            key(activeType.id) {
-                LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
-                    if (state.filteredObjects.isEmpty()) {
-                        item {
-                            WorkspaceMessage(
-                                if (activeType.objectCount > 0) "表示できるオブジェクトがありません"
-                                else "このタイプのオブジェクトはまだありません",
-                            )
-                        }
+            val read = state.currentTypeListRead
+            val page = read?.page
+            val loading = read == null || read.status == TypeListLoadStatus.Loading
+            if (page != null && page.objects.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = { onMoveTypePage(-1) }, enabled = !loading && page.index > 0) {
+                        Text("前へ")
                     }
-                    items(state.filteredObjects, key = { it.id }) { obj ->
+                    Text("${page.index.toLong() + 1}ページ", color = cap.textPrimary, style = MaterialTheme.typography.labelLarge)
+                    TextButton(onClick = { onMoveTypePage(1) }, enabled = !loading && page.hasNext) {
+                        Text("次へ")
+                    }
+                }
+            }
+            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (read?.status == TypeListLoadStatus.Failed) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("一覧を読み込めませんでした", Modifier.weight(1f), color = cap.textSecondary)
+                    TextButton(onClick = onRetryTypePage) { Text("再試行") }
+                }
+            }
+            key(activeType.id, page?.index) {
+                LazyColumn(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+                    if (page != null && page.objects.isEmpty() && !loading) {
+                        item { WorkspaceMessage("このタイプのオブジェクトはまだありません") }
+                    }
+                    items(page?.objects.orEmpty(), key = { it.id }) { obj ->
                         WorkspaceObjectRow(obj) { onOpenObject(obj.id) }
                     }
                 }
