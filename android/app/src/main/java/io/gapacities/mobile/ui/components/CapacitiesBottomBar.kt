@@ -43,8 +43,8 @@ import io.gapacities.mobile.ui.theme.resolveCapacitiesAccent
 fun StudioBottomBar(
     currentTab: MobileTab?,
     openTaskCount: Int,
-    onToggleHome: () -> Unit,
-    homeReturnsToPage: Boolean,
+    onOpenObjects: () -> Unit,
+    objectsReturnToPage: Boolean,
     onSelectTab: (MobileTab) -> Unit,
     onOpenSpaceSwitcher: () -> Unit,
     onQuickNote: () -> Unit,
@@ -56,7 +56,7 @@ fun StudioBottomBar(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(start = 18.dp, end = 18.dp, bottom = 5.dp),
+            .padding(start = 10.dp, end = 10.dp, bottom = 5.dp),
         contentAlignment = Alignment.Center,
     ) {
         Row(
@@ -67,13 +67,19 @@ fun StudioBottomBar(
                 .padding(horizontal = 5.dp, vertical = 3.dp),
         ) {
             StudioNavItem(
-                StudioIcons.Home, "ホーム", Modifier.weight(1f),
-                selected = currentTab == MobileTab.Home,
-                returnIndicator = homeReturnsToPage,
-                onClickLabel = if (homeReturnsToPage) "開いていたページに戻る" else "ホームを開く",
-                onClick = onToggleHome,
+                StudioIcons.Objects, "オブジェクト一覧", Modifier.weight(1f),
+                selected = currentTab == MobileTab.Objects,
+                returnIndicator = objectsReturnToPage,
+                onClickLabel = if (objectsReturnToPage) "開いていたページに戻る" else "オブジェクト一覧を開く",
+                onClick = onOpenObjects,
                 onLongClick = onOpenSpaceSwitcher,
                 longClickLabel = "スペースを切り替え",
+            )
+            StudioNavItem(
+                StudioIcons.Home, "ホーム", Modifier.weight(1f),
+                selected = currentTab == MobileTab.Home,
+                onClickLabel = "ホームを開く",
+                onClick = { onSelectTab(MobileTab.Home) },
             )
             StudioNavItem(
                 StudioIcons.Calendar, "日誌", Modifier.weight(1f),

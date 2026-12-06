@@ -145,6 +145,119 @@ fn type_pages_are_stable_across_identical_timestamps_and_exclude_other_types_and
 }
 
 #[test]
+fn collection_pages_and_pins_use_the_active_space_and_exclude_deleted_objects() {
+    with_vault(|runtime, _| {
+        let space = create_space(runtime, "Collection workspace");
+        let other_space = create_space(runtime, "Other workspace");
+        let page_type = workspace_type(runtime, &space, "page");
+        let task_type = workspace_type(runtime, &space, "task");
+        let other_page_type = workspace_type(runtime, &other_space, "page");
+        let collection = rpc(
+            runtime,
+            "createCollection",
+            json!({
+                "spaceId": space, "name": "Reading", "description": "", "icon": "notebook",
+                "color": "#123456",
+            }),
+        );
+        let collection_id = collection["id"].as_str().unwrap();
+        let ids: Vec<String> = (0..101)
+            .map(|index| format!("collection-page-fixture-{index:03}"))
+            .collect();
+        let timestamp = "2024-07-02T12:34:56.000Z";
+        let mut create = |sid: &str, tid: &str, id: &str, collection: Option<&str>| {
+            let input = serde_json::from_value(json!({
+                "spaceId": sid, "typeId": tid, "title": id,
+                "collectionIds": collection.into_iter().collect::<Vec<_>>(),
+            }))
+            .unwrap();
+            runtime
+                .db_mut()
+                .unwrap()
+                .create_object_id_with_timestamps(
+                    Some(id.to_owned()),
+                    input,
+                    true,
+                    false,
+                    false,
+                    None,
+                    Some(timestamp),
+                    Some(timestamp),
+                )
+                .unwrap();
+        };
+        for (index, id) in ids.iter().enumerate().rev() {
+            let type_id = if index % 2 == 0 {
+                &page_type
+            } else {
+                &task_type
+            };
+            create(&space, type_id, id, Some(collection_id));
+        }
+        create(&space, &page_type, "pinned-non-member", None);
+        create(&space, &page_type, "deleted-member", Some(collection_id));
+        create(&other_space, &other_page_type, "other-workspace-pin", None);
+        for id in [
+            ids[0].as_str(),
+            "pinned-non-member",
+            "deleted-member",
+            "other-workspace-pin",
+        ] {
+            rpc(
+                runtime,
+                "updateObjectMeta",
+                json!({ "id": id, "pinned": true }),
+            );
+        }
+        rpc(
+            runtime,
+            "softDeleteObject",
+            json!({ "objectId": "deleted-member" }),
+        );
+
+        let boot = rpc(runtime, "bootWorkspace", json!({ "spaceId": space }));
+        let collections = boot["bootstrap"]["collections"].as_array().unwrap();
+        assert_eq!(collections.len(), 1);
+        assert_eq!(collections[0]["id"], collection_id);
+        assert_eq!(collections[0]["objectCount"], 101);
+        let sequence = journal_sequence(runtime);
+
+        for (offset, end) in [(0, 101), (100, 101), (101, 101)] {
+            let rows = rpc(
+                runtime,
+                "listObjects",
+                json!({
+                    "spaceId": space, "collectionId": collection_id,
+                    "sortBy": "updated_at", "sortDir": "desc", "limit": 101, "offset": offset,
+                }),
+            );
+            assert_eq!(object_ids(&rows, "id"), ids[offset..end]);
+        }
+        let foreign_collection = rpc(
+            runtime,
+            "listObjects",
+            json!({
+                "spaceId": other_space, "collectionId": collection_id, "limit": 101,
+            }),
+        );
+        assert_eq!(foreign_collection, json!([]));
+
+        let pins = rpc(
+            runtime,
+            "listObjects",
+            json!({
+                "spaceId": space, "pinnedOnly": true, "sortBy": "title", "sortDir": "asc", "limit": 101,
+            }),
+        );
+        assert_eq!(
+            object_ids(&pins, "id"),
+            [ids[0].as_str(), "pinned-non-member"]
+        );
+        assert_eq!(journal_sequence(runtime), sequence);
+    });
+}
+
+#[test]
 fn scoped_trash_restore_reindexes_the_body_and_retries_without_a_second_change() {
     with_vault(|runtime, space_id| {
         let other_space = create_space(runtime, "Other workspace");

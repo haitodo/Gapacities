@@ -136,8 +136,14 @@ fn first_daily_metadata_edit_persists_in_initial_revision() {
 
 #[test]
 fn home_activity_is_scoped_to_space_and_explicit_calendar_date() {
-    with_vault(|runtime, space_id| {
+    with_vault(|runtime, _| {
         let today = "2024-02-29";
+        let active_space = rpc(
+            runtime,
+            "createSpace",
+            json!({ "name": "Dashboard space", "icon": "notebook", "color": "#123456", "description": "" }),
+        );
+        let space_id = active_space["id"].as_str().unwrap();
         let other_space = rpc(
             runtime,
             "createSpace",
@@ -148,8 +154,36 @@ fn home_activity_is_scoped_to_space_and_explicit_calendar_date() {
         let empty = rpc(runtime, "getHomeActivity", params.clone());
         assert_eq!(empty["today"], today);
         assert_eq!(empty["availableYears"], json!([2024]));
-        assert_eq!(empty["activityDays"], json!([]));
+        for field in [
+            "activityDays",
+            "recentCreated",
+            "recentUpdated",
+            "openTasks",
+            "onThisDay",
+        ] {
+            assert_eq!(empty[field], json!([]), "{field}");
+        }
+        for field in [
+            "totalObjects",
+            "createdThisWeek",
+            "createdThisMonth",
+            "currentStreak",
+            "longestStreak",
+            "activeDaysLastYear",
+            "totalWords",
+            "totalLinks",
+            "openTaskCount",
+            "dueTodayTaskCount",
+        ] {
+            assert_eq!(empty[field], 0, "{field}");
+        }
+        assert_eq!(empty["todayDailyHasContent"], false);
+        assert_eq!(
+            empty.as_object().unwrap().get("rediscover"),
+            Some(&Value::Null)
+        );
 
+        let mut local_note_ids = Vec::new();
         for (sid, date, content) in [
             (space_id, "2023-12-31", "Prior year entry"),
             (space_id, today, ""),
@@ -158,14 +192,17 @@ fn home_activity_is_scoped_to_space_and_explicit_calendar_date() {
         ] {
             let draft = daily_note_or_draft(runtime, sid, date);
             let blocks = json!([{ "blockType": "paragraph", "content": content }]);
-            rpc(
+            let note = rpc(
                 runtime,
                 "createDailyNoteFromDraft",
                 create_input(&draft, blocks),
             );
+            if sid == space_id {
+                local_note_ids.push(note["detail"]["object"]["id"].clone());
+            }
         }
 
-        let home = rpc(runtime, "getHomeActivity", params);
+        let home = rpc(runtime, "getHomeActivity", params.clone());
         let days = home["activityDays"].as_array().unwrap();
         assert_eq!(home["today"], today);
         assert_eq!(home["availableYears"], json!([2024, 2023]));
@@ -178,5 +215,49 @@ fn home_activity_is_scoped_to_space_and_explicit_calendar_date() {
             "date": today, "createdCount": 0, "updatedCount": 0,
             "hasDailyNote": true, "dailyHasContent": false, "totalScore": 0,
         })));
+        assert_eq!(home["totalObjects"], 3);
+        assert_eq!(home["totalWords"], 5);
+        assert_eq!(home["currentStreak"], 0);
+        assert_eq!(home["longestStreak"], 1);
+        assert_eq!(home["activeDaysLastYear"], 1);
+        assert_eq!(home["todayDailyHasContent"], false);
+        for section in ["recentCreated", "recentUpdated"] {
+            let items = home[section].as_array().unwrap();
+            assert_eq!(items.len(), local_note_ids.len());
+            assert!(
+                items
+                    .iter()
+                    .all(|item| local_note_ids.contains(&item["id"]))
+            );
+        }
+
+        let mut task_ids = Vec::new();
+        for sid in [space_id, other_id] {
+            let boot = rpc(runtime, "bootWorkspace", json!({ "spaceId": sid }));
+            let task_type = boot["bootstrap"]["objectTypes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["slug"] == "task")
+                .unwrap();
+            let task = rpc(
+                runtime,
+                "createObject",
+                json!({
+                    "spaceId": sid, "typeId": task_type["id"], "title": "Due on leap day",
+                    "properties": { "dueDate": today, "priority": "high" },
+                }),
+            );
+            task_ids.push(task["object"]["id"].clone());
+        }
+        let sequence = journal_sequence(runtime);
+        let home = rpc(runtime, "getHomeActivity", params);
+        assert_eq!(home["openTaskCount"], 1);
+        assert_eq!(home["dueTodayTaskCount"], 1);
+        let tasks = home["openTasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["objectId"], task_ids[0]);
+        assert_eq!(tasks[0]["dueDate"], today);
+        assert_eq!(journal_sequence(runtime), sequence);
     });
 }

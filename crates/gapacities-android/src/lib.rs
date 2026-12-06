@@ -880,6 +880,22 @@ pub fn dispatch_rpc_on_runtime(
                 "today": dashboard.today,
                 "availableYears": dashboard.available_years,
                 "activityDays": dashboard.activity_days,
+                "totalObjects": dashboard.total_objects,
+                "createdThisWeek": dashboard.created_this_week,
+                "createdThisMonth": dashboard.created_this_month,
+                "currentStreak": dashboard.current_streak,
+                "longestStreak": dashboard.longest_streak,
+                "activeDaysLastYear": dashboard.active_days_last_year,
+                "totalWords": dashboard.total_words,
+                "totalLinks": dashboard.total_links,
+                "openTaskCount": dashboard.open_task_count,
+                "dueTodayTaskCount": dashboard.due_today_task_count,
+                "todayDailyHasContent": dashboard.today_daily_has_content,
+                "recentCreated": dashboard.recent_created,
+                "recentUpdated": dashboard.recent_updated,
+                "openTasks": dashboard.open_tasks,
+                "onThisDay": dashboard.on_this_day,
+                "rediscover": dashboard.rediscover,
             }))
         }
         "listTasks" => {

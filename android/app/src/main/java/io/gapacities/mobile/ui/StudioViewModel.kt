@@ -33,6 +33,7 @@ import java.time.YearMonth
 import java.util.UUID
 
 enum class MobileTab {
+    Objects,
     Home,
     Calendar,
     Tasks,
@@ -58,8 +59,8 @@ data class StudioUiState(
     val pinnedObjects: List<ObjectSummaryUi> = emptyList(),
     val recentObjects: List<ObjectSummaryUi> = emptyList(),
     val homeActivityRevision: Long = 0,
-    val selectedTypeFilterId: String? = null,
-    val typeListRead: TypeListRead? = null,
+    val objectListFilter: ObjectListFilter? = null,
+    val objectListRead: ObjectListRead? = null,
 
     val activeObject: ObjectDetailUi? = null,
     val objectBackstack: List<String> = emptyList(),
@@ -193,6 +194,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 currentTab = tab, showSpaceOverview = false, activeObject = null,
                 activeObjectRevisions = emptyList(), objectBackstack = emptyList(),
                 startQuickNote = false, quickNoteDraft = "",
+                objectListFilter = null, objectListRead = null,
             )
         }
         when (tab) {
@@ -202,24 +204,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 refreshSyncAndHealth()
                 ensurePairingRendezvousPolling()
             }
-            MobileTab.Home -> refreshHomeQuietly()
+            MobileTab.Objects, MobileTab.Home -> refreshHomeQuietly()
             MobileTab.Trash -> loadTrashPage(more = false)
         }
     }
 
-    fun toggleSpaceOverview() {
+    fun openObjectList() {
         val state = _uiState.value
         when {
-            state.showSpaceOverview -> _uiState.update { it.copy(showSpaceOverview = false) }
-            state.activeObject != null || state.currentTab != MobileTab.Home -> {
+            state.showSpaceOverview -> returnFromSpaceOverview()
+            state.activeObject != null -> {
                 _uiState.update {
-                    it.copy(showSpaceOverview = true, selectedTypeFilterId = null, typeListRead = null)
+                    it.copy(showSpaceOverview = true, objectListFilter = null, objectListRead = null)
                 }
                 refreshHomeQuietly()
             }
-            state.selectedTypeFilterId != null -> setTypeFilter(null)
-            else -> setSpaceSwitcherVisible(true)
+            state.currentTab != MobileTab.Objects -> selectTab(MobileTab.Objects)
+            state.objectListFilter != null -> setObjectListFilter(null)
         }
+    }
+
+    fun returnFromSpaceOverview() {
+        _uiState.update { it.copy(showSpaceOverview = false, objectListFilter = null, objectListRead = null) }
     }
 
     fun setSpaceSwitcherVisible(visible: Boolean) {
@@ -390,7 +396,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         val sec = GapacitiesParsers.parseSecurityStatus(
                             GapacitiesNative.rpcObject("unlockConfidentialSession")
                         )
-                        _uiState.update { it.copy(security = sec) }
+                        _uiState.update { it.copy(security = sec).dropObjectListReadOutsideScope() }
 
                         // If deferred confidential packs arrived while locked, apply them immediately!
                         val syncPre = GapacitiesParsers.parseSyncStatus(
@@ -433,8 +439,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         it.copy(
                             security = sec,
                             activeObject = if (dropActive) null else it.activeObject,
+                            pinnedObjects = it.pinnedObjects.filterNot { pinned -> pinned.isConfidential },
                             renderedBitmapsVersion = it.renderedBitmapsVersion + 1,
-                        ).dropCalendarReadOutsideScope().dropTypeListReadOutsideScope().dropTrashOutsideScope()
+                        ).dropCalendarReadOutsideScope().dropObjectListReadOutsideScope().dropTrashOutsideScope()
                     }
                     loadBootstrapLocked(spaceId = _uiState.value.activeSpace?.id)
                 }
@@ -465,7 +472,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             quickNoteDraft = "",
                             pinnedObjects = emptyList(),
                             recentObjects = emptyList(),
-                            typeListRead = null,
+                            objectListFilter = null,
+                            objectListRead = null,
                             tasks = emptyList(),
                             searchHits = emptyList(),
                             calendarRead = null,
@@ -497,7 +505,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             } else {
                                 it.copy(security = sec)
                             }
-                            next.dropCalendarReadOutsideScope().dropTypeListReadOutsideScope().dropTrashOutsideScope()
+                            next.copy(
+                                pinnedObjects = if (sec.confidentialLocked) {
+                                    next.pinnedObjects.filterNot { pinned -> pinned.isConfidential }
+                                } else next.pinnedObjects,
+                            ).dropCalendarReadOutsideScope().dropObjectListReadOutsideScope().dropTrashOutsideScope()
                         }
                         if (!sec.isLocked) {
                             loadBootstrapLocked(spaceId = _uiState.value.activeSpace?.id)
@@ -522,7 +534,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val sec = GapacitiesParsers.parseSecurityStatus(payload.getJSONObject("security"))
         val bootJson = payload.optJSONObject("bootstrap")
         if (sec.isLocked || bootJson == null) {
-            _uiState.update { it.copy(security = sec, calendarRead = null, typeListRead = null, trash = null) }
+            _uiState.update {
+                it.copy(security = sec, calendarRead = null, objectListFilter = null, objectListRead = null, trash = null)
+            }
             return
         }
         val boot = GapacitiesParsers.parseSpaceBootstrap(bootJson)
@@ -536,8 +550,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }.getOrNull()
 
         val refreshed = _uiState.updateAndGet {
-            val filterTypeId = it.selectedTypeFilterId?.takeIf { typeId ->
-                it.activeSpace?.id == boot.activeSpace.id && boot.objectTypes.any { type -> type.id == typeId }
+            val listFilter = it.objectListFilter?.takeIf { filter ->
+                it.activeSpace?.id == boot.activeSpace.id && filter.isAvailable(boot.objectTypes, boot.collections)
             }
             val next = it.copy(
                 security = sec,
@@ -549,7 +563,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 pinnedObjects = boot.pinnedObjects,
                 recentObjects = boot.recentObjects,
                 homeActivityRevision = it.homeActivityRevision + 1,
-                selectedTypeFilterId = filterTypeId,
+                objectListFilter = listFilter,
                 openTaskCount = openTasks.size,
                 tasks = if (it.tasksOnlyOpen) openTasks else it.tasks,
                 syncStatus = sync ?: it.syncStatus,
@@ -558,14 +572,14 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     !sync?.pendingJoinSas.isNullOrBlank() -> sync?.pendingJoinSas
                     else -> it.pendingJoinSasCode
                 },
-            ).dropCalendarReadOutsideScope().dropTypeListReadOutsideScope().dropTrashOutsideScope()
-            if (filterTypeId == null) next else next.startTypeListRead(next.currentTypeListRead?.requestedIndex ?: 0)
+            ).dropCalendarReadOutsideScope().dropObjectListReadOutsideScope().dropTrashOutsideScope()
+            next.startObjectListRead(next.currentObjectListRead?.requestedIndex ?: 0)
         }
-        refreshed.currentTypeListRead?.let(::loadTypePageLocked)
+        refreshed.currentObjectListRead?.let(::loadObjectPageLocked)
     }
 
     // =========================================================================
-    // 2. Spaces, Home Filters, Quick Create & Triple-FTS5 Search
+    // 2. Spaces, Object Lists, Quick Create & Triple-FTS5 Search
     // =========================================================================
 
     private fun refreshHomeQuietly() {
@@ -576,10 +590,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    internal suspend fun loadHomeActivity(spaceId: String, today: LocalDate): HomeActivity =
+    internal suspend fun loadHomeDashboard(spaceId: String, today: LocalDate): HomeDashboard =
         withContext(Dispatchers.IO) {
             app.runtimeMutex.withLock {
-                HomeActivity.parse(GapacitiesNative.rpcObject(
+                HomeDashboard.parse(GapacitiesNative.rpcObject(
                     "getHomeActivity",
                     JSONObject().put("spaceId", spaceId).put("today", today.toString()),
                 ))
@@ -622,8 +636,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     objectBackstack = emptyList(),
                     startQuickNote = false,
                     quickNoteDraft = "",
-                    selectedTypeFilterId = null,
-                    typeListRead = null,
+                    objectListFilter = null,
+                    objectListRead = null,
                 )
             }
             withContext(Dispatchers.IO) {
@@ -666,58 +680,66 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun setTypeFilter(typeId: String?) {
-        if (typeId == null) {
-            _uiState.update { it.copy(selectedTypeFilterId = null, typeListRead = null) }
+    fun setObjectListFilter(filter: ObjectListFilter?) {
+        if (filter == null) {
+            _uiState.update { it.copy(objectListFilter = null, objectListRead = null) }
             return
         }
-        requestTypeListRead { state ->
-            if (state.objectTypes.none { it.id == typeId } || state.security?.isLocked != false) state
-            else state.copy(selectedTypeFilterId = typeId, typeListRead = null).startTypeListRead(0)
-        }
-    }
-
-    fun moveTypePage(direction: Int) {
-        requestTypeListRead { it.moveTypeListPage(direction) }
-    }
-
-    fun retryTypePage() {
-        requestTypeListRead { state ->
-            val read = state.currentTypeListRead
-            if (read?.status == TypeListLoadStatus.Failed) state.startTypeListRead(read.requestedIndex) else state
-        }
-    }
-
-    private fun requestTypeListRead(update: (StudioUiState) -> StudioUiState) {
-        val previous = _uiState.value.currentTypeListRead
-        val started = _uiState.updateAndGet(update).currentTypeListRead ?: return
-        if (started === previous || started.status != TypeListLoadStatus.Loading) return
-        viewModelScope.launch(Dispatchers.IO) {
-            app.runtimeMutex.withLock { loadTypePageLocked(started) }
-        }
-    }
-
-    private fun loadTypePageLocked(started: TypeListRead) {
-        if (_uiState.value.currentTypeListRead !== started) return
-        try {
-            val page = loadTypeListPage(started.requestedIndex) { index ->
-                GapacitiesParsers.parseObjectSummaryList(GapacitiesNative.rpcArray(
-                    "listObjects",
-                    JSONObject()
-                        .put("spaceId", started.spaceId)
-                        .put("typeId", started.typeId)
-                        .put("includeDeleted", false)
-                        .put("sortBy", "updated_at")
-                        .put("sortDir", "desc")
-                        .put("limit", TYPE_PAGE_SIZE + 1)
-                        .put("offset", index.toLong() * TYPE_PAGE_SIZE),
-                ))
+        requestObjectListRead { state ->
+            if (state.activeSpace == null || state.security?.isLocked != false ||
+                !filter.isAvailable(state.objectTypes, state.collections)
+            ) {
+                state
+            } else {
+                state.copy(objectListFilter = filter, objectListRead = null).startObjectListRead(0)
             }
-            _uiState.update { it.finishTypeListRead(started, page) }
+        }
+    }
+
+    fun moveObjectPage(direction: Int) {
+        requestObjectListRead { it.moveObjectListPage(direction) }
+    }
+
+    fun retryObjectPage() {
+        requestObjectListRead { state ->
+            val read = state.currentObjectListRead
+            if (read?.status == ObjectListLoadStatus.Failed) state.startObjectListRead(read.requestedIndex) else state
+        }
+    }
+
+    private fun requestObjectListRead(update: (StudioUiState) -> StudioUiState) {
+        val previous = _uiState.value.currentObjectListRead
+        val started = _uiState.updateAndGet(update).currentObjectListRead ?: return
+        if (started === previous || started.status != ObjectListLoadStatus.Loading) return
+        viewModelScope.launch(Dispatchers.IO) {
+            app.runtimeMutex.withLock { loadObjectPageLocked(started) }
+        }
+    }
+
+    private fun loadObjectPageLocked(started: ObjectListRead) {
+        if (_uiState.value.currentObjectListRead !== started) return
+        try {
+            val params = JSONObject()
+                .put("spaceId", started.spaceId)
+                .put("includeDeleted", false)
+                .put("sortBy", "updated_at")
+                .put("sortDir", "desc")
+                .put("limit", OBJECT_PAGE_SIZE + 1)
+            when (val filter = started.filter) {
+                ObjectListFilter.All -> Unit
+                ObjectListFilter.Pinned -> params.put("pinnedOnly", true)
+                is ObjectListFilter.Type -> params.put("typeId", filter.id)
+                is ObjectListFilter.Collection -> params.put("collectionId", filter.id)
+            }
+            val page = loadObjectListPage(started.requestedIndex) { index ->
+                val rows = GapacitiesNative.rpcArray("listObjects", params.put("offset", index.toLong() * OBJECT_PAGE_SIZE))
+                GapacitiesParsers.parseObjectSummaryList(rows)
+            }
+            _uiState.update { it.finishObjectListRead(started, page) }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            _uiState.update { it.failTypeListRead(started) }
+            _uiState.update { it.failObjectListRead(started) }
         }
     }
 
@@ -1967,8 +1989,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleTaskItem(task: TaskItemUi) {
         viewModelScope.launch(Dispatchers.IO) {
-            app.runtimeMutex.withLock {
-                runCatching {
+            try {
+                app.runtimeMutex.withLock {
                     val req = JSONObject()
                         .put("source", task.source)
                         .put("objectId", task.objectId)
@@ -1976,7 +1998,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     if (task.blockId != null) req.put("blockId", task.blockId)
                     GapacitiesNative.rpcObject("toggleTask", req)
                 }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                _uiState.update { it.copy(bannerMessage = "タスクを更新できませんでした") }
+                return@launch
             }
+            _uiState.update { it.copy(homeActivityRevision = it.homeActivityRevision + 1) }
             loadTasks(_uiState.value.tasksOnlyOpen)
             scheduleForegroundAutoSync()
         }

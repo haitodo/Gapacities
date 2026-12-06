@@ -10,6 +10,12 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.unit.dp
 
 internal object StudioIcons {
+    val Objects = lineIcon("Objects", autoMirror = true) {
+        for (y in listOf(6f, 12f, 18f)) {
+            segment(4f, y, 6f, y)
+            segment(10f, y, 20f, y)
+        }
+    }
     val Home = lineIcon("Home") {
         moveTo(3f, 11f)
         lineTo(12f, 3.5f)

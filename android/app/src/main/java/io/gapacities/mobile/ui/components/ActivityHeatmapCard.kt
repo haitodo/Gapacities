@@ -17,10 +17,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -47,6 +53,7 @@ import io.gapacities.mobile.data.HeatmapMode
 import io.gapacities.mobile.data.HomeActivity
 import io.gapacities.mobile.data.buildActivityHeatmap
 import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
+import io.gapacities.mobile.ui.theme.resolveCapacitiesAccent
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -57,6 +64,16 @@ private val monthLabelHeight = 18.dp
 private val dayDescription = DateTimeFormatter.ofPattern("yyyy年M月d日（E）", Locale.JAPANESE)
 private val cellShape = RoundedCornerShape(4.dp)
 private val modeLabels = listOf("すべて", "新規作成", "更新")
+private val heatmapColors = listOf(
+    null to "テーマの色",
+    "purple" to "紫",
+    "blue" to "青",
+    "teal" to "青緑",
+    "green" to "緑",
+    "amber" to "琥珀",
+    "orange" to "オレンジ",
+    "rose" to "ローズ",
+)
 
 @Composable
 internal fun ActivityHeatmapCard(
@@ -69,8 +86,11 @@ internal fun ActivityHeatmapCard(
     val shape = RoundedCornerShape(14.dp)
     var mode by rememberSaveable { mutableStateOf(HeatmapMode.All) }
     var selectedYear by rememberSaveable { mutableStateOf<Int?>(null) }
+    var selectedColor by rememberSaveable { mutableStateOf<String?>(null) }
     var showYears by remember { mutableStateOf(false) }
+    var showColors by remember { mutableStateOf(false) }
     val year = selectedYear?.takeIf { activity?.availableYears?.contains(it) == true }
+    val accent = selectedColor?.let { resolveCapacitiesAccent(it, cap.mode.isDark).fg } ?: cap.accentPrimary
 
     Column(
         modifier = Modifier.fillMaxWidth().padding(top = 12.dp).clip(shape)
@@ -106,6 +126,27 @@ internal fun ActivityHeatmapCard(
                         }
                     }
                 }
+                Box {
+                    IconButton(onClick = { showColors = true }) {
+                        Icon(Icons.Outlined.Palette, "ヒートマップの色を選択", tint = accent)
+                    }
+                    DropdownMenu(expanded = showColors, onDismissRequest = { showColors = false }) {
+                        heatmapColors.forEach { (color, label) ->
+                            val swatch = color?.let { resolveCapacitiesAccent(it, cap.mode.isDark).fg } ?: cap.accentPrimary
+                            DropdownMenuItem(
+                                text = { Text(label) },
+                                leadingIcon = { Box(Modifier.size(16.dp).background(swatch, CircleShape)) },
+                                trailingIcon = {
+                                    if (selectedColor == color) Icon(Icons.Outlined.Check, "選択中")
+                                },
+                                onClick = {
+                                    selectedColor = color
+                                    showColors = false
+                                },
+                            )
+                        }
+                    }
+                }
             }
         }
         if (activity != null) {
@@ -129,7 +170,7 @@ internal fun ActivityHeatmapCard(
             Text(summary, style = MaterialTheme.typography.bodySmall, color = cap.textSecondary)
             Spacer(Modifier.height(8.dp))
             key(year, activity.today) {
-                ActivityGrid(grid, activity.today, year, mode, onOpenDay)
+                ActivityGrid(grid, activity.today, year, mode, accent, onOpenDay)
             }
             Row(
                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -138,7 +179,7 @@ internal fun ActivityHeatmapCard(
             ) {
                 Text("少", style = MaterialTheme.typography.labelSmall, color = cap.textSecondary)
                 for (level in 0..4) {
-                    Box(Modifier.size(10.dp).background(activityColor(level), cellShape))
+                    Box(Modifier.size(10.dp).background(activityColor(level, accent), cellShape))
                 }
                 Text("多", style = MaterialTheme.typography.labelSmall, color = cap.textSecondary)
             }
@@ -157,6 +198,7 @@ private fun ActivityGrid(
     today: LocalDate,
     year: Int?,
     mode: HeatmapMode,
+    accent: Color,
     onOpenDay: (LocalDate, Boolean) -> Unit,
 ) {
     val cap = LocalCapacitiesColors.current
@@ -194,7 +236,7 @@ private fun ActivityGrid(
                             }
                         }
                         week.forEach { cell ->
-                            ActivityCell(cell, today, mode, onOpenDay)
+                            ActivityCell(cell, today, mode, accent, onOpenDay)
                         }
                     }
                 }
@@ -208,6 +250,7 @@ private fun ActivityCell(
     cell: ActivityHeatmapCell,
     today: LocalDate,
     mode: HeatmapMode,
+    accent: Color,
     onOpenDay: (LocalDate, Boolean) -> Unit,
 ) {
     val cap = LocalCapacitiesColors.current
@@ -233,15 +276,15 @@ private fun ActivityCell(
     }
     Box(Modifier.size(cellSize).then(tap), contentAlignment = Alignment.Center) {
         if (!cell.isOutside) {
-            val fill = if (cell.isFuture) cap.bgElevated.copy(alpha = 0.45f) else activityColor(cell.level)
-            val edge = if (cell.date == today) cap.accentPrimary else cap.borderSubtle
+            val fill = if (cell.isFuture) cap.bgElevated.copy(alpha = 0.45f) else activityColor(cell.level, accent)
+            val edge = if (cell.date == today) accent else cap.borderSubtle
             Box(Modifier.size(18.dp).background(fill, cellShape).border(0.8.dp, edge, cellShape))
         }
     }
 }
 
 @Composable
-private fun activityColor(level: Int): Color {
+private fun activityColor(level: Int, accent: Color): Color {
     val cap = LocalCapacitiesColors.current
     val fraction = when (level) {
         1 -> 0.22f
@@ -250,5 +293,5 @@ private fun activityColor(level: Int): Color {
         4 -> 1f
         else -> 0f
     }
-    return lerp(cap.bgElevated, cap.accentPrimary, fraction)
+    return lerp(cap.bgElevated, accent, fraction)
 }

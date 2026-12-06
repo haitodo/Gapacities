@@ -204,7 +204,7 @@ private fun GapacitiesStudioRoot(
             .background(cap.bgCanvas),
     ) {
         val activeDetail = state.activeObject?.takeUnless { state.showSpaceOverview }
-        val visibleTab = if (state.showSpaceOverview) MobileTab.Home else state.currentTab
+        val visibleTab = if (state.showSpaceOverview) MobileTab.Objects else state.currentTab
         if (state.showSearchSheet) {
             WorkspaceSearchScreen(
                 state = state,
@@ -216,8 +216,8 @@ private fun GapacitiesStudioRoot(
             BackHandler(
                 enabled = activeDetail == null && (state.showSpaceOverview || visibleTab != MobileTab.Home),
                 onBack = {
-                    if (visibleTab == MobileTab.Trash) viewModel.selectTab(MobileTab.Home)
-                    else viewModel.toggleSpaceOverview()
+                    if (state.showSpaceOverview) viewModel.returnFromSpaceOverview()
+                    else viewModel.selectTab(MobileTab.Home)
                 },
             )
             val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -229,11 +229,8 @@ private fun GapacitiesStudioRoot(
                     if (!keyboardVisible) StudioBottomBar(
                         currentTab = visibleTab.takeIf { activeDetail == null },
                         openTaskCount = state.openTaskCount,
-                        onToggleHome = {
-                            if (visibleTab == MobileTab.Trash && activeDetail == null) viewModel.selectTab(MobileTab.Home)
-                            else viewModel.toggleSpaceOverview()
-                        },
-                        homeReturnsToPage = state.showSpaceOverview,
+                        onOpenObjects = viewModel::openObjectList,
+                        objectsReturnToPage = state.showSpaceOverview && state.activeObject != null,
                         onSelectTab = viewModel::selectTab,
                         onOpenSpaceSwitcher = { viewModel.setSpaceSwitcherVisible(true) },
                         onQuickNote = viewModel::openQuickNote,
@@ -310,24 +307,41 @@ private fun StudioDestination(
     onLaunchBiometricStepUp: () -> Unit,
 ) {
     when (tab) {
-        MobileTab.Home -> SpaceHomeScreen(
-            state = state,
-            onOpenSpaceSwitcher = { viewModel.setSpaceSwitcherVisible(true) },
-            onOpenSecurityAndSync = { viewModel.selectTab(MobileTab.SecuritySync) },
-            onOpenTrash = { viewModel.selectTab(MobileTab.Trash) },
-            onRequestBiometricStepUp = onLaunchBiometricStepUp,
-            onLockConfidential = viewModel::lockConfidentialSessionNow,
-            onSelectTypeFilter = viewModel::setTypeFilter,
-            onMoveTypePage = viewModel::moveTypePage,
-            onRetryTypePage = viewModel::retryTypePage,
-            onOpenObject = viewModel::openObject,
-            onOpenTodayDailyNote = viewModel::openTodayDailyNote,
-            loadActivity = viewModel::loadHomeActivity,
-            onOpenActivityDay = viewModel::openActivityDay,
-            onRunQuickSync = viewModel::runSyncNow,
-            onOpenCreate = { viewModel.setQuickCreateVisible(true) },
-            onToggleTheme = viewModel::toggleTheme,
-        )
+        MobileTab.Objects, MobileTab.Home -> Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            if (tab == MobileTab.Home || state.objectListFilter == null) {
+                WorkspaceSpaceHeader(
+                    state = state,
+                    onOpenSpaceSwitcher = { viewModel.setSpaceSwitcherVisible(true) },
+                    onOpenSecurityAndSync = { viewModel.selectTab(MobileTab.SecuritySync) },
+                    onOpenTrash = { viewModel.selectTab(MobileTab.Trash) },
+                    onRequestBiometricStepUp = onLaunchBiometricStepUp,
+                    onLockConfidential = viewModel::lockConfidentialSessionNow,
+                    onRunQuickSync = viewModel::runSyncNow,
+                    onToggleTheme = viewModel::toggleTheme,
+                )
+            }
+            if (tab == MobileTab.Home) {
+                WorkspaceHomeDashboard(
+                    state = state,
+                    loadDashboard = viewModel::loadHomeDashboard,
+                    onOpenTodayDailyNote = viewModel::openTodayDailyNote,
+                    onOpenActivityDay = viewModel::openActivityDay,
+                    onOpenCreate = { viewModel.setQuickCreateVisible(true) },
+                    onOpenObject = viewModel::openObject,
+                    onOpenTasks = { viewModel.selectTab(MobileTab.Tasks) },
+                    onToggleTask = viewModel::toggleTaskItem,
+                    onRequestBiometricStepUp = onLaunchBiometricStepUp,
+                )
+            } else {
+                ObjectListScreen(
+                    state = state,
+                    onSelectFilter = viewModel::setObjectListFilter,
+                    onMovePage = viewModel::moveObjectPage,
+                    onRetryPage = viewModel::retryObjectPage,
+                    onOpenObject = viewModel::openObject,
+                )
+            }
+        }
 
         MobileTab.Calendar -> CalendarAndDailyScreen(
             state = state,
@@ -336,14 +350,14 @@ private fun StudioDestination(
             onShiftMonth = viewModel::shiftCalendarMonth,
             onOpenOrCreateDailyNote = viewModel::openDailyNoteForDate,
             onOpenObject = viewModel::openObject,
-            onBack = viewModel::toggleSpaceOverview,
+            onBack = { viewModel.selectTab(MobileTab.Home) },
         )
 
         MobileTab.Tasks -> {
             val taskType = state.objectTypes.firstOrNull { it.slug == "task" }
             TasksHubScreen(
                 state = state,
-                onBack = viewModel::toggleSpaceOverview,
+                onBack = { viewModel.selectTab(MobileTab.Home) },
                 onCreateTask = taskType?.let { type -> { viewModel.quickCreateObject(type.id) } },
                 onToggleFilterOnlyOpen = viewModel::loadTasks,
                 onToggleTask = viewModel::toggleTaskItem,

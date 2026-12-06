@@ -41,8 +41,11 @@ fun WorkspaceGlyph(icon: String, tint: Color, size: Dp = 18.dp) {
         "folder", "folders" -> Icons.Outlined.FolderOpen
         "globe", "link", "link-2" -> Icons.Outlined.Language
         "image", "images" -> Icons.Outlined.Image
+        "layers" -> Icons.Outlined.Layers
         "lightbulb" -> Icons.Outlined.Lightbulb
+        "objects" -> StudioIcons.Objects
         "paperclip" -> Icons.Outlined.AttachFile
+        "pin" -> Icons.Outlined.PushPin
         "quote" -> Icons.Outlined.FormatQuote
         "rocket" -> Icons.Outlined.RocketLaunch
         "search" -> Icons.Outlined.Search
