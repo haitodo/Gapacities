@@ -25,6 +25,7 @@ import {
   buildWorkspaceSessionPayload,
   createWorkspaceSessionPersister,
 } from "./utils/workspaceSession";
+import { shouldResumeInitialSync } from "./utils/workspaceBoot";
 import { getActiveEditorFileDropHandler } from "./utils/fileDropBus";
 import { clearImageAssetCache } from "./utils/mediaCache";
 import {
@@ -106,6 +107,9 @@ const SimpleCreateModal = lazy(() =>
 );
 const SettingsModal = lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal })),
+);
+const SyncSettingsPanel = lazy(() =>
+  import("./components/SyncSettingsPanel").then((m) => ({ default: m.SyncSettingsPanel })),
 );
 const DatabaseView = lazy(() =>
   import("./views/DatabaseView").then((m) => ({ default: m.DatabaseView })),
@@ -269,6 +273,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   const [bootstrap, setBootstrap] = useState<SpaceBootstrap | null>(null);
   const [bootObjectDetail, setBootObjectDetail] = useState<ObjectDetail | null>(null);
   const [bootFailed, setBootFailed] = useState(false);
+  const [pendingInitialSync, setPendingInitialSync] = useState(false);
   const [activeSpaceId, setActiveSpaceId] = useState<string | null>(null);
   const presentedRef = useRef(false);
 
@@ -502,6 +507,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   const applyBootPayload = useCallback(
     (payload: WorkspaceBootPayload) => {
       setSecurityStatus(payload.security);
+      setPendingInitialSync(shouldResumeInitialSync(payload));
       if (payload.security.isLocked || payload.security.recoveryMode || !payload.bootstrap) {
         clearSensitiveCaches();
         workspaceSessionPersisterRef.current.reset();
@@ -651,6 +657,10 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     [activeSpaceId, applyBootPayload, pushToast],
   );
 
+  const loadSyncedWorkspace = useCallback(() => {
+    void loadBootstrap(null);
+  }, [loadBootstrap]);
+
   // Lightweight workspace refresh without redundant security_status + initialObject queries
   const refreshBootstrap = useCallback(
     async (spaceId?: string | null) => {
@@ -690,6 +700,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   // Combine Paint Timing observation with rAF and a short fallback timer for occluded/cloaked WebViews.
   const firstFrameReady =
     bootFailed ||
+    pendingInitialSync ||
     Boolean(
       securityStatus && (securityStatus.isLocked || securityStatus.recoveryMode || bootstrap),
     );
@@ -1983,6 +1994,28 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           void loadBootstrap(null);
         }}
       />
+    );
+  }
+
+  if (!bootstrap && pendingInitialSync) {
+    return (
+      <main className="lock-screen">
+        <div className="lock-card pending-sync-card">
+          <Suspense fallback={<span>{t("common.loading")}</span>}>
+            <SyncSettingsPanel
+              autoSyncEnabled={autoSyncEnabled}
+              onToggleAutoSync={setAutoSyncEnabled}
+              onWorkspaceMutated={loadSyncedWorkspace}
+              onToast={pushToast}
+            />
+          </Suspense>
+        </div>
+        <div className="toast-container" aria-live="polite">
+          {toasts.map((toast) => (
+            <div key={toast.id} className={`toast ${toast.kind}`}>{toast.message}</div>
+          ))}
+        </div>
+      </main>
     );
   }
 

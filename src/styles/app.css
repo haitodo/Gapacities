@@ -4033,6 +4033,12 @@ li.ProseMirror-selectednode:after {
   padding: 32px;
   text-align: center;
 }
+.pending-sync-card {
+  width: 640px;
+  max-height: 90vh;
+  overflow: auto;
+  text-align: start;
+}
 
 /* ==================== TOASTS & FORMS ==================== */
 .toast-container {

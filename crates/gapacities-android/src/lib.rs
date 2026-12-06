@@ -651,6 +651,7 @@ pub fn dispatch_rpc_on_runtime(
                     security,
                     bootstrap: None,
                     initial_object: None,
+                    pending_initial_sync: false,
                 })?);
             }
             let dek = rt.crypto.dek().copied();
@@ -664,6 +665,7 @@ pub fn dispatch_rpc_on_runtime(
                 security,
                 bootstrap: Some(bootstrap),
                 initial_object,
+                pending_initial_sync: false,
             })?)
         }
         "createSpace" => {

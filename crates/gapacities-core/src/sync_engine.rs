@@ -62,6 +62,7 @@ const KV_UPLOADED_BLOBS: &str = "sync.uploaded_blobs";
 const KV_OBJECT_BLOCK_WATERMARKS: &str = "sync.object_block_watermarks";
 const KV_PENDING_INVITE: &str = "sync.pending_invite";
 const KV_PENDING_JOIN: &str = "sync.pending_join";
+const KV_JOIN_REPLAY_STARTED: &str = "sync.join_replay_started";
 const KV_BOOTSTRAP_TOKEN: &str = "sync.bootstrap_token";
 
 /// Global per-process single-flight lock ensuring background auto-sync and manual sync serialize
@@ -1477,6 +1478,12 @@ pub struct SignedHead {
     pub signature_b64: String,
 }
 
+impl SignedHead {
+    fn matches_verified_parent(&self, (seq, hash): &(u64, String)) -> bool {
+        self.head_seq == *seq && self.head_commit_hash_hex == *hash
+    }
+}
+
 // ---------- Pairing & Recovery Models ----------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1566,6 +1573,18 @@ pub struct SyncCycleReport {
     pub rescued_objects: usize,
     pub conflict_backups_created: usize,
     pub head_seq: u64,
+}
+
+impl SyncCycleReport {
+    fn include_pull(&mut self, pulled: Self) {
+        self.pulled_commits += pulled.pulled_commits;
+        self.applied_normal_ops += pulled.applied_normal_ops;
+        self.applied_confidential_ops += pulled.applied_confidential_ops;
+        self.deferred_confidential_packs += pulled.deferred_confidential_packs;
+        self.rescued_objects += pulled.rescued_objects;
+        self.conflict_backups_created += pulled.conflict_backups_created;
+        self.head_seq = self.head_seq.max(pulled.head_seq);
+    }
 }
 
 // ---------- Granular E2EE Sync Operations (Inside PADME-Padded Packs) ----------
@@ -2234,6 +2253,7 @@ pub fn init_vault_sync_genesis(
     worker_endpoint: &str,
 ) -> AppResult<[Zeroizing<String>; 3]> {
     rt.crypto.require_unlocked()?;
+    require_no_join_replay(&rt.db()?.conn)?;
     let vmk = rt.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
     let subkeys = rt.current_subkeys()?;
     let device_id = rt.envelope.device_id.clone();
@@ -2422,6 +2442,7 @@ pub fn init_vault_sync_genesis(
         upsert_member_row(&tx, &member, &now)?;
         store_local_epoch_kek(&tx, &vmk, &sync_vault_id_hex, 1, 0, &normal_kek_1)?;
         store_local_epoch_kek(&tx, &vmk, &sync_vault_id_hex, 1, 1, &conf_kek_1)?;
+        clear_pending_join(&tx)?;
         // Seed initial full vault snapshot into sync_change_log so existing pre-genesis spaces/objects push on first sync!
         enqueue_all_existing_entities_for_initial_sync(&tx)?;
         tx.commit()?;
@@ -2952,6 +2973,7 @@ pub fn prepare_joining_device(
     let now = now_iso();
     {
         let db = rt.db_mut()?;
+        require_no_join_replay(&db.conn)?;
         db.conn.execute(
             "INSERT OR REPLACE INTO sync_vault_state (
                 id, sync_vault_id_hex, root_trust_pubkey_b64, local_device_id, writer_ord,
@@ -3064,10 +3086,8 @@ pub fn prepare_and_submit_joining_device(
 pub fn cancel_pending_pairing_join(rt: &mut VaultRuntime) -> AppResult<()> {
     let db = rt.db_mut()?;
     let tx = db.conn.transaction()?;
-    tx.execute(
-        "DELETE FROM app_settings WHERE key = ?1",
-        params![KV_PENDING_JOIN],
-    )?;
+    require_no_join_replay(&tx)?;
+    clear_pending_join(&tx)?;
     tx.execute(
         "DELETE FROM sync_vault_state WHERE id = 1 AND writer_ord = 0 AND last_verified_head_seq = 0",
         [],
@@ -3126,13 +3146,13 @@ pub fn approve_pairing_join(
         // First pull latest remote commits so our local member list & head_seq are up-to-date!
         let _ = pull_and_apply_remote(rt, transport, BlobSyncPolicy::LazyOverBytes(u64::MAX), None)?;
 
-        let (local_keys, cur_epoch, rec_epoch, min_ckpt, local_last_seq, mut all_members, epoch_keks) = {
+        let (local_keys, cur_epoch, rec_epoch, min_ckpt, local_head, mut all_members, epoch_keks) = {
             let db = rt.db()?;
             let local_keys = load_local_device_keys(&db.conn, &vmk)?;
-            let (cur_epoch, rec_epoch, min_ckpt, local_last_seq): (u64, u64, u64, u64) = db
+            let (cur_epoch, rec_epoch, min_ckpt): (u64, u64, u64) = db
                 .conn
                 .prepare_cached(
-                    "SELECT current_key_epoch, recovery_epoch, min_checkpoint_seq, last_verified_head_seq
+                    "SELECT current_key_epoch, recovery_epoch, min_checkpoint_seq
                      FROM sync_vault_state WHERE id = 1",
                 )?
                 .query_row([], |r| {
@@ -3140,7 +3160,6 @@ pub fn approve_pairing_join(
                         r.get::<_, i64>(0)? as u64,
                         r.get::<_, i64>(1)? as u64,
                         r.get::<_, i64>(2)? as u64,
-                        r.get::<_, i64>(3)? as u64,
                     ))
                 })?;
             let all_members = load_all_members(&db.conn)?;
@@ -3157,7 +3176,7 @@ pub fn approve_pairing_join(
                 cur_epoch,
                 rec_epoch,
                 min_ckpt,
-                local_last_seq,
+                read_verified_head(&db.conn)?,
                 all_members,
                 keks,
             )
@@ -3173,6 +3192,11 @@ pub fn approve_pairing_join(
             .ok_or_else(|| AppError::Integrity("Missing remote head".into()))?;
         let prev_head: SignedHead = serde_json::from_slice(&head_bytes)?;
 
+        // Pull and verify any parent that changed between the pull and this head read.
+        if !prev_head.matches_verified_parent(&local_head) {
+            continue;
+        }
+
         // Idempotent success if this exact joining device & keypair is already active on remote head!
         if prev_head.active_members.iter().any(|m| {
             m.device_id == req.device_id
@@ -3180,20 +3204,7 @@ pub fn approve_pairing_join(
                 && m.sign_pubkey_b64 == req.sign_pubkey_b64
                 && m.kem_pubkey_b64 == req.kem_pubkey_b64
         }) {
-            if prev_head.head_seq > local_last_seq {
-                let _ = pull_and_apply_remote(
-                    rt,
-                    transport,
-                    BlobSyncPolicy::LazyOverBytes(u64::MAX),
-                    None,
-                )?;
-            }
             return Ok(prev_head.head_seq);
-        }
-
-        // If another commit landed right between pull and get_head, pull it before signing `member_add`.
-        if prev_head.head_seq > local_last_seq && attempt < 3 {
-            continue;
         }
 
         let next_ord = all_members.iter().map(|m| m.writer_ord).max().unwrap_or(0) + 1;
@@ -3383,15 +3394,17 @@ pub fn complete_joining_device(
     pairing_psk: &LockedKey,
     blob_policy: BlobSyncPolicy,
 ) -> AppResult<SyncCycleReport> {
-    // Pre-verify remote authorization BEFORE wiping local seeded spaces so tapping too early never leaves 0 spaces!
-    {
+    // Confirm that this exact pairing identity was approved before clearing the seeded data.
+    let approved_head_seq = {
         let vmk = rt.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
         let lk = load_local_device_keys(&rt.db()?.conn, &vmk)?;
+        let kem_pubkey_b64 = lk.kem_kp.public_key_b64();
         let signer = WorkerAuthSigner {
             sync_vault_id_hex: lk.sync_vault_id_hex,
             device_id: lk.device_id.clone(),
             sign_kp: lk.sign_kp,
         };
+        let sign_pubkey_b64 = signer.sign_kp.public_key_b64();
         let (head_bytes, _) = transport
             .get_head(Some(&signer))
             .map_err(|_| {
@@ -3404,44 +3417,85 @@ pub fn complete_joining_device(
         if !head
             .active_members
             .iter()
-            .any(|m| m.device_id == lk.device_id && m.status == "active")
+            .any(|m| {
+                m.device_id == lk.device_id
+                    && m.status == "active"
+                    && m.sign_pubkey_b64 == sign_pubkey_b64
+                    && m.kem_pubkey_b64 == kem_pubkey_b64
+            })
         {
             return Err(AppError::Validation(
                 "管理端末での承認がまだ反映されていません。承認後に再試行してください。".into(),
             ));
         }
-    }
+        head.head_seq
+    };
 
-    // Purge default seeded space on a fresh joining vault before replaying the synced vault history!
+    // Clear the placeholder data once. Keep the pairing PSK until every verified commit is applied.
     {
         let db = rt.db_mut()?;
-        let tx = db.conn.transaction()?;
-        tx.execute_batch(
-            "DELETE FROM objects;
-             DELETE FROM object_templates;
-             DELETE FROM saved_queries;
-             DELETE FROM collections;
-             DELETE FROM tags;
-             DELETE FROM object_types;
-             DELETE FROM file_assets;
-             DELETE FROM blobs;
-             DELETE FROM spaces;
-             DELETE FROM sync_change_log;
-             DELETE FROM sync_outbox;",
-        )?;
-        tx.execute(
-            "DELETE FROM app_settings WHERE key IN (?1, ?2, ?3, ?4, ?5)",
-            params![
-                KV_LAST_HARVESTED_SEQ,
-                KV_SYNCED_NORMAL_OBJECTS,
-                KV_UPLOADED_BLOBS,
-                KV_OBJECT_BLOCK_WATERMARKS,
-                KV_PENDING_JOIN
-            ],
-        )?;
-        tx.commit()?;
+        let (last_seq, _) = read_verified_head(&db.conn)?;
+        if last_seq == 0 && !join_replay_started(&db.conn)? {
+            let tx = db.conn.transaction()?;
+            tx.execute_batch(
+                "DELETE FROM objects;
+                 DELETE FROM object_templates;
+                 DELETE FROM saved_queries;
+                 DELETE FROM collections;
+                 DELETE FROM tags;
+                 DELETE FROM object_types;
+                 DELETE FROM file_assets;
+                 DELETE FROM blobs;
+                 DELETE FROM spaces;
+                 DELETE FROM sync_change_log;
+                 DELETE FROM sync_outbox;",
+            )?;
+            tx.execute(
+                "DELETE FROM app_settings WHERE key IN (?1, ?2, ?3, ?4)",
+                params![
+                    KV_LAST_HARVESTED_SEQ,
+                    KV_SYNCED_NORMAL_OBJECTS,
+                    KV_UPLOADED_BLOBS,
+                    KV_OBJECT_BLOCK_WATERMARKS
+                ],
+            )?;
+            write_kv_str(&tx, KV_JOIN_REPLAY_STARTED, "1")?;
+            tx.commit()?;
+        }
     }
-    pull_and_apply_remote(rt, transport, blob_policy, Some(pairing_psk.as_bytes()))
+    let report = pull_and_apply_remote(rt, transport, blob_policy, Some(pairing_psk.as_bytes()))?;
+    if report.head_seq < approved_head_seq {
+        return Err(AppError::Network(
+            "The approved vault head could not be downloaded".into(),
+        ));
+    }
+    clear_pending_join(&rt.db()?.conn)?;
+    Ok(report)
+}
+
+fn join_replay_started(conn: &Connection) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM app_settings WHERE key = ?1)",
+        params![KV_JOIN_REPLAY_STARTED],
+        |row| row.get(0),
+    )?)
+}
+
+fn require_no_join_replay(conn: &Connection) -> AppResult<()> {
+    if join_replay_started(conn)? {
+        return Err(AppError::Validation(
+            "初回同期を再試行して、保留中のペアリングを完了してください。".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn clear_pending_join(conn: &Connection) -> AppResult<()> {
+    conn.execute(
+        "DELETE FROM app_settings WHERE key IN (?1, ?2)",
+        params![KV_PENDING_JOIN, KV_JOIN_REPLAY_STARTED],
+    )?;
+    Ok(())
 }
 
 /// Complete pending join using VMK-stored `(pairing_psk, worker_endpoint)` when explicit parameters are omitted.
@@ -3503,22 +3557,16 @@ pub fn revoke_member_and_rotate_epoch(
     for attempt in 0..4u32 {
         let _ = pull_and_apply_remote(rt, transport, BlobSyncPolicy::LazyOverBytes(u64::MAX), None)?;
 
-        let (local_keys, cur_epoch, rec_epoch, rec_kem_b64, min_ckpt, local_last_seq, mut all_members) = {
+        let (local_keys, cur_epoch, rec_epoch, rec_kem_b64, min_ckpt, local_head, mut all_members) = {
             let db = rt.db()?;
             let local_keys = load_local_device_keys(&db.conn, &vmk)?;
             if target_device_id == local_keys.device_id {
                 return Err(AppError::Validation("自端末自身を失効させることはできません。".into()));
             }
-            let (cur_epoch, rec_epoch, rec_kem_b64, min_ckpt, local_last_seq): (
-                u64,
-                u64,
-                String,
-                u64,
-                u64,
-            ) = db
+            let (cur_epoch, rec_epoch, rec_kem_b64, min_ckpt): (u64, u64, String, u64) = db
                 .conn
                 .prepare_cached(
-                    "SELECT current_key_epoch, recovery_epoch, recovery_kem_pubkey_b64, min_checkpoint_seq, last_verified_head_seq
+                    "SELECT current_key_epoch, recovery_epoch, recovery_kem_pubkey_b64, min_checkpoint_seq
                      FROM sync_vault_state WHERE id = 1",
                 )?
                 .query_row([], |r| {
@@ -3527,7 +3575,6 @@ pub fn revoke_member_and_rotate_epoch(
                         r.get::<_, i64>(1)? as u64,
                         r.get(2)?,
                         r.get::<_, i64>(3)? as u64,
-                        r.get::<_, i64>(4)? as u64,
                     ))
                 })?;
             let all_members = load_all_members(&db.conn)?;
@@ -3537,7 +3584,7 @@ pub fn revoke_member_and_rotate_epoch(
                 rec_epoch,
                 rec_kem_b64,
                 min_ckpt,
-                local_last_seq,
+                read_verified_head(&db.conn)?,
                 all_members,
             )
         };
@@ -3552,7 +3599,7 @@ pub fn revoke_member_and_rotate_epoch(
             .ok_or_else(|| AppError::Integrity("Missing remote head".into()))?;
         let prev_head: SignedHead = serde_json::from_slice(&head_bytes)?;
 
-        if prev_head.head_seq > local_last_seq && attempt < 3 {
+        if !prev_head.matches_verified_parent(&local_head) {
             continue;
         }
 
@@ -3869,8 +3916,9 @@ pub fn recover_vault_from_shamir_shares(
              DELETE FROM spaces;
              DELETE FROM sync_change_log;
              DELETE FROM sync_outbox;
-             DELETE FROM app_settings WHERE key IN ('sync.last_harvested_seq', 'sync.synced_normal_objects', 'sync.uploaded_blobs', 'sync.object_block_watermarks', 'sync.pending_join');",
+             DELETE FROM app_settings WHERE key IN ('sync.last_harvested_seq', 'sync.synced_normal_objects', 'sync.uploaded_blobs', 'sync.object_block_watermarks');",
         )?;
+        clear_pending_join(&tx)?;
         let w_sign = wrap_local_secret(
             &vmk,
             &format!("gapacities.v3.dev_sign:{sync_vault_id_hex}:{device_id}"),
@@ -4136,6 +4184,7 @@ pub fn sync_now(
 ) -> AppResult<SyncCycleReport> {
     rt.crypto.require_unlocked()?;
     ensure_not_quarantined(rt)?;
+    require_no_join_replay(&rt.db()?.conn)?;
 
     // 1. Harvest local `sync_change_log` mutations into `sync_outbox` BEFORE pulling so concurrent
     //    local edits are visible to conflict detection & Causal-Frontier Editing-Peer Rescue!
@@ -4151,15 +4200,10 @@ pub fn sync_now(
 
     // 4. Push local `sync_outbox` (including any `RescueRestoreObject` ops generated during step 2!)
     //    with automatic 412 CAS retry!
-    if let Some((pushed_seq, extra_pulled)) = push_pending_outbox(rt, transport, blob_policy)? {
-        report.pushed_commit_seq = Some(pushed_seq);
-        report.pulled_commits += extra_pulled.pulled_commits;
-        report.applied_normal_ops += extra_pulled.applied_normal_ops;
-        report.applied_confidential_ops += extra_pulled.applied_confidential_ops;
-        report.rescued_objects += extra_pulled.rescued_objects;
-        report.conflict_backups_created += extra_pulled.conflict_backups_created;
-        report.head_seq = pushed_seq;
-    }
+    let (pushed_seq, extra_pulled) = push_pending_outbox(rt, transport, blob_policy)?;
+    report.include_pull(extra_pulled);
+    report.pushed_commit_seq = pushed_seq;
+    report.head_seq = report.head_seq.max(pushed_seq.unwrap_or(0));
 
     Ok(report)
 }
@@ -4178,6 +4222,12 @@ fn ensure_not_quarantined(rt: &mut VaultRuntime) -> AppResult<()> {
         )));
     }
     Ok(())
+}
+
+fn read_verified_head(conn: &Connection) -> AppResult<(u64, String)> {
+    Ok(conn
+        .prepare_cached("SELECT last_verified_head_seq, last_verified_head_hash FROM sync_vault_state WHERE id = 1")?
+        .query_row([], |row| Ok((row.get::<_, i64>(0)? as u64, row.get(1)?)))?)
 }
 
 fn quarantine_sync_vault(conn: &Connection, reason: &str) -> AppResult<()> {
@@ -5593,7 +5643,7 @@ fn push_pending_outbox(
     rt: &mut VaultRuntime,
     transport: &dyn SyncTransport,
     blob_policy: BlobSyncPolicy,
-) -> AppResult<Option<(u64, SyncCycleReport)>> {
+) -> AppResult<(Option<u64>, SyncCycleReport)> {
     let mut cumulative_pull = SyncCycleReport::default();
     let mut last_pushed_seq: Option<u64> = None;
 
@@ -5605,7 +5655,7 @@ fn push_pending_outbox(
             let vmk = rt.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
             let vault_dir = rt.vault_dir.clone();
 
-            let (local_keys, cur_epoch, rec_epoch, min_ckpt, mut uploaded_blobs, pending_rows) = {
+            let (local_keys, cur_epoch, rec_epoch, min_ckpt, local_head, mut uploaded_blobs, pending_rows) = {
                 let db = rt.db()?;
                 let lk = load_local_device_keys(&db.conn, &vmk)?;
                 let (ep, rep, mckpt): (u64, u64, u64) = db
@@ -5645,11 +5695,11 @@ fn push_pending_outbox(
                         ))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
-                (lk, ep, rep, mckpt, uploaded, rows)
+                (lk, ep, rep, mckpt, read_verified_head(&db.conn)?, uploaded, rows)
             };
 
             if pending_rows.is_empty() {
-                return Ok(last_pushed_seq.map(|seq| (seq, cumulative_pull)));
+                return Ok((last_pushed_seq, cumulative_pull));
             }
 
             let signer = WorkerAuthSigner {
@@ -5682,6 +5732,12 @@ fn push_pending_outbox(
                 .get_head(Some(&signer))?
                 .ok_or_else(|| AppError::Integrity("Missing remote head before push".into()))?;
             let prev_head: SignedHead = serde_json::from_slice(&head_bytes)?;
+
+            // A successful CAS on an unseen parent would skip applying that parent's changes.
+            if !prev_head.matches_verified_parent(&local_head) {
+                cumulative_pull.include_pull(pull_and_apply_remote(rt, transport, blob_policy, None)?);
+                continue;
+            }
 
             // Check that local device is still an active member (reject pushing if revoked!)
             if !prev_head
@@ -5733,7 +5789,7 @@ fn push_pending_outbox(
             }
 
             if included_op_seqs.is_empty() {
-                return Ok(last_pushed_seq.map(|seq| (seq, cumulative_pull)));
+                return Ok((last_pushed_seq, cumulative_pull));
             }
 
             let mut pack_refs = Vec::new();
@@ -5848,12 +5904,7 @@ fn push_pending_outbox(
             ) {
                 Ok(()) => {}
                 Err(AppError::Conflict(_)) => {
-                    let pulled = pull_and_apply_remote(rt, transport, blob_policy, None)?;
-                    cumulative_pull.pulled_commits += pulled.pulled_commits;
-                    cumulative_pull.applied_normal_ops += pulled.applied_normal_ops;
-                    cumulative_pull.applied_confidential_ops += pulled.applied_confidential_ops;
-                    cumulative_pull.rescued_objects += pulled.rescued_objects;
-                    cumulative_pull.conflict_backups_created += pulled.conflict_backups_created;
+                    cumulative_pull.include_pull(pull_and_apply_remote(rt, transport, blob_policy, None)?);
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -5895,12 +5946,7 @@ fn push_pending_outbox(
                     break;
                 }
                 Ok(CasOutcome::PreconditionFailed { .. }) => {
-                    let pulled = pull_and_apply_remote(rt, transport, blob_policy, None)?;
-                    cumulative_pull.pulled_commits += pulled.pulled_commits;
-                    cumulative_pull.applied_normal_ops += pulled.applied_normal_ops;
-                    cumulative_pull.applied_confidential_ops += pulled.applied_confidential_ops;
-                    cumulative_pull.rescued_objects += pulled.rescued_objects;
-                    cumulative_pull.conflict_backups_created += pulled.conflict_backups_created;
+                    cumulative_pull.include_pull(pull_and_apply_remote(rt, transport, blob_policy, None)?);
                     continue;
                 }
                 Err(AppError::Network(msg)) => {
@@ -6226,16 +6272,7 @@ pub fn pull_and_apply_remote(
 
         if let Some(ref updated_members) = commit.members {
             known_members.clear();
-            let db = rt.db_mut()?;
-            let now = now_iso();
             for m in updated_members {
-                upsert_member_row(&db.conn, m, &now)?;
-                if m.device_id == local_keys.device_id && m.kem_pubkey_b64 == local_kem_pubkey_b64 {
-                    db.conn.execute(
-                        "UPDATE sync_vault_state SET writer_ord = ?1 WHERE id = 1",
-                        params![m.writer_ord as i64],
-                    )?;
-                }
                 known_members.insert(m.device_id.clone(), m.clone());
             }
         }
@@ -6525,17 +6562,31 @@ pub fn pull_and_apply_remote(
             }
 
             let db = rt.db_mut()?;
+            if let Some(ref members) = commit.members {
+                let now = now_iso();
+                for member in members {
+                    upsert_member_row(&db.conn, member, &now)?;
+                    if member.device_id == local_keys.device_id
+                        && member.kem_pubkey_b64 == local_kem_pubkey_b64
+                    {
+                        db.conn.execute(
+                            "UPDATE sync_vault_state SET writer_ord = ?1 WHERE id = 1",
+                            params![member.writer_ord as i64],
+                        )?;
+                    }
+                }
+            }
             db.conn.execute(
                 "UPDATE sync_vault_state
                  SET current_key_epoch = MAX(current_key_epoch, ?1),
-                     recovery_epoch = ?2,
+                     recovery_epoch = MAX(recovery_epoch, ?2),
                      last_verified_head_seq = ?3,
                      last_verified_head_hash = ?4,
                      updated_at = ?5
                  WHERE id = 1",
                 params![
                     commit.key_epoch as i64,
-                    cur_rec_epoch as i64,
+                    commit.recovery_epoch as i64,
                     seq as i64,
                     &commit_hash_hex,
                     now_iso(),
@@ -8497,6 +8548,7 @@ fn pull_remote_shared_unlocked(
         let rt = guard.as_mut().ok_or(AppError::VaultLocked)?;
         rt.crypto.require_unlocked()?;
         ensure_not_quarantined(rt)?;
+        require_no_join_replay(&rt.db()?.conn)?;
         harvest_local_changes_to_outbox(rt)?;
 
         let vmk = rt.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
@@ -8504,12 +8556,7 @@ fn pull_remote_shared_unlocked(
         let is_conf_locked = rt.crypto.is_confidential_locked();
         let db = rt.db()?;
         let lk = load_local_device_keys(&db.conn, &vmk)?;
-        let (lseq, lhash): (u64, String) = db
-            .conn
-            .prepare_cached(
-                "SELECT last_verified_head_seq, last_verified_head_hash FROM sync_vault_state WHERE id = 1",
-            )?
-            .query_row([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))?;
+        let (lseq, lhash) = read_verified_head(&db.conn)?;
 
         let mut keks: HashMap<(u64, u8), LockedKey> = HashMap::new();
         {
@@ -8885,6 +8932,7 @@ pub fn sync_now_shared(
                             cur_epoch,
                             rec_epoch,
                             min_ckpt,
+                            read_verified_head(&db.conn)?,
                             conf_locked,
                             norm_kek,
                             conf_kek_opt,
@@ -8903,6 +8951,7 @@ pub fn sync_now_shared(
                 cur_epoch,
                 rec_epoch,
                 min_ckpt,
+                local_head,
                 conf_locked,
                 norm_kek,
                 conf_kek_opt,
@@ -8947,6 +8996,11 @@ pub fn sync_now_shared(
                 .get_head(Some(&signer))?
                 .ok_or_else(|| AppError::Integrity("Missing remote head before push".into()))?;
             let prev_head: SignedHead = serde_json::from_slice(&head_bytes)?;
+
+            if !prev_head.matches_verified_parent(&local_head) {
+                report.include_pull(pull_remote_shared_unlocked(shared_rt, transport, blob_policy)?);
+                continue;
+            }
 
             if !prev_head
                 .active_members
@@ -9066,12 +9120,7 @@ pub fn sync_now_shared(
             ) {
                 Ok(()) => {}
                 Err(AppError::Conflict(_)) => {
-                    let pulled = pull_remote_shared_unlocked(shared_rt, transport, blob_policy)?;
-                    report.pulled_commits += pulled.pulled_commits;
-                    report.applied_normal_ops += pulled.applied_normal_ops;
-                    report.applied_confidential_ops += pulled.applied_confidential_ops;
-                    report.rescued_objects += pulled.rescued_objects;
-                    report.conflict_backups_created += pulled.conflict_backups_created;
+                    report.include_pull(pull_remote_shared_unlocked(shared_rt, transport, blob_policy)?);
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -9084,12 +9133,7 @@ pub fn sync_now_shared(
             ) {
                 Ok(CasOutcome::Updated { .. }) => true,
                 Ok(CasOutcome::PreconditionFailed { .. }) => {
-                    let pulled = pull_remote_shared_unlocked(shared_rt, transport, blob_policy)?;
-                    report.pulled_commits += pulled.pulled_commits;
-                    report.applied_normal_ops += pulled.applied_normal_ops;
-                    report.applied_confidential_ops += pulled.applied_confidential_ops;
-                    report.rescued_objects += pulled.rescued_objects;
-                    report.conflict_backups_created += pulled.conflict_backups_created;
+                    report.include_pull(pull_remote_shared_unlocked(shared_rt, transport, blob_policy)?);
                     continue;
                 }
                 Err(AppError::Network(msg)) => {
@@ -9219,16 +9263,15 @@ pub fn get_sync_status(rt: &mut VaultRuntime) -> AppResult<SyncStatusSummary> {
         });
     };
 
-    // Note: when `prepare_joining_device` has written pending keys (`writer_ord == 0 && hseq == 0`),
-    // the device has NOT completed initial join yet (`initialized = false`)!
-    if writer_ord == 0 && hseq == 0 {
+    // The first replay can update the writer order and advance the head before a later commit fails.
+    if (writer_ord == 0 && hseq == 0) || join_replay_started(&db.conn)? {
         return Ok(SyncStatusSummary {
             initialized: false,
             sync_vault_id_hex: Some(vid),
             local_device_id,
-            current_key_epoch: 0,
+            current_key_epoch: kep,
             recovery_epoch: rep,
-            last_verified_head_seq: 0,
+            last_verified_head_seq: hseq,
             pending_outbox_ops: 0,
             pending_confidential_inbox_packs: 0,
             remote_only_blob_count: 0,
@@ -10194,6 +10237,317 @@ mod tests {
             assert_eq!(det.blocks.len(), 560);
             assert_eq!(det.blocks[42].content, "Line #42 UPDATED DELTA ONLY");
         }
+    }
+
+    #[test]
+    fn publishing_after_a_peer_commit_applies_the_peer_changes_first() {
+        for shared in [false, true] {
+            let r2 = InMemoryR2Transport::new();
+            let (_win_dir, mut win) = open_test_vault("windows_peer_race");
+            let (_android_dir, mut android) = open_test_vault("android_peer_race");
+            init_vault_sync_genesis(
+                &mut win,
+                r2.as_ref(),
+                "Windows",
+                "windows",
+                "https://sync.example.com",
+            )
+            .unwrap();
+            sync_now(&mut win, r2.as_ref(), BlobSyncPolicy::EagerAll).unwrap();
+
+            let (invite, owner_psk) = create_pairing_invite(&mut win).unwrap();
+            let (join, join_psk) =
+                prepare_joining_device(&mut android, &invite, "Android", "android").unwrap();
+            approve_pairing_join(&mut win, r2.as_ref(), &join, &owner_psk).unwrap();
+            complete_joining_device(
+                &mut android,
+                r2.as_ref(),
+                &join_psk,
+                BlobSyncPolicy::EagerAll,
+            )
+            .unwrap();
+
+            let windows_note = create_sync_test_page(&mut win, "Windows draft");
+            let android_note = create_sync_test_page(&mut android, "Android draft");
+            let mut first_head_read = true;
+            let transport = PeerCommitBeforeHeadRead {
+                remote: r2.as_ref(),
+                before_head: Mutex::new(Box::new(|| {
+                    if std::mem::take(&mut first_head_read) {
+                        // A different device can publish while the local device is between pull and push.
+                        sync_now(&mut android, r2.as_ref(), BlobSyncPolicy::EagerAll).unwrap();
+                    }
+                })),
+            };
+
+            let report = if shared {
+                let shared_vault = Mutex::new(Some(win));
+                let report =
+                    sync_now_shared(&shared_vault, &transport, BlobSyncPolicy::EagerAll).unwrap();
+                win = shared_vault.into_inner().unwrap().unwrap();
+                report
+            } else {
+                sync_now(&mut win, &transport, BlobSyncPolicy::EagerAll).unwrap()
+            };
+            assert_eq!(report.pulled_commits, 1);
+            assert_eq!(report.pushed_commit_seq, Some(report.head_seq));
+            assert_eq!(
+                win.db()
+                    .unwrap()
+                    .get_object_detail(&android_note, None)
+                    .unwrap()
+                    .object
+                    .title,
+                "Android draft"
+            );
+
+            drop(transport);
+            sync_now(&mut android, r2.as_ref(), BlobSyncPolicy::EagerAll).unwrap();
+            assert_eq!(
+                android
+                    .db()
+                    .unwrap()
+                    .get_object_detail(&windows_note, None)
+                    .unwrap()
+                    .object
+                    .title,
+                "Windows draft"
+            );
+        }
+    }
+
+    struct PeerCommitBeforeHeadRead<'a> {
+        remote: &'a InMemoryR2Transport,
+        before_head: Mutex<Box<dyn FnMut() + Send + 'a>>,
+    }
+
+    impl SyncTransport for PeerCommitBeforeHeadRead<'_> {
+        fn put_immutable(
+            &self,
+            key: &str,
+            body: &[u8],
+            signer: Option<&WorkerAuthSigner>,
+        ) -> AppResult<()> {
+            self.remote.put_immutable(key, body, signer)
+        }
+
+        fn get_range(
+            &self,
+            key: &str,
+            range: Option<(u64, u64)>,
+            signer: Option<&WorkerAuthSigner>,
+        ) -> AppResult<Option<Vec<u8>>> {
+            self.remote.get_range(key, range, signer)
+        }
+
+        fn get_head(
+            &self,
+            signer: Option<&WorkerAuthSigner>,
+        ) -> AppResult<Option<(Vec<u8>, String)>> {
+            self.before_head.lock().unwrap()();
+            self.remote.get_head(signer)
+        }
+
+        fn cas_head(
+            &self,
+            expected_etag: Option<&str>,
+            new_head: &[u8],
+            signer: Option<&WorkerAuthSigner>,
+        ) -> AppResult<CasOutcome> {
+            self.remote.cas_head(expected_etag, new_head, signer)
+        }
+
+        fn fetch_delta_bundle(
+            &self,
+            since_hash: &str,
+            signer: Option<&WorkerAuthSigner>,
+        ) -> AppResult<Option<DeltaBundlePayload>> {
+            self.remote.fetch_delta_bundle(since_hash, signer)
+        }
+    }
+
+    fn create_sync_test_page(rt: &mut VaultRuntime, title: &str) -> String {
+        let boot = rt.db().unwrap().get_bootstrap(None, None).unwrap();
+        let type_id = boot
+            .object_types
+            .into_iter()
+            .find(|ty| ty.slug == "page")
+            .unwrap()
+            .id;
+        rt.db_mut()
+            .unwrap()
+            .create_object(
+                CreateObjectInput {
+                    space_id: boot.active_space.id,
+                    type_id,
+                    title: title.into(),
+                    subtitle: None,
+                    icon: None,
+                    cover_color: None,
+                    cover_media_id: None,
+                    daily_date: None,
+                    properties: None,
+                    initial_blocks: None,
+                    tag_ids: None,
+                    collection_ids: None,
+                },
+                None,
+            )
+            .unwrap()
+            .object
+            .id
+    }
+
+    #[test]
+    fn interrupted_initial_pairing_resumes_from_applied_commits() {
+        let r2 = InMemoryR2Transport::new();
+        let (_win_dir, mut win) = open_test_vault("windows_pairing_retry");
+        let (_peer_dir, mut peer) = open_test_vault("peer_pairing_retry");
+        let (_android_dir, mut android) = open_test_vault("android_pairing_retry");
+        init_vault_sync_genesis(
+            &mut win,
+            r2.as_ref(),
+            "Windows",
+            "windows",
+            "https://sync.example.com",
+        )
+        .unwrap();
+
+        let first_page = create_sync_test_page(&mut win, "First synced note");
+        sync_now(&mut win, r2.as_ref(), BlobSyncPolicy::EagerAll).unwrap();
+        let (peer_invite, win_psk) = create_pairing_invite(&mut win).unwrap();
+        let (peer_join, peer_psk) =
+            prepare_joining_device(&mut peer, &peer_invite, "Peer", "android").unwrap();
+        let peer_approved_seq =
+            approve_pairing_join(&mut win, r2.as_ref(), &peer_join, &win_psk).unwrap();
+        complete_joining_device(&mut peer, r2.as_ref(), &peer_psk, BlobSyncPolicy::EagerAll)
+            .unwrap();
+        let second_page = create_sync_test_page(&mut peer, "Second synced note");
+        let second_commit = sync_now(&mut peer, r2.as_ref(), BlobSyncPolicy::EagerAll).unwrap();
+        let (head_bytes, _) = r2.get_head(None).unwrap().unwrap();
+        let head: SignedHead = serde_json::from_slice(&head_bytes).unwrap();
+        let commit: CommitRecord = serde_json::from_slice(
+            &r2.raw_object(&commit_r2_key(&head.head_commit_hash_hex))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(commit.seq, second_commit.head_seq);
+        let second_pack_key = pack_r2_key(&commit.packs[0].pack_id);
+        revoke_member_and_rotate_epoch(&mut win, r2.as_ref(), &peer_join.device_id).unwrap();
+
+        let invite = create_and_publish_pairing_invite(&mut win, Some(r2.as_ref())).unwrap();
+        let prepared = prepare_and_submit_joining_device(
+            &mut android,
+            Some(r2.as_ref()),
+            &invite.compact_code,
+            "Android",
+            "android",
+        )
+        .unwrap();
+        approve_pending_pairing_join(&mut win, r2.as_ref(), &prepared.request, None).unwrap();
+
+        // The first data commit applies, then the later pack becomes temporarily unavailable.
+        let second_pack = r2.objects.lock().unwrap().remove(&second_pack_key).unwrap();
+        assert!(
+            complete_pending_joining_device(
+                &mut android,
+                Some(r2.as_ref()),
+                None,
+                None,
+                BlobSyncPolicy::EagerAll,
+            )
+            .is_err()
+        );
+        let status = get_sync_status(&mut android).unwrap();
+        assert!(!status.initialized);
+        assert!(status.has_pending_join);
+        assert_eq!(status.last_verified_head_seq, peer_approved_seq);
+        assert!(
+            android
+                .db()
+                .unwrap()
+                .get_object_detail(&first_page, None)
+                .is_ok()
+        );
+        assert!(
+            android
+                .db()
+                .unwrap()
+                .get_object_detail(&second_page, None)
+                .is_err()
+        );
+        assert!(cancel_pending_pairing_join(&mut android).is_err());
+
+        r2.overwrite_raw_object_for_tamper_test(&second_pack_key, second_pack);
+        complete_pending_joining_device(
+            &mut android,
+            Some(r2.as_ref()),
+            None,
+            None,
+            BlobSyncPolicy::EagerAll,
+        )
+        .unwrap();
+        let status = get_sync_status(&mut android).unwrap();
+        assert!(status.initialized);
+        assert!(!status.has_pending_join);
+        for id in [&first_page, &second_page] {
+            assert!(android.db().unwrap().get_object_detail(id, None).is_ok());
+        }
+    }
+
+    #[test]
+    fn approval_stops_when_a_peer_changes_the_last_retry_parent() {
+        let r2 = InMemoryR2Transport::new();
+        let (_win_dir, mut win) = open_test_vault("windows_approval_race");
+        let (_peer_dir, mut peer) = open_test_vault("peer_approval_race");
+        let (_joining_dir, mut joining) = open_test_vault("joining_approval_race");
+        init_vault_sync_genesis(
+            &mut win,
+            r2.as_ref(),
+            "Windows",
+            "windows",
+            "https://sync.example.com",
+        )
+        .unwrap();
+        sync_now(&mut win, r2.as_ref(), BlobSyncPolicy::EagerAll).unwrap();
+
+        let (invite, owner_psk) = create_pairing_invite(&mut win).unwrap();
+        let (join, join_psk) =
+            prepare_joining_device(&mut peer, &invite, "Peer", "android").unwrap();
+        approve_pairing_join(&mut win, r2.as_ref(), &join, &owner_psk).unwrap();
+        complete_joining_device(&mut peer, r2.as_ref(), &join_psk, BlobSyncPolicy::EagerAll)
+            .unwrap();
+
+        let (invite, owner_psk) = create_pairing_invite(&mut win).unwrap();
+        let (join, _) =
+            prepare_joining_device(&mut joining, &invite, "Joining", "android").unwrap();
+        let peer_page = create_sync_test_page(&mut peer, "Edit during approval");
+        let mut head_reads = 0;
+        let transport = PeerCommitBeforeHeadRead {
+            remote: r2.as_ref(),
+            before_head: Mutex::new(Box::new(|| {
+                head_reads += 1;
+                if head_reads < 4 {
+                    r2.fail_next_cas_once.store(true, Ordering::SeqCst);
+                } else {
+                    sync_now(&mut peer, r2.as_ref(), BlobSyncPolicy::EagerAll).unwrap();
+                }
+            })),
+        };
+        assert!(matches!(
+            approve_pairing_join(&mut win, &transport, &join, &owner_psk),
+            Err(AppError::Conflict(_))
+        ));
+        drop(transport);
+        assert_eq!(head_reads, 4);
+
+        approve_pairing_join(&mut win, r2.as_ref(), &join, &owner_psk).unwrap();
+        assert!(
+            win.db()
+                .unwrap()
+                .get_object_detail(&peer_page, None)
+                .is_ok()
+        );
     }
 
     #[test]

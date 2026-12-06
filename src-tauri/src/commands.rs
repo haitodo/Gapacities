@@ -340,11 +340,29 @@ pub async fn boot_workspace(
                 security,
                 bootstrap: None,
                 initial_object: None,
+                pending_initial_sync: false,
             });
         }
         let dek = rt.crypto.dek().copied();
+        let bootstrap = match rt.db()?.get_bootstrap(space_id.as_deref(), dek.as_ref()) {
+            Ok(bootstrap) => bootstrap,
+            Err(AppError::NotFound(kind))
+                if kind == "space" && rt.db()?.list_spaces()?.is_empty() =>
+            {
+                let status = crate::sync_engine::get_sync_status(rt)?;
+                if status.initialized || !status.has_pending_join {
+                    return Err(AppError::NotFound(kind));
+                }
+                return Ok(WorkspaceBootPayload {
+                    security,
+                    bootstrap: None,
+                    initial_object: None,
+                    pending_initial_sync: true,
+                });
+            }
+            Err(err) => return Err(err),
+        };
         let db = rt.db()?;
-        let bootstrap = db.get_bootstrap(space_id.as_deref(), dek.as_ref())?;
         let initial_object = bootstrap
             .pinned_objects
             .first()
@@ -353,6 +371,7 @@ pub async fn boot_workspace(
             security,
             bootstrap: Some(bootstrap),
             initial_object,
+            pending_initial_sync: false,
         })
     })
     .await
@@ -3072,21 +3091,28 @@ pub async fn init_sync_genesis(
             )?
         };
 
-        // Immediately push pre-existing spaces/objects/blobs in non-blocking mode!
-        if let Ok(transport) = crate::sync_engine::WorkerHttpTransport::new(&worker_endpoint) {
-            let _ = crate::sync_engine::sync_now_shared(
-                &shared,
-                &transport,
-                crate::sync_engine::BlobSyncPolicy::EagerAll,
-            );
-        }
+        // Genesis already succeeded, so return the recovery shares even if the first upload fails.
+        let first_sync = crate::sync_engine::WorkerHttpTransport::new(&worker_endpoint)
+            .and_then(|transport| {
+                crate::sync_engine::sync_now_shared(
+                    &shared,
+                    &transport,
+                    crate::sync_engine::BlobSyncPolicy::EagerAll,
+                )
+            });
         if let Ok(mut rp) = pool.lock() {
             rp.clear();
         }
-        let _ = app.emit(
-            "vault:sync-state",
-            serde_json::json!({ "phase": "synced", "pulledCommits": 0 }),
-        );
+        let event = match first_sync {
+            Ok(report) => serde_json::json!({
+                "phase": "synced",
+                "headSeq": report.head_seq,
+                "pulledCommits": report.pulled_commits,
+                "conflictBackupsCreated": report.conflict_backups_created,
+            }),
+            Err(error) => serde_json::json!({ "phase": "offline", "error": error.to_string() }),
+        };
+        let _ = app.emit("vault:sync-state", event);
         Ok(shares.into_iter().map(|z| (*z).clone()).collect())
     })
     .await

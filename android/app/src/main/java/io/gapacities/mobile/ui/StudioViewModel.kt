@@ -10,16 +10,24 @@ import io.gapacities.mobile.GapacitiesApp
 import io.gapacities.mobile.bridge.GapacitiesNative
 import io.gapacities.mobile.data.*
 import io.gapacities.mobile.security.SensitiveClipboardHelper
+import io.gapacities.mobile.sync.VaultSyncUpdate
 import io.gapacities.mobile.ui.theme.StudioThemeMode
 import io.gapacities.mobile.ui.theme.accentColorForStorage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
@@ -90,7 +98,6 @@ data class StudioUiState(
 
     val syncStatus: SyncStatusUi? = null,
     val lastSyncReport: SyncCycleReportUi? = null,
-    val isAutoSyncing: Boolean = false,
     val generatedShamirShares: List<String> = emptyList(),
     val latestInviteCompactCode: String? = null,
     val latestPairingInviteJson: String? = null,
@@ -127,6 +134,10 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var dailyNoteOpenJob: Job? = null
     private var searchDebounceJob: Job? = null
     private var autoSyncDebounceJob: Job? = null
+    private val quietSyncRequests = Channel<Unit>(Channel.CONFLATED)
+    private var displayedSyncUpdate: VaultSyncUpdate? = null
+    private var displayedSyncContentRevision = 0L
+    private var displayedEditorSyncContentRevision = 0L
     private var pairingPollJob: Job? = null
 
     init {
@@ -136,19 +147,28 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         viewModelScope.launch {
-            while (true) {
-                delay(30_000L)
-                val st = _uiState.value
-                if (!st.isBooting &&
-                    st.security?.isLocked == false &&
-                    st.syncStatus?.initialized == true &&
-                    st.syncStatus.quarantinedReason == null &&
-                    !st.isBusy &&
-                    !st.isAutoSyncing
-                ) {
-                    runQuietAutoSync()
+            for (request in quietSyncRequests) runQuietAutoSync()
+        }
+        viewModelScope.launch {
+            app.isForeground.collectLatest { isForeground ->
+                if (!isForeground) return@collectLatest
+                scheduleForegroundAutoSync(500L)
+                while (true) {
+                    delay(30_000L)
+                    quietSyncRequests.trySend(Unit)
                 }
             }
+        }
+        viewModelScope.launch {
+            val editorReady = _uiState.map {
+                it.security?.isLocked == false &&
+                    it.activeObject?.dailyNoteDraft == null && it.activeObject?.bodySaveDraft == null
+            }.distinctUntilChanged()
+            app.syncCoordinator.updates
+                .combine(app.isForeground) { update, isForeground -> update.takeIf { isForeground } }
+                .combine(editorReady) { update, _ -> update }
+                .filterNotNull()
+                .collect { applySyncUpdate(it) }
         }
         bootOrUnlockHardwareVault()
     }
@@ -403,14 +423,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             it.copy(security = sec, tasks = null, taskLoadFailed = false).dropObjectListReadOutsideScope()
                         }
 
-                        // If deferred confidential packs arrived while locked, apply them immediately!
-                        val syncPre = GapacitiesParsers.parseSyncStatus(
-                            GapacitiesNative.rpcObject("getSyncStatus")
-                        )
-                        if (syncPre.initialized && syncPre.pendingConfidentialInboxPacks > 0L) {
-                            runCatching { GapacitiesNative.rpcObject("syncNow") }
-                        }
-
                         loadBootstrapLocked(spaceId = _uiState.value.activeSpace?.id)
                         val active = _uiState.value.activeObject
                         active?.takeIf { it.bodySaveDraft == null }?.objectSummary?.id?.takeIf(String::isNotBlank)?.let { oid ->
@@ -424,6 +436,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                 }
+                scheduleForegroundAutoSync(0L)
                 _uiState.update { it.copy(bannerMessage = "機密セッションを生体認証で解錠しました。") }
             } catch (t: Throwable) {
                 _uiState.update { it.copy(bannerMessage = "機密セッション解錠エラー: ${t.message}") }
@@ -527,11 +540,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                 }
-                if (_uiState.value.security?.isLocked == false) {
-                    scheduleForegroundAutoSync(500L)
-                    if (_uiState.value.syncStatus?.hasPendingJoin == true) {
-                        ensurePairingRendezvousPolling()
-                    }
+            }
+            if (_uiState.value.security?.isLocked == false) {
+                scheduleForegroundAutoSync(500L)
+                if (_uiState.value.syncStatus?.hasPendingJoin == true) {
+                    ensurePairingRendezvousPolling()
                 }
             }
         }
@@ -541,7 +554,23 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val params = JSONObject().apply {
             if (!spaceId.isNullOrBlank()) put("spaceId", spaceId)
         }
-        val payload = GapacitiesNative.rpcObject("bootWorkspace", params)
+        val payload = try {
+            try {
+                GapacitiesNative.rpcObject("bootWorkspace", params)
+            } catch (error: GapacitiesNative.NativeException) {
+                if (error.code != "NOT_FOUND" || !params.has("spaceId")) throw error
+                GapacitiesNative.rpcObject("bootWorkspace")
+            }
+        } catch (error: GapacitiesNative.NativeException) {
+            if (error.code != "NOT_FOUND") throw error
+            val sync = GapacitiesParsers.parseSyncStatus(GapacitiesNative.rpcObject("getSyncStatus"))
+            if (sync.initialized || !sync.hasPendingJoin) throw error
+            // An interrupted initial sync can have cleared the starter space before receiving its replacement.
+            _uiState.update {
+                it.copy(syncStatus = sync, pendingJoinSasCode = sync.pendingJoinSas ?: it.pendingJoinSasCode)
+            }
+            return
+        }
         val sec = GapacitiesParsers.parseSecurityStatus(payload.getJSONObject("security"))
         val bootJson = payload.optJSONObject("bootstrap")
         if (sec.isLocked || bootJson == null) {
@@ -2055,72 +2084,85 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         autoSyncDebounceJob?.cancel()
         autoSyncDebounceJob = viewModelScope.launch {
             delay(delayMs)
-            runQuietAutoSync()
+            // A new edit replaces only a pending delay, never a running cycle.
+            quietSyncRequests.trySend(Unit)
         }
     }
 
     private suspend fun runQuietAutoSync() {
-        val snap = _uiState.value
-        if (snap.isBooting || snap.isBusy || snap.isAutoSyncing) return
-        if (snap.security?.isLocked != false) return
-
-        _uiState.update { it.copy(isAutoSyncing = true) }
+        if (!app.isForeground.value) return
+        val ready = _uiState.first { !it.isBooting && !it.isBusy }
+        if (ready.security?.isLocked != false) return
         try {
-            withContext(Dispatchers.IO) {
-                val canRun = app.runtimeMutex.withLock {
-                    val sec = GapacitiesNative.rpcObject("getSecurityStatus")
-                    if (sec.optBoolean("isLocked", true) || sec.optBoolean("recoveryMode", false)) {
-                        false
-                    } else {
-                        val st = GapacitiesParsers.parseSyncStatus(
-                            GapacitiesNative.rpcObject("getSyncStatus")
-                        )
-                        _uiState.update { it.copy(syncStatus = st) }
-                        st.initialized && st.quarantinedReason == null
-                    }
-                }
-                if (!canRun) return@withContext
+            app.syncCoordinator.run(automatic = true, shouldStart = { app.isForeground.value })
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // A foreground trigger, poll, or connected worker can retry.
+        }
+    }
 
-                // Non-blocking network sync (`sync_now_shared` releases Rust lock during HTTP)
-                val rep = GapacitiesParsers.parseSyncCycleReport(
-                    GapacitiesNative.rpcObject("syncNow")
-                )
-                app.runtimeMutex.withLock {
-                    val sync = GapacitiesParsers.parseSyncStatus(
-                        GapacitiesNative.rpcObject("getSyncStatus")
-                    )
-                    if (rep.pulledCommits > 0 || rep.appliedNormalOps > 0 || rep.appliedConfidentialOps > 0) {
-                        loadBootstrapLocked(_uiState.value.activeSpace?.id)
-                        val openObj = _uiState.value.activeObject
-                        if (openObj != null && openObj.dailyNoteDraft == null && openObj.bodySaveDraft == null &&
-                            saveDebounceJob?.isActive != true
-                        ) {
-                            runCatching {
-                                val fresh = GapacitiesParsers.parseObjectDetail(
-                                    GapacitiesNative.rpcObject(
-                                        "getObjectDetail",
-                                        JSONObject().put("objectId", openObj.objectSummary.id)
-                                    )
-                                )
-                                if (fresh.objectSummary.revision > openObj.objectSummary.revision) {
-                                    _uiState.update { if (it.activeObject === openObj) it.copy(activeObject = fresh) else it }
-                                }
-                            }
+    private suspend fun applySyncUpdate(update: VaultSyncUpdate) {
+        val refreshed = withContext(Dispatchers.IO) {
+            app.runtimeMutex.withLock {
+                if (!app.isForeground.value || _uiState.value.security?.isLocked != false) return@withLock false
+                try {
+                    if (displayedSyncUpdate !== update && (update.status != null || update.report != null)) {
+                        // Pairing or a vault transition may have changed status since this cycle finished.
+                        val current = GapacitiesParsers.parseSyncStatus(GapacitiesNative.rpcObject("getSyncStatus"))
+                        _uiState.update {
+                            it.copy(syncStatus = current, lastSyncReport = update.report ?: it.lastSyncReport)
                         }
+                        displayedSyncUpdate = update
                     }
-                    _uiState.update {
-                        it.copy(
-                            syncStatus = sync,
-                            lastSyncReport = rep,
-                        )
+                    val refreshWorkspace = update.contentRevision != displayedSyncContentRevision
+                    if (refreshWorkspace) {
+                        loadBootstrapLocked(_uiState.value.activeSpace?.id)
+                        displayedSyncContentRevision = update.contentRevision
                     }
+                    if (update.contentRevision != displayedEditorSyncContentRevision &&
+                        refreshActiveObjectAfterSyncLocked()
+                    ) {
+                        displayedEditorSyncContentRevision = update.contentRevision
+                    }
+                    refreshWorkspace
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    false
                 }
             }
-        } catch (_: Throwable) {
-            // Transient offline errors during background auto-sync are retried quietly
-        } finally {
-            _uiState.update { it.copy(isAutoSyncing = false) }
         }
+        if (refreshed) {
+            val state = _uiState.value
+            when (state.currentTab) {
+                MobileTab.Calendar -> loadCalendarForSelectedDate(state.selectedDate)
+                MobileTab.Trash -> loadTrashPage(more = false)
+                else -> Unit
+            }
+        }
+    }
+
+    private fun refreshActiveObjectAfterSyncLocked(): Boolean {
+        val state = _uiState.value
+        if (state.security?.isLocked != false) return false
+        val opened = state.activeObject ?: return true
+        if (opened.dailyNoteDraft != null || opened.bodySaveDraft != null) return false
+        val fresh = try {
+            GapacitiesParsers.parseObjectDetail(
+                GapacitiesNative.rpcObject("getObjectDetail", JSONObject().put("objectId", opened.objectSummary.id))
+            ).takeUnless { it.objectSummary.isDeleted }
+        } catch (error: GapacitiesNative.NativeException) {
+            if (error.code != "NOT_FOUND" && error.code != "VAULT_LOCKED") throw error
+            null
+        }
+        val refreshed = _uiState.updateAndGet {
+            if (it.activeObject !== opened || fresh == opened) it else it.copy(
+                activeObject = fresh,
+                activeObjectRevisions = if (fresh == null) emptyList() else it.activeObjectRevisions,
+            )
+        }
+        return refreshed.activeObject == fresh || refreshed.activeObject?.objectSummary?.id != opened.objectSummary.id
     }
 
     private fun ensurePairingRendezvousPolling(forceRestart: Boolean = false) {
@@ -2140,7 +2182,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
                 delay(2500L)
                 val cur = _uiState.value
-                if (cur.isBusy || cur.security?.isLocked != false) continue
+                if (!app.isForeground.value || cur.isBusy || cur.security?.isLocked != false) continue
                 val sync = cur.syncStatus
 
                 // Case A: Admin issued an invite on SecuritySync tab -> auto-poll Worker rendezvous for joining device
@@ -2276,29 +2318,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
 
     fun runSyncNow() {
         viewModelScope.launch {
+            if (_uiState.value.isBusy) return@launch
             _uiState.update { it.copy(isBusy = true) }
             try {
-                withContext(Dispatchers.IO) {
-                    // Non-blocking R2 sync outside `app.runtimeMutex`
-                    val rep = GapacitiesParsers.parseSyncCycleReport(
-                        GapacitiesNative.rpcObject("syncNow")
+                val rep = checkNotNull(app.syncCoordinator.run())
+                _uiState.update {
+                    it.copy(
+                        bannerMessage = "R2同期完了 (HEAD #${rep.headSeq} / 受信:${rep.pulledCommits} / 競合退避:${rep.conflictBackupsCreated})",
                     )
-                    app.runtimeMutex.withLock {
-                        val sync = GapacitiesParsers.parseSyncStatus(
-                            GapacitiesNative.rpcObject("getSyncStatus")
-                        )
-                        loadBootstrapLocked(_uiState.value.activeSpace?.id)
-                        _uiState.update {
-                            it.copy(
-                                syncStatus = sync,
-                                lastSyncReport = rep,
-                                bannerMessage = "R2同期完了 (HEAD #${rep.headSeq} / 受信:${rep.pulledCommits} / 競合退避:${rep.conflictBackupsCreated})",
-                            )
-                        }
-                    }
                 }
-            } catch (t: Throwable) {
-                _uiState.update { it.copy(bannerMessage = "R2同期エラー: ${t.message}") }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _uiState.update { it.copy(bannerMessage = "R2同期エラー: ${error.message}") }
             } finally {
                 _uiState.update { it.copy(isBusy = false) }
             }

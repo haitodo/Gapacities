@@ -532,6 +532,7 @@ export interface WorkspaceBootPayload {
   security: SecurityStatus;
   bootstrap: SpaceBootstrap | null;
   initialObject: ObjectDetail | null;
+  pendingInitialSync: boolean;
 }
 
 export type ProtectionMode = "dpapi" | "passphrase" | "two_factor";

@@ -555,6 +555,8 @@ pub struct WorkspaceBootPayload {
     pub security: SecurityStatus,
     pub bootstrap: Option<SpaceBootstrap>,
     pub initial_object: Option<ObjectDetail>,
+    #[serde(default)]
+    pub pending_initial_sync: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
