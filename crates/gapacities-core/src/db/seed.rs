@@ -417,7 +417,7 @@ impl Database {
                 BlockInput {
                     id: None, sort_key: None,
                     block_type: "bullet".into(),
-                    content: "Wall — Capacities 特有のメーソンリー（壁面）カード一覧".into(),
+                    content: "Wall — 高さの異なるカードを並べるメーソンリーレイアウト".into(),
                     props: json!({}),
                 },
                 BlockInput {
@@ -587,7 +587,7 @@ impl Database {
             }),
         })?;
 
-        // Starter Templates (Capacities-inspired out-of-the-box blueprints)
+        // Starter templates
         self.upsert_template(UpsertTemplateInput {
             id: None,
             space_id: space_id.clone(),

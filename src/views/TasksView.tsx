@@ -134,7 +134,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
         </div>
       </div>
 
-      {/* Capacities Clean Underline Tabs */}
+      {/* Task view tabs */}
       <div className="cap-tab-bar">
         <button className={`cap-tab ${tab === "open" ? "active" : ""}`} onClick={() => setTab("open")}>
           {t("tasks.tab.open", { count: openCount })}
@@ -152,7 +152,7 @@ export const TasksView: React.FC<TasksViewProps> = ({
 
       <div className="view-scroll">
         <div className="database-content" style={{ maxWidth: 860, margin: "0 auto" }}>
-          {/* Capacities-Style Quick Add Task Bar */}
+          {/* Quick-add task bar */}
           <form
             onSubmit={handleQuickAdd}
             style={{

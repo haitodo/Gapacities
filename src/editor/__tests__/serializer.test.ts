@@ -301,7 +301,7 @@ describe("ProseMirror WYSIWYG serializer (lossless dual AST + Markdown projectio
     );
   });
 
-  it("parses Capacities short delimiter tables (`:--`, `:-`) and unpiped GFM tables", () => {
+  it("parses GFM tables with short delimiters (`:--`, `:-`) or without pipes", () => {
     const shortMd = [
       "| A | B | C |",
       "| :-- | :-: | -: |",
@@ -321,7 +321,7 @@ describe("ProseMirror WYSIWYG serializer (lossless dual AST + Markdown projectio
     expect(unpipedNodes[0].attrs.rows).toEqual([["Alpha", "42"]]);
   });
 
-  it("parses Capacities Markdown labeled URLs cleanly", () => {
+  it("parses labeled Markdown links", () => {
     expect(parseLabeledUrl("[公式サイト](https://example.com/)")).toEqual({
       label: "公式サイト",
       url: "https://example.com/",

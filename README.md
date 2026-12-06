@@ -1,6 +1,6 @@
 # Gapacities — Local-First Object-Based PKM Studio for Windows and Android
 
-**Gapacities** は、Capacities に着想を得た Windows・Android 向けのオブジェクトベースのノートアプリです。データは端末内の暗号化されたデータベースに保存されます。2台で同じデータを使う場合は、自分の Cloudflare アカウントに R2 と Worker を設定して、エンドツーエンド暗号化同期を有効にできます。
+**Gapacities** は、Windows・Android 向けのオブジェクトベースのノートアプリです。データは端末内の暗号化されたデータベースに保存されます。2台で同じデータを使う場合は、自分の Cloudflare アカウントに R2 と Worker を設定して、エンドツーエンド暗号化同期を有効にできます。
 
 ---
 
@@ -74,7 +74,7 @@ Worker の URL は公開されます。既存の同期データを取得する�
 
 ## 主な特徴
 
-### 1. Capacities 忠実再現のオブジェクトベース PKM 体験
+### 1. オブジェクトベースの情報整理
 - **Object Types & Schema Studio**: `Page`, `Daily Note`, `Project`, `Concept`, `Book`, `Person`, `Meeting`, `Weblink`, `Task` を標準搭載し、カスタム Object Type と型付きプロパティ・テンプレートを自由に定義・編集可能。
 - **ワンクリック作成 & Add Weblink 解析**:
   - 左サイドバーの `+ New` ポップオーバーや各 Object Type 行のホバー `+` ボタンから 1 クリックで即座に作成・タイトルフォーカス。

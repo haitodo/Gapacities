@@ -550,7 +550,7 @@ export const RightSidePanel: React.FC<RightSidePanelProps> = ({
               );
             }
 
-            // Capacities Unified Object Sidebar (Outline + Objects & Tags + Stats stacked cleanly!)
+            // Object sidebar with outline, objects, tags, and statistics
             return (
               <div key={item.id} className="sidepanel-pane">
                 <div className="sidepanel-pane-hdr">
@@ -605,7 +605,7 @@ export const RightSidePanel: React.FC<RightSidePanelProps> = ({
                         )}
                       </div>
 
-                      {/* 2. Objects & Tags (just like Capacities Object Sidebar!) */}
+                      {/* 2. Objects and tags */}
                       <div style={{ paddingTop: 12, borderTop: "1px solid var(--border-subtle)" }}>
                         <div className="inspector-section-title">
                           <TagIcon size={12.5} style={{ color: "var(--text-muted)" }} />
@@ -645,7 +645,7 @@ export const RightSidePanel: React.FC<RightSidePanelProps> = ({
                         ) : null}
                       </div>
 
-                      {/* 3. Stats (Right-aligned tabular figures, matching Capacities!) */}
+                      {/* 3. Statistics with right-aligned figures */}
                       <div style={{ paddingTop: 12, borderTop: "1px solid var(--border-subtle)" }}>
                         <div className="inspector-section-title">
                           <BarChart2 size={13} style={{ color: "var(--text-muted)" }} />

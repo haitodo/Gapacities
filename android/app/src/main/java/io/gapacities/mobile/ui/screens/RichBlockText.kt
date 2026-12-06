@@ -16,7 +16,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.TextUnit
 import io.gapacities.mobile.data.BodyInlineNode
 import io.gapacities.mobile.data.BodyRichText
-import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
+import io.gapacities.mobile.ui.theme.LocalStudioColors
 
 @Composable
 internal fun RichBlockText(
@@ -26,7 +26,7 @@ internal fun RichBlockText(
     modifier: Modifier = Modifier,
     fontSize: TextUnit = TextUnit.Unspecified,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val linkStyle = TextLinkStyles(style = SpanStyle(color = cap.accentPrimary, textDecoration = TextDecoration.Underline))
     val text = buildAnnotatedString {
         body.nodes.forEachIndexed { index, node ->

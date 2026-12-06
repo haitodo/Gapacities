@@ -678,7 +678,7 @@ impl Default for FetchMetadataOptions {
 }
 
 /// Unwrap a raw URL property value that may be either a bare HTTP(S) URL or a Markdown
-/// labeled link (`[Label](https://...)`, as occasionally exported by Capacities).
+/// labeled link (`[Label](https://...)`).
 pub fn extract_raw_http_url(raw: &str) -> Option<String> {
     let s = raw.trim();
     if s.is_empty() {
@@ -1269,8 +1269,8 @@ mod tests {
     #[test]
     fn url_normalization_and_scheme_filtering() {
         assert_eq!(
-            normalize_http_url("capacities.io/docs").unwrap().as_str(),
-            "https://capacities.io/docs"
+            normalize_http_url("example.org/docs").unwrap().as_str(),
+            "https://example.org/docs"
         );
         assert_eq!(
             normalize_http_url("https://example.com/a?b=1").unwrap().as_str(),
@@ -1302,7 +1302,7 @@ mod tests {
         <html lang="ja">
         <head>
           <title>Fallback Title</title>
-          <meta property="og:title" content="Capacities 設計ガイド &amp; 実践" />
+          <meta property="og:title" content="設計ガイド &amp; 実践" />
           <meta property="og:description" content="オブジェクトベースPKMの活用法を詳しく解説します。" />
           <meta property="og:site_name" content="Studio Docs" />
           <meta property="og:image" content="/assets/og-cover.png" />
@@ -1313,7 +1313,7 @@ mod tests {
         "#;
         let base = Url::parse("https://example.com/blog/pkm").unwrap();
         let meta = parse_html_metadata(html, &base);
-        assert_eq!(meta.title.as_deref(), Some("Capacities 設計ガイド & 実践"));
+        assert_eq!(meta.title.as_deref(), Some("設計ガイド & 実践"));
         assert_eq!(
             meta.description.as_deref(),
             Some("オブジェクトベースPKMの活用法を詳しく解説します。")

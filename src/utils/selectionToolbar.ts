@@ -18,7 +18,7 @@ export interface ToolbarPositionResult {
 }
 
 export interface ToolbarPositionOptions {
-  /** Gap in px between the selected text and the floating toolbar (Capacities ~8px). */
+  /** Gap in px between the selected text and the floating toolbar. */
   gap?: number;
   /** Minimum margin in px inside the scroll/pane container. */
   paneMargin?: number;
@@ -247,7 +247,7 @@ export function measureDomSelectionRects(
 }
 
 /**
- * Pure Capacities-style floating toolbar coordinate solver:
+ * Floating toolbar position calculation:
  * - Centered horizontally over the visible selection bounding box.
  * - Placed directly above line 1 of the selection (8px gap) by default.
  * - Flips below the selection when not enough space remains above the scroll container top edge.

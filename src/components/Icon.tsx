@@ -91,11 +91,11 @@ const ICON_MAP: Record<string, React.ComponentType<{ size?: number; strokeWidth?
   zap: Zap,
 };
 
-import { CAPACITIES_PALETTE, getTypeIconColor } from "../utils/palette";
+import { COLOR_PALETTE, getTypeIconColor } from "../utils/palette";
 
 export const AVAILABLE_ICONS = Object.keys(ICON_MAP);
 
-export const CURATED_COLORS = CAPACITIES_PALETTE.map((c) => c.hex);
+export const CURATED_COLORS = COLOR_PALETTE.map((c) => c.hex);
 
 interface StudioIconProps {
   name?: string | null;

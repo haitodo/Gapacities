@@ -1,6 +1,5 @@
 /* ============================================================================
- * Authentic Capacities v1.73 OKLCH Design Token System
- * Extracted directly from live Capacities CSS custom properties:
+ * OKLCH Theme Tokens
  *   - Light & Light Dimmed (warm paper alabaster, crisp deep ink text)
  *   - Dark & Dark Dimmed   (soft charcoal obsidian, warm off-white text — zero halation)
  *   - 18-Color OKLCH Tag & Type-Label contrast scales for guaranteed readability
@@ -14,7 +13,7 @@
   --font-editor: var(--font-sans);
   --font-mono: "Cascadia Code", "JetBrains Mono", "BIZ UDGothic", Consolas, monospace;
 
-  /* Exact Capacities Element Sizing & Radii */
+  /* Element sizes and corner radii */
   --el-h-xs: 1.375rem;   /* 22px */
   --el-h-sm: 1.75rem;    /* 28px */
   --el-h-base: 2rem;     /* 32px */
@@ -26,7 +25,7 @@
   --radius-xl: 14px;
   --radius-pill: 9999px;
 
-  /* Exact Capacities Light Mode Tokens */
+  /* Light theme tokens */
   --bg-back: oklch(0.9856 0.0016 67.00);
   --bg-back-hover: oklch(0.9676 0.0016 67.02);
   --bg-base: oklch(1.0000 0.0001 263.28);
@@ -104,7 +103,7 @@
   --info: oklch(0.5035 0.1579 264.41);
   --info-soft: oklch(0.9514 0.0251 236.91);
 
-  /* 18-Color Capacities OKLCH Tag & Type-Label Scales (Light) */
+  /* 18-color OKLCH tag and type-label scales (light) */
   --tag-bg-gray: oklch(0.9406 0.0016 67.05);       --tag-text-gray: oklch(0.2987 0.0072 285.88);
   --type-bg-gray: oklch(0.9676 0.0016 67.02);      --type-text-gray: oklch(0.3887 0.0052 301.05);     --type-border-gray: oklch(0.8643 0.0017 67.13);
   --tag-bg-red: oklch(0.9356 0.0309 17.58);        --tag-text-red: oklch(0.4024 0.0923 22.07);
@@ -182,7 +181,7 @@
   --cell-active-border: oklch(0.6900 0.0055 30.60);
 }
 
-/* ==================== DARK DIMMED (EXACT LIVE CAPACITIES DEFAULT DARK!) ==================== */
+/* ==================== DARK DIMMED ==================== */
 [data-theme="dark-dimmed"],
 [data-theme="dark"] {
   color-scheme: dark;
@@ -261,7 +260,7 @@
   --info: oklch(0.7535 0.1391 232.68);
   --info-soft: oklch(0.3447 0.0467 235.19);
 
-  /* 18-Color Capacities OKLCH Tag & Type-Label Scales (Dark — High Contrast!) */
+  /* 18-color OKLCH tag and type-label scales (dark) */
   --tag-bg-gray: oklch(0.3688 0.0051 286.01);      --tag-text-gray: oklch(0.9556 0.0016 67.03);
   --type-bg-gray: oklch(0.3226 0.0070 285.92);     --type-text-gray: oklch(0.9163 0.0017 67.07);     --type-border-gray: oklch(0.4918 0.0038 16.70);
   --tag-bg-red: oklch(0.4024 0.0923 22.07);        --tag-text-red: oklch(0.9705 0.0129 17.04);

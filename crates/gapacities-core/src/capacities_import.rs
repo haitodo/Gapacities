@@ -309,7 +309,7 @@ pub fn import_capacities_bundle(
     let name_hint = src_path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("Capacities");
+        .unwrap_or_default();
 
     if src_path.is_file() {
         let (file, _meta) = win_fs::open_source_file_verified(src_path, &db.vault_dir)?;
@@ -3368,12 +3368,12 @@ fn execute_two_pass_import<R: Read + Seek>(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Capacities");
+            .unwrap_or("Imported Notes");
         let created = db.create_space(CreateSpaceInput {
             name: requested_name.chars().take(80).collect(),
             icon: "sparkles".into(),
             color: "#6366F1".into(),
-            description: "Capacities export workspace".into(),
+            description: "Imported notes and media".into(),
         })?;
         created.id
     } else if let Some(ref sid) = options.space_id {

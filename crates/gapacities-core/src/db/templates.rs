@@ -141,7 +141,7 @@ fn month_names(month: u32, is_ja: bool) -> (&'static str, &'static str) {
     }
 }
 
-/// Safe custom date/time formatter supporting Capacities / Day.js style tokens (`YYYY`, `YY`, `MMMM`, `MMM`,
+/// Safe custom date/time formatter supporting Day.js-style tokens (`YYYY`, `YY`, `MMMM`, `MMM`,
 /// `MM`, `M`, `DD`, `D`, `dddd`, `ddd`, `GGGG`, `WW`, `W`, `HH`, `mm`, `ss`, and `[literal]` escapes).
 fn format_custom_date_pattern_for_date(
     pattern: &str,
@@ -286,7 +286,7 @@ fn evaluate_single_token(expr: &str, ctx: &TemplateVarContext) -> Option<String>
     }
 }
 
-/// Expand Capacities-compatible template variables (`{{date}}`, `{{date:YYYY/MM/DD}}`, `{date:YYYY-MM-DD}`,
+/// Expand date and time template variables (`{{date}}`, `{{date:YYYY/MM/DD}}`, `{date:YYYY-MM-DD}`,
 /// `{{time}}`, `{{weekday}}`, `{{tomorrow}}`, `{{yesterday}}`, etc.) while leaving unknown `{...}` tokens untouched.
 pub fn resolve_template_variables(raw: &str, ctx: &TemplateVarContext) -> String {
     if !raw.contains('{') {
@@ -311,7 +311,7 @@ pub fn resolve_template_variables(raw: &str, ctx: &TemplateVarContext) -> String
                 continue;
             }
         }
-        // 2. Single-brace Capacities `{date:...}` / `{date}` / `{time}` syntax
+        // 2. Single-brace `{date:...}` / `{date}` / `{time}` syntax
         if rest.starts_with('{')
             && !rest.starts_with("{{")
             && let Some(close_rel) = rest[1..].find('}')

@@ -31,7 +31,7 @@ import io.gapacities.mobile.ui.components.StudioHeaderButton
 import io.gapacities.mobile.ui.components.StudioIcons
 import io.gapacities.mobile.ui.components.WorkspaceBadge
 import io.gapacities.mobile.ui.currentObjectListRead
-import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
+import io.gapacities.mobile.ui.theme.LocalStudioColors
 
 @Composable
 internal fun ObjectListScreen(
@@ -41,7 +41,7 @@ internal fun ObjectListScreen(
     onRetryPage: () -> Unit,
     onOpenObject: (String) -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val filter = state.objectListFilter
     val rootListState = key(state.activeSpace?.id) { rememberLazyListState() }
     if (filter == null) {
@@ -194,7 +194,7 @@ private fun ObjectBrowseRow(
     count: Long? = null,
     onClick: () -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     Row(
         modifier = Modifier
             .fillMaxWidth()

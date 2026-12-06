@@ -1112,7 +1112,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     [navigate],
   );
 
-  // Capacities 1-Click Object Creation (Draft-First):
+  // One-click object creation using drafts:
   // - Weblink -> Opens dedicated Add Weblink dialog (auto URL parser & thumbnail preview!)
   // - File -> Opens native file picker
   // - Daily Note -> Opens Today's Calendar Day view lazily (no empty DB record!)
@@ -1366,7 +1366,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     pushToast(translate(next, "app.toast.languageSwitched"), "info");
   }, [lang, setLang, pushToast]);
 
-  // Global Capacities Keyboard Shortcuts
+  // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const ctrl = e.ctrlKey || e.metaKey;
@@ -1526,7 +1526,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     };
   }, [openObject, pushToast, refreshBootstrap]);
 
-  // Listen for background Weblink metadata enrichment progress (triggered on Capacities import & batch fetch)
+  // Listen for background Weblink metadata fetch progress.
   useEffect(() => {
     let alive = true;
     let unEnrich: (() => void) | null = null;
@@ -2372,7 +2372,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
             </>
           )}
 
-          {/* Capacities Right-Edge Utility Rail */}
+          {/* Right-side utility bar */}
           {!focusMode && (
             <div className="right-utility-rail" aria-label={t("app.rail.ariaLabel")}>
               <button

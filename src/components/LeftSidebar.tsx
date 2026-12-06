@@ -477,7 +477,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
 
   return (
     <aside className="left-sidebar" style={width ? { width } : undefined}>
-      {/* Compact Capacities Space Switcher ([icon] My Studio ↕) */}
+      {/* Space switcher */}
       <div className="space-switcher-wrap">
         <button
           className="space-switcher-btn"
@@ -547,7 +547,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
         )}
       </div>
 
-      {/* Authentic Capacities Quick Access Row (+ New pill | Search square) */}
+      {/* Quick access row (New and Search) */}
       <div className="sidebar-quick-actions">
         <button
           className={`sidebar-new-pill ${newMenuOpen ? "open" : ""}`}
@@ -569,7 +569,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
           <Search size={15} />
         </button>
 
-        {/* Capacities + New Popover */}
+        {/* New object popover */}
         {newMenuOpen && (
           <>
             <div className="popover-backdrop" onClick={() => setNewMenuOpen(false)} />
@@ -728,7 +728,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
 
       {/* Scrollable Navigation */}
       <div ref={sidebarScrollRef} className="sidebar-scroll">
-        {/* Core Capacities Navigation (Home, Calendar, Tasks, Graph, Queries, Tags) */}
+        {/* Main navigation */}
         <div className="sidebar-section">
           <button
             className={`nav-item ${currentRoute.kind === "home" ? "active" : ""}`}
@@ -1199,7 +1199,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({
         </>
       )}
 
-      {/* Capacities Bottom Bar (Settings, Theme, Focus Mode, Shortcuts, Local Vault Badge) */}
+      {/* Bottom utility bar */}
       <div className="sidebar-footer">
         <button
           className="icon-btn"

@@ -529,7 +529,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       <div className="view-scroll">
         <div className="calendar-shell">
           {mode === "day" ? (
-            /* Capacities Authentic 2-Column Daily Note + Interactive Mini-Calendar Layout */
+            /* Two-column layout for the daily note and mini-calendar */
             <div className="cal-day-layout">
               {/* Left Column: Calm Daily Note Paper Sheet */}
               <div className="daily-paper-sheet">
@@ -567,7 +567,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                     : formatPaddedDailyHeading(baseDate, lang)}
                 </h1>
 
-                {/* Capacities Clean Underline Sub-Tabs */}
+                {/* Calendar subtabs */}
                 <div className="cap-tab-bar" style={{ padding: 0, marginBottom: 18 }}>
                   <button
                     className={`cap-tab ${daySubTab === "daily_note" ? "active" : ""}`}

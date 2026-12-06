@@ -21,10 +21,10 @@ import { useI18n } from "../i18n";
 import type { SpaceBootstrap, Tag } from "../types/models";
 import { formatShortDate } from "../utils/dates";
 import {
-  CAPACITIES_PALETTE,
+  COLOR_PALETTE,
   getTagBadgeStyle,
   resolveColorKey,
-  type CapacitiesColorKey,
+  type PaletteColorKey,
 } from "../utils/palette";
 
 type TagFilterTab = "all" | "pinned" | "used" | "unused";
@@ -65,7 +65,7 @@ export const TagsView: React.FC<TagsViewProps> = ({
   const { lang, t, colorLabel } = useI18n();
   const [search, setSearch] = useState("");
   const [filterTab, setFilterTab] = useState<TagFilterTab>("all");
-  const [colorFilter, setColorFilter] = useState<CapacitiesColorKey | null>(null);
+  const [colorFilter, setColorFilter] = useState<PaletteColorKey | null>(null);
   const [sortBy, setSortBy] = useState<TagSortField>("count");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [pinnedFirst, setPinnedFirst] = useState(true);
@@ -128,12 +128,12 @@ export const TagsView: React.FC<TagsViewProps> = ({
   }, [bootstrap.tags]);
 
   const usedColorOptions = useMemo(() => {
-    const map = new Map<CapacitiesColorKey, number>();
+    const map = new Map<PaletteColorKey, number>();
     for (const tg of bootstrap.tags) {
       const k = resolveColorKey(tg.color);
       map.set(k, (map.get(k) ?? 0) + 1);
     }
-    return CAPACITIES_PALETTE.filter((opt) => map.has(opt.key)).map((opt) => ({
+    return COLOR_PALETTE.filter((opt) => map.has(opt.key)).map((opt) => ({
       ...opt,
       count: map.get(opt.key) ?? 0,
     }));
@@ -386,7 +386,7 @@ export const TagsView: React.FC<TagsViewProps> = ({
                     className="tag-pill-dot"
                     style={{
                       background:
-                        CAPACITIES_PALETTE.find((c) => c.key === colorFilter)?.hex ?? "#64748B",
+                        COLOR_PALETTE.find((c) => c.key === colorFilter)?.hex ?? "#64748B",
                     }}
                   />
                 ) : (
@@ -396,7 +396,7 @@ export const TagsView: React.FC<TagsViewProps> = ({
                   {colorFilter
                     ? colorLabel(
                         colorFilter,
-                        CAPACITIES_PALETTE.find((c) => c.key === colorFilter)?.label ?? colorFilter,
+                        COLOR_PALETTE.find((c) => c.key === colorFilter)?.label ?? colorFilter,
                       )
                     : t("tags.colorFilter.all")}
                 </span>

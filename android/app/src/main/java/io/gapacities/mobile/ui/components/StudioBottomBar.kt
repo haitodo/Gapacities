@@ -35,9 +35,9 @@ import androidx.compose.ui.unit.sp
 import io.gapacities.mobile.data.ObjectTypeUi
 import io.gapacities.mobile.data.SpaceUi
 import io.gapacities.mobile.ui.MobileTab
-import io.gapacities.mobile.ui.theme.CAPACITIES_ACCENT_NAMES
-import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
-import io.gapacities.mobile.ui.theme.resolveCapacitiesAccent
+import io.gapacities.mobile.ui.theme.ACCENT_COLOR_NAMES
+import io.gapacities.mobile.ui.theme.LocalStudioColors
+import io.gapacities.mobile.ui.theme.resolveAccentColors
 
 @Composable
 fun StudioBottomBar(
@@ -122,7 +122,7 @@ private fun StudioNavItem(
     onLongClick: (() -> Unit)? = null,
     longClickLabel: String? = null,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val haptics = LocalHapticFeedback.current
     val foreground = if (selected) cap.textPrimary else cap.textSecondary
     val countLabel = if (badgeCount > 99) "99+" else badgeCount.toString()
@@ -187,8 +187,8 @@ private fun StudioNavItem(
 }
 
 @Composable
-fun CapacitiesSheetDragHandle() {
-    val cap = LocalCapacitiesColors.current
+fun StudioSheetDragHandle() {
+    val cap = LocalStudioColors.current
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -215,7 +215,7 @@ fun SpaceSwitcherBottomSheet(
     onLockVault: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     var showCreate by remember { mutableStateOf(false) }
     var newName by remember { mutableStateOf("") }
     var newColor by remember { mutableStateOf("indigo") }
@@ -223,7 +223,7 @@ fun SpaceSwitcherBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = cap.bgSurface,
-        dragHandle = { CapacitiesSheetDragHandle() },
+        dragHandle = { StudioSheetDragHandle() },
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
     ) {
         Column(
@@ -258,7 +258,7 @@ fun SpaceSwitcherBottomSheet(
 
             spaces.forEach { sp ->
                 val isSelected = sp.id == activeSpaceId
-                val accent = resolveCapacitiesAccent(sp.color, cap.mode.isDark)
+                val accent = resolveAccentColors(sp.color, cap.mode.isDark)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -351,8 +351,8 @@ fun SpaceSwitcherBottomSheet(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        CAPACITIES_ACCENT_NAMES.take(6).forEach { col ->
-                            val ac = resolveCapacitiesAccent(col, cap.mode.isDark)
+                        ACCENT_COLOR_NAMES.take(6).forEach { col ->
+                            val ac = resolveAccentColors(col, cap.mode.isDark)
                             Box(
                                 modifier = Modifier
                                     .size(26.dp)
@@ -394,7 +394,7 @@ fun CreateObjectBottomSheet(
     onSelectType: (ObjectTypeUi) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     var filter by remember { mutableStateOf("") }
     val term = filter.trim()
     val pageType = objectTypes.firstOrNull { it.slug == "page" }
@@ -407,7 +407,7 @@ fun CreateObjectBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = cap.bgSurface,
-        dragHandle = { CapacitiesSheetDragHandle() },
+        dragHandle = { StudioSheetDragHandle() },
     ) {
         LazyColumn(
             modifier = Modifier.fillMaxWidth().imePadding(),
@@ -461,7 +461,7 @@ fun CreateObjectBottomSheet(
                 }
             }
             items(availableTypes, key = { it.id }) { type ->
-                val accent = resolveCapacitiesAccent(type.color, cap.mode.isDark)
+                val accent = resolveAccentColors(type.color, cap.mode.isDark)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

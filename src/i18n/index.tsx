@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type { ObjectType } from "../types/models";
-import type { CapacitiesColorKey } from "../utils/palette";
+import type { PaletteColorKey } from "../utils/palette";
 import { en, type TranslationDict, type TranslationKey } from "./locales/en";
 import { ja } from "./locales/ja";
 
@@ -154,7 +154,7 @@ const BUILTIN_OPTION_LABELS_JA: Record<string, string> = {
   Gray: "グレー",
 };
 
-const COLOR_LABELS_JA: Record<CapacitiesColorKey, string> = {
+const COLOR_LABELS_JA: Record<PaletteColorKey, string> = {
   gray: "グレー",
   red: "レッド",
   orange: "オレンジ",
@@ -220,7 +220,7 @@ export function localizeOptionValue(value: string, lang: Language): string {
   return BUILTIN_OPTION_LABELS_JA[value] ?? value;
 }
 
-export function localizeColorLabel(key: CapacitiesColorKey, fallbackEn: string, lang: Language): string {
+export function localizeColorLabel(key: PaletteColorKey, fallbackEn: string, lang: Language): string {
   return lang === "ja" ? COLOR_LABELS_JA[key] ?? fallbackEn : fallbackEn;
 }
 
@@ -291,7 +291,7 @@ export interface I18nContextValue {
   typePlural: (ot: Pick<ObjectType, "slug" | "pluralName">) => string;
   propLabel: (label: string) => string;
   optLabel: (value: string) => string;
-  colorLabel: (key: CapacitiesColorKey, fallbackEn: string) => string;
+  colorLabel: (key: PaletteColorKey, fallbackEn: string) => string;
   weekdays: readonly string[];
 }
 

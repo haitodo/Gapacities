@@ -7,7 +7,7 @@ import {
 } from "../richText";
 import { computeSelectionToolbarPosition } from "../selectionToolbar";
 
-describe("computeSelectionToolbarPosition (Capacities floating selection toolbar)", () => {
+describe("computeSelectionToolbarPosition", () => {
   const viewport = { width: 1440, height: 900 };
   const container = { left: 250, top: 76, right: 1400, bottom: 900 };
   const toolbar = { width: 136, height: 33 };

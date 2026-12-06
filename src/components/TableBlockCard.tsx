@@ -69,7 +69,7 @@ import {
   type TableSortDirection,
   type TableSortState,
 } from "../editor/tableOps";
-import { CapacitiesSixDotsIcon } from "./BlockHandleIcons";
+import { BlockDragHandleIcon } from "./BlockHandleIcons";
 
 export interface TableBlockCardProps {
   headers: string[];
@@ -1660,7 +1660,7 @@ export const TableBlockCard: React.FC<TableBlockCardProps> = React.memo(
                                 startColumnPointerInteraction(colIdx, e, "handle")
                               }
                             >
-                              <CapacitiesSixDotsIcon
+                              <BlockDragHandleIcon
                                 size={12.5}
                                 style={{ transform: "rotate(90deg)" }}
                               />
@@ -1713,7 +1713,7 @@ export const TableBlockCard: React.FC<TableBlockCardProps> = React.memo(
                           >
                             <span className="pm-table-row-num">{rowIdx + 1}</span>
                             <span className="pm-table-row-dots" aria-hidden="true">
-                              <CapacitiesSixDotsIcon size={12.5} />
+                              <BlockDragHandleIcon size={12.5} />
                             </span>
                           </button>
 
@@ -1913,7 +1913,7 @@ export const TableBlockCard: React.FC<TableBlockCardProps> = React.memo(
                   top: dragState.pointerY - 14,
                 }}
               >
-                <CapacitiesSixDotsIcon
+                <BlockDragHandleIcon
                   size={13}
                   style={{
                     color: "var(--text-muted)",

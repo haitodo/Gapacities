@@ -1,8 +1,8 @@
 package io.gapacities.mobile.ui
 
-import io.gapacities.mobile.ui.theme.CAPACITIES_ACCENT_NAMES
+import io.gapacities.mobile.ui.theme.ACCENT_COLOR_NAMES
 import io.gapacities.mobile.ui.theme.accentColorForStorage
-import io.gapacities.mobile.ui.theme.resolveCapacitiesAccent
+import io.gapacities.mobile.ui.theme.resolveAccentColors
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -14,7 +14,7 @@ class AccentColorStorageTest {
         assertEquals("#6366F1", accentColorForStorage(" Indigo "))
         assertEquals("#EC4899", accentColorForStorage("pink"))
         val hexPattern = Regex("#[0-9A-F]{6}")
-        assertTrue(CAPACITIES_ACCENT_NAMES.all { accentColorForStorage(it).matches(hexPattern) })
+        assertTrue(ACCENT_COLOR_NAMES.all { accentColorForStorage(it).matches(hexPattern) })
     }
 
     @Test
@@ -25,10 +25,10 @@ class AccentColorStorageTest {
 
     @Test
     fun presetsAndStoredColorsShareTheSameDisplayTones() {
-        for (preset in CAPACITIES_ACCENT_NAMES) {
+        for (preset in ACCENT_COLOR_NAMES) {
             val stored = accentColorForStorage(preset)
-            assertEquals(resolveCapacitiesAccent(preset, true), resolveCapacitiesAccent(stored, true))
-            assertEquals(resolveCapacitiesAccent(preset, false), resolveCapacitiesAccent(stored, false))
+            assertEquals(resolveAccentColors(preset, true), resolveAccentColors(stored, true))
+            assertEquals(resolveAccentColors(preset, false), resolveAccentColors(stored, false))
         }
     }
 }

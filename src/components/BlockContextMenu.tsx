@@ -36,11 +36,11 @@ import {
   type MenuPosition,
 } from "../utils/blockDnd";
 import {
-  CapacitiesBackspaceIcon,
-  CapacitiesGroupIcon,
-  CapacitiesHierarchyIcon,
-  CapacitiesQuoteIcon,
-  CapacitiesToggleIcon,
+  BackspaceIcon,
+  BlockGroupIcon,
+  BlockHeadingIcon,
+  BlockQuoteIcon,
+  BlockToggleIcon,
 } from "./BlockHandleIcons";
 
 type SubmenuId = "hierarchy" | "list" | "more_blocks" | "width" | "move" | "copy";
@@ -260,7 +260,7 @@ export const BlockContextMenu: React.FC<BlockContextMenuProps> = ({
         onClick={(e) => e.stopPropagation()}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        {/* Section 1: Block structure & formatting (mirrors Capacities Hierarchy / List / To-do / Quote / Toggle / Group) */}
+        {/* Section 1: Block structure and formatting */}
         {!isSingleNonText && hasAnyTextBlock && (
           <>
             <button
@@ -276,7 +276,7 @@ export const BlockContextMenu: React.FC<BlockContextMenuProps> = ({
               onClick={() => setOpenSubmenu((cur) => (cur === "hierarchy" ? null : "hierarchy"))}
             >
               <span className="cap-block-menu-icon">
-                <CapacitiesHierarchyIcon size={14} />
+                <BlockHeadingIcon size={14} />
               </span>
               <span className="cap-block-menu-label">
                 {t("editor.menu.hierarchy", { current: currentHierarchyLabel })}
@@ -325,7 +325,7 @@ export const BlockContextMenu: React.FC<BlockContextMenuProps> = ({
               onClick={() => runAndClose(() => onToggleBlockType("quote"))}
             >
               <span className="cap-block-menu-icon">
-                <CapacitiesQuoteIcon size={14} />
+                <BlockQuoteIcon size={14} />
               </span>
               <span className="cap-block-menu-label">{t("editor.menu.quote")}</span>
               {isQuoteActive && <Check size={13} className="cap-block-menu-check" />}
@@ -339,7 +339,7 @@ export const BlockContextMenu: React.FC<BlockContextMenuProps> = ({
               onClick={() => runAndClose(() => onToggleBlockType("toggle"))}
             >
               <span className="cap-block-menu-icon">
-                <CapacitiesToggleIcon size={13} />
+                <BlockToggleIcon size={13} />
               </span>
               <span className="cap-block-menu-label">{t("editor.menu.toggle")}</span>
               {isToggleActive && <Check size={13} className="cap-block-menu-check" />}
@@ -353,7 +353,7 @@ export const BlockContextMenu: React.FC<BlockContextMenuProps> = ({
               onClick={() => runAndClose(onGroup)}
             >
               <span className="cap-block-menu-icon">
-                <CapacitiesGroupIcon size={13.5} />
+                <BlockGroupIcon size={13.5} />
               </span>
               <span className="cap-block-menu-label">{t("editor.menu.group")}</span>
               <span className="cap-block-menu-kbd">Ctrl G</span>
@@ -427,7 +427,7 @@ export const BlockContextMenu: React.FC<BlockContextMenuProps> = ({
 
         <div className="cap-block-menu-sep" />
 
-        {/* Section 3: Copy / Duplicate / Remove (exact Capacities styling) */}
+        {/* Section 3: Copy, duplicate, and remove */}
         <button
           ref={(el) => {
             triggerRefs.current.copy = el;
@@ -473,7 +473,7 @@ export const BlockContextMenu: React.FC<BlockContextMenuProps> = ({
           </span>
           <span className="cap-block-menu-label">{t("editor.menu.remove")}</span>
           <span className="cap-block-menu-trail">
-            <CapacitiesBackspaceIcon size={14} />
+            <BackspaceIcon size={14} />
           </span>
         </button>
       </div>

@@ -383,7 +383,7 @@ export function buildGapacitiesInputRulesPlugin(getPrefs: () => EditorPreference
       });
     }),
 
-    // Inline WYSIWYG Markdown input rules (Capacities / Notion style, CJK friendly!)
+    // Inline Markdown input rules with CJK support
     createInlineMarkRule(/(^|[^*])\*\*([^*\n]+)\*\*$/, schema.marks.bold, true),
     createInlineMarkRule(/(^|[^*])\*([^*\n]+)\*$/, schema.marks.italic, true),
     createInlineMarkRule(/~~([^~\n]+)~~$/, schema.marks.strike, false),

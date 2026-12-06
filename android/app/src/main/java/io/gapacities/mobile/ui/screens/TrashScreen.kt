@@ -35,7 +35,7 @@ import io.gapacities.mobile.ui.components.StudioHeader
 import io.gapacities.mobile.ui.components.StudioHeaderButton
 import io.gapacities.mobile.ui.components.WorkspaceBadge
 import io.gapacities.mobile.ui.currentTrash
-import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
+import io.gapacities.mobile.ui.theme.LocalStudioColors
 import io.gapacities.mobile.ui.trashScope
 import java.time.Instant
 import java.time.ZoneId
@@ -49,7 +49,7 @@ internal fun TrashScreen(
     onRestore: (String) -> Unit,
     onUnlockConfidential: () -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val trash = state.currentTrash
     val scope = state.trashScope
 
@@ -124,7 +124,7 @@ private fun TrashRow(
     enabled: Boolean,
     onAction: () -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val shape = RoundedCornerShape(12.dp)
     val deletedAt = remember(row.deletedAt) { row.deletedAt?.let(::formatTrashDate) }
     Row(
@@ -157,7 +157,7 @@ private fun TrashRow(
 
 @Composable
 private fun TrashStatus(message: String, isError: Boolean = false) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     Text(
         message,
         modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },

@@ -40,7 +40,7 @@ import androidx.compose.ui.unit.sp
 import io.gapacities.mobile.data.*
 import io.gapacities.mobile.ui.StudioUiState
 import io.gapacities.mobile.ui.editorStateKey
-import io.gapacities.mobile.ui.components.CapacitiesSheetDragHandle
+import io.gapacities.mobile.ui.components.StudioSheetDragHandle
 import io.gapacities.mobile.ui.components.HardenedIncognitoEditText
 import io.gapacities.mobile.ui.components.StudioHeader
 import io.gapacities.mobile.ui.components.StudioHeaderButton
@@ -48,9 +48,9 @@ import io.gapacities.mobile.ui.components.StudioIcons
 import io.gapacities.mobile.ui.components.StudioMode
 import io.gapacities.mobile.ui.components.StudioModePicker
 import io.gapacities.mobile.ui.components.WorkspaceGlyph
-import io.gapacities.mobile.ui.theme.CAPACITIES_ACCENT_NAMES
-import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
-import io.gapacities.mobile.ui.theme.resolveCapacitiesAccent
+import io.gapacities.mobile.ui.theme.ACCENT_COLOR_NAMES
+import io.gapacities.mobile.ui.theme.LocalStudioColors
+import io.gapacities.mobile.ui.theme.resolveAccentColors
 import org.json.JSONObject
 import java.util.UUID
 
@@ -99,13 +99,13 @@ fun ObjectEditorScreen(
     onRetryBodySave: () -> Unit,
     onDiscardBodySave: () -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val obj = detail.objectSummary
     val editorKey = obj.editorStateKey()
     val objectType = remember(state.objectTypes, obj.typeId) {
         state.objectTypes.firstOrNull { it.id == obj.typeId }
     }
-    val typeAccent = resolveCapacitiesAccent(obj.typeColor, cap.mode.isDark)
+    val typeAccent = resolveAccentColors(obj.typeColor, cap.mode.isDark)
 
     var panel by rememberSaveable(editorKey) { mutableStateOf(ObjectPanel.Content) }
     var showObjectMenu by remember(editorKey) { mutableStateOf(false) }
@@ -335,7 +335,7 @@ fun ObjectEditorScreen(
                         items(obj.tagIds, key = { "obj_tag_$it" }) { tid ->
                             val tag = state.tags.firstOrNull { it.id == tid }
                             if (tag != null) {
-                                val ac = resolveCapacitiesAccent(tag.color, cap.mode.isDark)
+                                val ac = resolveAccentColors(tag.color, cap.mode.isDark)
                                 Row(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
@@ -584,7 +584,7 @@ fun ObjectEditorScreen(
                         )
                     }
                     items(detail.backlinks, key = { "${it.sourceObjectId}_${it.updatedAt}" }) { bl ->
-                        val ac = resolveCapacitiesAccent(bl.sourceTypeColor, cap.mode.isDark)
+                        val ac = resolveAccentColors(bl.sourceTypeColor, cap.mode.isDark)
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -632,7 +632,7 @@ fun ObjectEditorScreen(
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = cap.bgSurface,
             shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
-            dragHandle = { CapacitiesSheetDragHandle() },
+            dragHandle = { StudioSheetDragHandle() },
         ) {
             Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 12.dp)) {
                 Text(
@@ -716,7 +716,7 @@ fun ObjectEditorScreen(
         ModalBottomSheet(
             onDismissRequest = { showTagSheet = false },
             containerColor = cap.bgSurface,
-            dragHandle = { CapacitiesSheetDragHandle() },
+            dragHandle = { StudioSheetDragHandle() },
         ) {
             Column(
                 modifier = Modifier
@@ -727,7 +727,7 @@ fun ObjectEditorScreen(
             ) {
                 Text("タグを追加 / インライン挿入 (#[[id|name]])", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = cap.textPrimary)
                 state.tags.forEach { t ->
-                    val ac = resolveCapacitiesAccent(t.color, cap.mode.isDark)
+                    val ac = resolveAccentColors(t.color, cap.mode.isDark)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -788,8 +788,8 @@ fun ObjectEditorScreen(
                     ) { Text("作成") }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    CAPACITIES_ACCENT_NAMES.take(7).forEach { c ->
-                        val ac = resolveCapacitiesAccent(c, cap.mode.isDark)
+                    ACCENT_COLOR_NAMES.take(7).forEach { c ->
+                        val ac = resolveAccentColors(c, cap.mode.isDark)
                         Box(
                             modifier = Modifier
                                 .size(22.dp)
@@ -810,7 +810,7 @@ fun ObjectEditorScreen(
         ModalBottomSheet(
             onDismissRequest = { showMentionSheet = false },
             containerColor = cap.bgSurface,
-            dragHandle = { CapacitiesSheetDragHandle() },
+            dragHandle = { StudioSheetDragHandle() },
         ) {
             Column(
                 modifier = Modifier
@@ -864,7 +864,7 @@ fun ObjectEditorScreen(
         ModalBottomSheet(
             onDismissRequest = { showRevisionsSheet = false },
             containerColor = cap.bgSurface,
-            dragHandle = { CapacitiesSheetDragHandle() },
+            dragHandle = { StudioSheetDragHandle() },
         ) {
             Column(
                 modifier = Modifier
@@ -955,14 +955,14 @@ private fun RichBlockEditSheet(
     onDismiss: () -> Unit,
     onApply: (Int, String, String) -> Boolean,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val body = remember(target.block) { target.block.verifiedRichBody() } ?: return
     val selected = target.runIndex?.let { body.nodes.getOrNull(it) as? BodyInlineNode.Text }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = cap.bgSurface,
-        dragHandle = { CapacitiesSheetDragHandle() },
+        dragHandle = { StudioSheetDragHandle() },
     ) {
         Column(
             Modifier.fillMaxWidth().imePadding().navigationBarsPadding().padding(16.dp),
@@ -1027,7 +1027,7 @@ private fun BlockRowEditor(
     onHydrateAttachment: (String) -> Unit,
     onOpenLinkedObject: (String) -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val bodyMode = remember(block) { block.bodyMode }
     if (bodyMode == BodyEditMode.Protected) {
         val linkedId = remember(block.rawPropsJson) {
@@ -1395,7 +1395,7 @@ private fun EditorFormattingBar(
     onPickImageCdr: () -> Unit,
     onPickFileSaf: () -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val focused = blocks.firstOrNull { it.id == focusedBlockId } ?: blocks.firstOrNull()
 
     fun setFocusedBlockType(type: String) {
@@ -1463,7 +1463,7 @@ private fun EditorFormattingBar(
 
 @Composable
 private fun FormatPill(label: String, enabled: Boolean = true, onClick: () -> Unit) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(9.dp))

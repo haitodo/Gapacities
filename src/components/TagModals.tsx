@@ -3,7 +3,7 @@ import { AlertTriangle, ArrowRight, Check, GitMerge, Hash, Pin, Search, Trash2, 
 import { api, extractErrorMessage } from "../api/client";
 import { useI18n } from "../i18n";
 import type { Tag } from "../types/models";
-import { CAPACITIES_PALETTE, getTagBadgeStyle } from "../utils/palette";
+import { COLOR_PALETTE, getTagBadgeStyle } from "../utils/palette";
 
 function useEscapeClose(onClose: () => void) {
   useEffect(() => {
@@ -35,7 +35,7 @@ export const TagEditModal: React.FC<{
   const [name, setName] = useState(tag?.name ?? initialName.replace(/^#/, ""));
   const [description, setDescription] = useState(tag?.description ?? "");
   const [color, setColor] = useState(
-    tag?.color ?? CAPACITIES_PALETTE[existingTags.length % CAPACITIES_PALETTE.length]?.hex ?? "#2563EB",
+    tag?.color ?? COLOR_PALETTE[existingTags.length % COLOR_PALETTE.length]?.hex ?? "#2563EB",
   );
   const [pinned, setPinned] = useState(tag?.pinned ?? false);
   const [saving, setSaving] = useState(false);
@@ -157,7 +157,7 @@ export const TagEditModal: React.FC<{
           <div className="form-field">
             <label>{t("tags.modal.colorLabel")}</label>
             <div className="tag-color-grid">
-              {CAPACITIES_PALETTE.map((opt) => {
+              {COLOR_PALETTE.map((opt) => {
                 const selected = color.toLowerCase() === opt.hex.toLowerCase();
                 return (
                   <button

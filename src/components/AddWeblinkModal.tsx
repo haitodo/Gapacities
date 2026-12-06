@@ -218,7 +218,7 @@ export const AddWeblinkModal: React.FC<AddWeblinkModalProps> = ({
         window.clearTimeout(debounceRef.current);
         debounceRef.current = null;
       }
-      // Instant background analysis on paste — Capacities style!
+      // Start metadata lookup in the background after paste
       runAnalyze(pasted, true);
     }
   };
@@ -553,7 +553,7 @@ export const AddWeblinkModal: React.FC<AddWeblinkModalProps> = ({
             </div>
           )}
 
-          {/* Populated Rich Capacities Weblink Preview Card */}
+          {/* Weblink preview card */}
           {!analyzing && validUrl && (meta || title) && (
             <div className="weblink-preview-card">
               {/* Auto-fetched Cover Thumbnail */}

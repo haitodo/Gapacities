@@ -35,7 +35,7 @@ export function extractHostname(rawUrl: string): string {
 
 /**
  * Parses a URL property value that may either be a bare URL (`https://example.com`)
- * or a Markdown labeled link (`[公式サイト](https://example.com/)`, as exported by Capacities).
+ * or a labeled Markdown link (`[公式サイト](https://example.com/)`).
  */
 export function parseLabeledUrl(raw: string): { label: string | null; url: string } {
   const s = raw.trim();

@@ -13,7 +13,7 @@ import androidx.compose.ui.graphics.lerp
 /**
  * Gapacities mobile appearance modes and workspace accent colors.
  */
-enum class CapacitiesThemeMode(val label: String, val isDark: Boolean) {
+enum class StudioThemeMode(val label: String, val isDark: Boolean) {
     Light("ライト", false),
     LightDimmed("ライト (Dimmed)", false),
     DarkDimmed("ダーク (Dimmed)", true),
@@ -21,8 +21,8 @@ enum class CapacitiesThemeMode(val label: String, val isDark: Boolean) {
 }
 
 @Immutable
-data class CapacitiesColors(
-    val mode: CapacitiesThemeMode,
+data class StudioColors(
+    val mode: StudioThemeMode,
     val bgCanvas: Color,
     val bgSurface: Color,
     val bgElevated: Color,
@@ -48,12 +48,12 @@ data class AccentTonePair(
     val softBg: Color,
 )
 
-val LocalCapacitiesColors = staticCompositionLocalOf {
-    paletteForMode(CapacitiesThemeMode.DarkDimmed)
+val LocalStudioColors = staticCompositionLocalOf {
+    paletteForMode(StudioThemeMode.DarkDimmed)
 }
 
-fun paletteForMode(mode: CapacitiesThemeMode): CapacitiesColors = when (mode) {
-    CapacitiesThemeMode.Light -> CapacitiesColors(
+fun paletteForMode(mode: StudioThemeMode): StudioColors = when (mode) {
+    StudioThemeMode.Light -> StudioColors(
         mode = mode,
         bgCanvas = Color(0xFFF8F8FA),
         bgSurface = Color(0xFFFFFFFF),
@@ -71,7 +71,7 @@ fun paletteForMode(mode: CapacitiesThemeMode): CapacitiesColors = when (mode) {
         successGreen = Color(0xFF059669),
     )
 
-    CapacitiesThemeMode.LightDimmed -> CapacitiesColors(
+    StudioThemeMode.LightDimmed -> StudioColors(
         mode = mode,
         bgCanvas = Color(0xFFF3F1EC),
         bgSurface = Color(0xFFFAF9F6),
@@ -89,7 +89,7 @@ fun paletteForMode(mode: CapacitiesThemeMode): CapacitiesColors = when (mode) {
         successGreen = Color(0xFF059669),
     )
 
-    CapacitiesThemeMode.DarkDimmed -> CapacitiesColors(
+    StudioThemeMode.DarkDimmed -> StudioColors(
         mode = mode,
         bgCanvas = Color(0xFF18181C),
         bgSurface = Color(0xFF212127),
@@ -107,7 +107,7 @@ fun paletteForMode(mode: CapacitiesThemeMode): CapacitiesColors = when (mode) {
         successGreen = Color(0xFF34D399),
     )
 
-    CapacitiesThemeMode.Dark -> CapacitiesColors(
+    StudioThemeMode.Dark -> StudioColors(
         mode = mode,
         bgCanvas = Color(0xFF101013),
         bgSurface = Color(0xFF1A1A20),
@@ -154,7 +154,7 @@ internal fun accentColorForStorage(color: String): String {
 }
 
 /** Resolves named presets and #RRGGBB colors into theme-specific foreground and background tones. */
-fun resolveCapacitiesAccent(colorNameOrHex: String?, isDark: Boolean): AccentTonePair {
+fun resolveAccentColors(colorNameOrHex: String?, isDark: Boolean): AccentTonePair {
     val key = colorNameOrHex?.trim().orEmpty()
     val hex = accentPresetHex(key) ?: key
     val rgb = hex.takeIf { it.startsWith("#") && it.length == 7 }?.substring(1)?.toLongOrNull(16)
@@ -180,7 +180,7 @@ fun resolveCapacitiesAccent(colorNameOrHex: String?, isDark: Boolean): AccentTon
     }
 }
 
-val CAPACITIES_ACCENT_NAMES = listOf(
+val ACCENT_COLOR_NAMES = listOf(
     "blue", "indigo", "violet", "purple", "fuchsia", "pink",
     "rose", "red", "orange", "amber", "yellow", "lime",
     "green", "emerald", "teal", "cyan", "sky", "slate",
@@ -188,7 +188,7 @@ val CAPACITIES_ACCENT_NAMES = listOf(
 
 @Composable
 fun GapacitiesTheme(
-    mode: CapacitiesThemeMode = CapacitiesThemeMode.DarkDimmed,
+    mode: StudioThemeMode = StudioThemeMode.DarkDimmed,
     content: @Composable () -> Unit,
 ) {
     val cap = paletteForMode(mode)
@@ -222,7 +222,7 @@ fun GapacitiesTheme(
         )
     }
 
-    CompositionLocalProvider(LocalCapacitiesColors provides cap) {
+    CompositionLocalProvider(LocalStudioColors provides cap) {
         MaterialTheme(
             colorScheme = materialScheme,
             content = content,

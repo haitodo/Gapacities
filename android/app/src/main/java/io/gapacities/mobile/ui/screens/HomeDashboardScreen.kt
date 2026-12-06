@@ -44,7 +44,7 @@ import io.gapacities.mobile.data.TaskItemUi
 import io.gapacities.mobile.ui.StudioUiState
 import io.gapacities.mobile.ui.components.ActivityHeatmapCard
 import io.gapacities.mobile.ui.components.WorkspaceBadge
-import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
+import io.gapacities.mobile.ui.theme.LocalStudioColors
 import java.text.NumberFormat
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -65,7 +65,7 @@ internal fun WorkspaceHomeDashboard(
     onToggleTask: (TaskItemUi) -> Unit,
     onRequestBiometricStepUp: () -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val spaceId = state.activeSpace?.id
     val confidentialUnlocked = state.security?.confidentialLocked == false
     val today = LocalDate.now()
@@ -239,7 +239,7 @@ private fun HomeStatistics(data: HomeDashboard, onOpenTasks: () -> Unit) {
 
 @Composable
 private fun HomeStatCard(label: String, value: String, detail: String, modifier: Modifier, onClick: (() -> Unit)? = null) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val shape = RoundedCornerShape(12.dp)
     val action = if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier
     Column(

@@ -46,8 +46,8 @@ import io.gapacities.mobile.ui.components.StudioModePicker
 import io.gapacities.mobile.ui.components.studioChrome
 import io.gapacities.mobile.ui.components.WorkspaceBadge
 import io.gapacities.mobile.ui.components.WorkspaceGlyph
-import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
-import io.gapacities.mobile.ui.theme.resolveCapacitiesAccent
+import io.gapacities.mobile.ui.theme.LocalStudioColors
+import io.gapacities.mobile.ui.theme.resolveAccentColors
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
@@ -68,7 +68,7 @@ internal fun WorkspaceSpaceHeader(
     onRunQuickSync: () -> Unit,
     onToggleTheme: () -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val space = state.activeSpace
     val isConfidentialUnlocked = state.security?.confidentialLocked == false
     var showSettingsMenu by remember { mutableStateOf(false) }
@@ -166,7 +166,7 @@ internal fun WorkspaceSpaceHeader(
 
 @Composable
 internal fun WorkspaceHeading(title: String, count: Int? = null) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     Row(
         modifier = Modifier.fillMaxWidth().padding(top = 22.dp, bottom = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -189,7 +189,7 @@ internal fun WorkspaceMessage(message: String) {
     Text(
         message,
         modifier = Modifier.padding(horizontal = 8.dp, vertical = 18.dp),
-        color = LocalCapacitiesColors.current.textSecondary,
+        color = LocalStudioColors.current.textSecondary,
         style = MaterialTheme.typography.bodyMedium,
     )
 }
@@ -219,7 +219,7 @@ private fun WorkspaceResultRow(
     compact: Boolean = false,
     isConfidential: Boolean = false,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
 
     Row(
         modifier = Modifier
@@ -268,7 +268,7 @@ fun CalendarAndDailyScreen(
     onOpenObject: (String) -> Unit,
     onBack: () -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val selectedDate = LocalDate.parse(state.selectedDate)
     val month = YearMonth.from(selectedDate)
     val today = LocalDate.now()
@@ -517,7 +517,7 @@ fun TasksHubScreen(
     onToggleTask: (TaskItemUi) -> Unit,
     onOpenSourceObject: (String) -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val today = LocalDate.now().toString()
     val tasks = state.tasks
     val selectedFilter = state.taskFilter
@@ -612,7 +612,7 @@ fun TasksHubScreen(
                 }
             } else {
                 items(visibleTasks, key = { it.id }) { task ->
-                    val ac = resolveCapacitiesAccent(task.objectTypeColor, cap.mode.isDark)
+                    val ac = resolveAccentColors(task.objectTypeColor, cap.mode.isDark)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -675,7 +675,7 @@ fun WorkspaceSearchScreen(
     onSelectObject: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val keyboard = LocalSoftwareKeyboardController.current
     val closeSearch = {
         keyboard?.hide()

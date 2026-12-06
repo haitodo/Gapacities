@@ -17,12 +17,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
-import io.gapacities.mobile.ui.theme.resolveCapacitiesAccent
+import io.gapacities.mobile.ui.theme.LocalStudioColors
+import io.gapacities.mobile.ui.theme.resolveAccentColors
 
 @Composable
 fun WorkspaceBadge(icon: String, color: String, size: Dp = 32.dp) {
-    val accent = resolveCapacitiesAccent(color, LocalCapacitiesColors.current.mode.isDark)
+    val accent = resolveAccentColors(color, LocalStudioColors.current.mode.isDark)
     Box(
         modifier = Modifier.size(size).clip(RoundedCornerShape(7.dp)).background(accent.softBg),
         contentAlignment = Alignment.Center,

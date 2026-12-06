@@ -41,7 +41,7 @@ import io.gapacities.mobile.ui.editorStateKey
 import io.gapacities.mobile.ui.components.*
 import io.gapacities.mobile.ui.screens.*
 import io.gapacities.mobile.ui.theme.GapacitiesTheme
-import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
+import io.gapacities.mobile.ui.theme.LocalStudioColors
 
 /**
  * Primary Hardened Studio Activity (`HardenedMainActivity`).
@@ -159,7 +159,7 @@ private fun GapacitiesStudioRoot(
     viewModel: StudioViewModel,
     onLaunchBiometricStepUp: () -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
 
     if (state.isBooting) {
         Box(

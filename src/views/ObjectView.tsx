@@ -649,7 +649,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
       setTypeCfg(resolveObjectTypeUiConfig(findObjType(d.object.typeId)));
       onDetailLoaded(d);
 
-      // Capacities behavior: Newly created Untitled objects (including freshly instantiated template pages)
+      // Newly created untitled objects (including freshly instantiated template pages)
       // auto-focus & select Title so you can type right away!
       const createdAgeMs = Date.now() - Date.parse(d.object.createdAt);
       const isFreshlyCreated =
@@ -1661,7 +1661,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     }
   };
 
-  // Authentic Capacities Full-Width Weblink Hero Banner (directly under [Weblink] Collections eyebrow)
+  // Full-width weblink banner below the type and collections row
   const renderWeblinkHero = () => {
     if (!isWeblink || (!weblinkUrl && !obj.coverMediaId)) return null;
     return (
@@ -2499,7 +2499,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
         <ChevronDown size={11} style={{ opacity: 0.7 }} />
       </button>
 
-      {/* Collections directly in Eyebrow Row (Capacities authentic placement) */}
+      {/* Collections in the type row */}
       {obj.collectionIds.map((cid) => {
         const c = bootstrap.collections.find((x) => x.id === cid);
         if (!c) return null;
@@ -2924,7 +2924,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
-      {/* Clean Decluttered Capacities Topbar */}
+      {/* Object toolbar */}
       <div className="view-topbar">
         <div className="breadcrumbs">
           <button className="breadcrumb-btn" onClick={() => onOpenType(obj.typeId)}>
@@ -2946,7 +2946,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
         </div>
 
         <div className="topbar-actions">
-          {/* Capacities Authentic Page Settings Sliders Icon Button */}
+          {/* Page settings button */}
           <button
             className={`icon-btn ${activePopover === "settings" ? "active" : ""}`}
             onClick={() => {
@@ -2985,7 +2985,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
             <MoreHorizontal size={15} />
           </button>
 
-          {/* Capacities Authentic Page Settings Popover (SlidersHorizontal) */}
+          {/* Page settings popover */}
           {activePopover === "settings" && (
             <>
               <div className="popover-backdrop" onClick={() => setActivePopover(null)} />
@@ -3152,7 +3152,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
             </>
           )}
 
-          {/* Capacities Authentic More Actions Popover (...) */}
+          {/* More actions popover */}
           {activePopover === "more" && (
             <>
               <div
@@ -3375,7 +3375,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
         </div>
       </div>
 
-      {/* Scrollable Page Body per Selected Capacities Layout */}
+      {/* Scrollable page body for the selected layout */}
       <div className="view-scroll">
         {pageLayout === "index_card" ? (
           <div className="layout-index-card-bg">

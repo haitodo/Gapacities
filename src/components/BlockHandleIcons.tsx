@@ -7,9 +7,9 @@ interface SvgIconProps {
 }
 
 /**
- * Authentic Capacities (Phosphor Regular) Plus icon for the left block hover handle.
+ * Phosphor Regular plus icon for inserting a block.
  */
-export const CapacitiesPlusIcon: React.FC<SvgIconProps> = ({ size = 15, className, style }) => (
+export const BlockInsertIcon: React.FC<SvgIconProps> = ({ size = 15, className, style }) => (
   <svg
     width={size}
     height={size}
@@ -24,9 +24,9 @@ export const CapacitiesPlusIcon: React.FC<SvgIconProps> = ({ size = 15, classNam
 );
 
 /**
- * Authentic Capacities (Phosphor DotsSixVertical) 2×3 solid micro-dots handle icon.
+ * Phosphor DotsSixVertical icon for the block drag handle.
  */
-export const CapacitiesSixDotsIcon: React.FC<SvgIconProps> = ({ size = 15, className, style }) => (
+export const BlockDragHandleIcon: React.FC<SvgIconProps> = ({ size = 15, className, style }) => (
   <svg
     width={size}
     height={size}
@@ -45,8 +45,8 @@ export const CapacitiesSixDotsIcon: React.FC<SvgIconProps> = ({ size = 15, class
   </svg>
 );
 
-/** Minimal Capacities "H" hierarchy icon used in Block Context Menu & Bottom Bar. */
-export const CapacitiesHierarchyIcon: React.FC<SvgIconProps> = ({ size = 14, className, style }) => (
+/** Heading icon for block actions. */
+export const BlockHeadingIcon: React.FC<SvgIconProps> = ({ size = 14, className, style }) => (
   <svg
     width={size}
     height={size}
@@ -64,8 +64,8 @@ export const CapacitiesHierarchyIcon: React.FC<SvgIconProps> = ({ size = 14, cla
   </svg>
 );
 
-/** Minimal Capacities "99" quote mark icon. */
-export const CapacitiesQuoteIcon: React.FC<SvgIconProps> = ({ size = 14, className, style }) => (
+/** Quote icon for block actions. */
+export const BlockQuoteIcon: React.FC<SvgIconProps> = ({ size = 14, className, style }) => (
   <svg
     width={size}
     height={size}
@@ -84,8 +84,8 @@ export const CapacitiesQuoteIcon: React.FC<SvgIconProps> = ({ size = 14, classNa
   </svg>
 );
 
-/** Minimal solid right-pointing toggle triangle icon matching Capacities. */
-export const CapacitiesToggleIcon: React.FC<SvgIconProps> = ({ size = 14, className, style }) => (
+/** Right-pointing triangle for toggle blocks. */
+export const BlockToggleIcon: React.FC<SvgIconProps> = ({ size = 14, className, style }) => (
   <svg
     width={size}
     height={size}
@@ -99,8 +99,8 @@ export const CapacitiesToggleIcon: React.FC<SvgIconProps> = ({ size = 14, classN
   </svg>
 );
 
-/** Minimal Capacities Group frame icon (4-corner nodes connected by subtle box). */
-export const CapacitiesGroupIcon: React.FC<SvgIconProps> = ({ size = 14, className, style }) => (
+/** Frame icon for grouping blocks. */
+export const BlockGroupIcon: React.FC<SvgIconProps> = ({ size = 14, className, style }) => (
   <svg
     width={size}
     height={size}
@@ -122,8 +122,8 @@ export const CapacitiesGroupIcon: React.FC<SvgIconProps> = ({ size = 14, classNa
   </svg>
 );
 
-/** Minimal Capacities Backspace key glyph for the Remove row right-aligned hint. */
-export const CapacitiesBackspaceIcon: React.FC<SvgIconProps> = ({ size = 14, className, style }) => (
+/** Backspace icon for the remove shortcut hint. */
+export const BackspaceIcon: React.FC<SvgIconProps> = ({ size = 14, className, style }) => (
   <svg
     width={size}
     height={size}

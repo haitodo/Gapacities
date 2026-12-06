@@ -52,8 +52,8 @@ import io.gapacities.mobile.data.ActivityHeatmapGrid
 import io.gapacities.mobile.data.HeatmapMode
 import io.gapacities.mobile.data.HomeActivity
 import io.gapacities.mobile.data.buildActivityHeatmap
-import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
-import io.gapacities.mobile.ui.theme.resolveCapacitiesAccent
+import io.gapacities.mobile.ui.theme.LocalStudioColors
+import io.gapacities.mobile.ui.theme.resolveAccentColors
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -82,7 +82,7 @@ internal fun ActivityHeatmapCard(
     onRetry: () -> Unit,
     onOpenDay: (LocalDate, Boolean) -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val shape = RoundedCornerShape(14.dp)
     var mode by rememberSaveable { mutableStateOf(HeatmapMode.All) }
     var selectedYear by rememberSaveable { mutableStateOf<Int?>(null) }
@@ -90,7 +90,7 @@ internal fun ActivityHeatmapCard(
     var showYears by remember { mutableStateOf(false) }
     var showColors by remember { mutableStateOf(false) }
     val year = selectedYear?.takeIf { activity?.availableYears?.contains(it) == true }
-    val accent = selectedColor?.let { resolveCapacitiesAccent(it, cap.mode.isDark).fg } ?: cap.accentPrimary
+    val accent = selectedColor?.let { resolveAccentColors(it, cap.mode.isDark).fg } ?: cap.accentPrimary
 
     Column(
         modifier = Modifier.fillMaxWidth().padding(top = 12.dp).clip(shape)
@@ -132,7 +132,7 @@ internal fun ActivityHeatmapCard(
                     }
                     DropdownMenu(expanded = showColors, onDismissRequest = { showColors = false }) {
                         heatmapColors.forEach { (color, label) ->
-                            val swatch = color?.let { resolveCapacitiesAccent(it, cap.mode.isDark).fg } ?: cap.accentPrimary
+                            val swatch = color?.let { resolveAccentColors(it, cap.mode.isDark).fg } ?: cap.accentPrimary
                             DropdownMenuItem(
                                 text = { Text(label) },
                                 leadingIcon = { Box(Modifier.size(16.dp).background(swatch, CircleShape)) },
@@ -201,7 +201,7 @@ private fun ActivityGrid(
     accent: Color,
     onOpenDay: (LocalDate, Boolean) -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val visibleWeeks = ((maxWidth - weekdayWidth).value / cellSize.value).toInt().coerceAtLeast(1)
         val todayWeek = grid.weeks.indexOfFirst { week -> week.any { it.date == today && it.isInteractive } }
@@ -253,7 +253,7 @@ private fun ActivityCell(
     accent: Color,
     onOpenDay: (LocalDate, Boolean) -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val tap = if (cell.isInteractive) {
         val description = buildList {
             add(cell.date.format(dayDescription))
@@ -285,7 +285,7 @@ private fun ActivityCell(
 
 @Composable
 private fun activityColor(level: Int, accent: Color): Color {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val fraction = when (level) {
         1 -> 0.22f
         2 -> 0.42f

@@ -1,4 +1,4 @@
-/* ==================== APP SHELL (CAPACITIES INSET STUDIO FRAME) ==================== */
+/* ==================== APP SHELL ==================== */
 .app-shell {
   display: flex;
   flex-direction: column;
@@ -267,7 +267,7 @@
   background: var(--border-el-hover);
 }
 
-/* ==================== LEFT SIDEBAR (AUTHENTIC CAPACITIES) ==================== */
+/* ==================== LEFT SIDEBAR ==================== */
 .left-sidebar {
   width: var(--sidebar-w);
   background: var(--bg-back);
@@ -315,7 +315,7 @@
   text-overflow: ellipsis;
 }
 
-/* Capacities Quick Access Row (+ New | Search) */
+/* Quick access row (New and Search) */
 .sidebar-quick-actions {
   display: flex;
   align-items: center;
@@ -532,7 +532,7 @@ body.is-dragging-sidebar-types * {
   background: var(--bg-hover);
   color: var(--text-primary);
 }
-/* Capacities Monochrome Active Nav Item (neutral warm pill, crisp primary text!) */
+/* Active navigation item */
 .nav-item.active {
   background: var(--bg-el-subtle);
   color: var(--text-primary);
@@ -597,7 +597,7 @@ body.is-dragging-sidebar-types * {
   color: var(--text-button-primary);
 }
 
-/* Capacities Soft Pastel Rounded Square Icon Badge */
+/* Rounded icon badge */
 .type-icon-pill {
   width: 20px;
   height: 20px;
@@ -615,7 +615,7 @@ body.is-dragging-sidebar-types * {
   flex-shrink: 0;
 }
 
-/* Capacities Clean Bottom Utility Bar (Settings, Theme, Focus, Local Vault Pill) */
+/* Bottom utility bar */
 .sidebar-footer {
   padding: 6px 10px 4px;
   display: flex;
@@ -677,7 +677,7 @@ body.is-dragging-sidebar-types * {
   position: relative;
 }
 
-/* Capacities Signature Right-Edge Vertical Utility Rail */
+/* Right-side utility bar */
 .right-utility-rail {
   width: 34px;
   border-left: 1px solid var(--border-subtle);
@@ -743,7 +743,7 @@ body.is-dragging-sidebar-types * {
   position: relative;
 }
 
-/* ==================== CAPACITIES BUTTON SYSTEM (MONOCHROME REFINED) ==================== */
+/* ==================== BUTTON STYLES ==================== */
 .segmented {
   display: inline-flex;
   align-items: center;
@@ -778,7 +778,7 @@ body.is-dragging-sidebar-types * {
   box-shadow: var(--shadow-xs);
 }
 
-/* Capacities Underline Tab Bar (for Database views & Calendar sub-tabs) */
+/* Underlined tabs for database and calendar views */
 .cap-tab-bar {
   display: flex;
   align-items: center;
@@ -850,7 +850,7 @@ body.is-dragging-sidebar-types * {
   cursor: not-allowed;
 }
 
-/* Capacities Signature Monochrome High-Contrast Primary CTA */
+/* High-contrast primary button */
 .btn-primary {
   background: var(--bg-button-primary);
   border-color: var(--border-button-primary);
@@ -920,7 +920,7 @@ body.is-dragging-sidebar-types * {
   color: var(--text-primary);
 }
 
-/* ==================== OBJECT PAGE LAYOUTS (EXACT CAPACITIES ANATOMY) ==================== */
+/* ==================== OBJECT PAGE LAYOUTS ==================== */
 .object-page-container {
   padding: 28px 44px 120px;
   margin: 0 auto;
@@ -933,7 +933,7 @@ body.is-dragging-sidebar-types * {
   max-width: 1120px;
 }
 
-/* Wide Cinematic Cover Banner (Capacities "Japan 2026" Style) */
+/* Wide cover banner */
 .object-cover-banner {
   position: relative;
   width: 100%;
@@ -1122,7 +1122,7 @@ body.is-dragging-sidebar-types * {
   margin-bottom: 20px;
 }
 
-/* Capacities Eyebrow Row ([Type ⌄]  Collections  Add cover) */
+/* Type, collections, and cover controls */
 .object-eyebrow-row {
   display: flex;
   align-items: center;
@@ -1187,7 +1187,7 @@ body.is-dragging-sidebar-types * {
   opacity: 0.5;
 }
 
-/* Capacities Pastel Rectangular-Rounded Tag Chips */
+/* Pastel tag chips */
 .tags-row {
   display: flex;
   flex-wrap: wrap;
@@ -1213,7 +1213,7 @@ body.is-dragging-sidebar-types * {
   filter: brightness(0.94);
 }
 
-/* Capacities Clean Stacked Hairline Properties Table ("Japan 2026" style!) */
+/* Stacked properties table */
 .cap-props-table {
   border-top: 1px solid var(--border-subtle);
   margin: 6px 0 22px;
@@ -1303,7 +1303,7 @@ body.is-dragging-sidebar-types * {
   opacity: 1;
 }
 
-/* ==================== CAPACITIES BLOCK EDITOR ==================== */
+/* ==================== BLOCK EDITOR ==================== */
 .block-editor {
   display: flex;
   flex-direction: column;
@@ -1429,7 +1429,7 @@ body.is-dragging-sidebar-types * {
   }
 }
 
-/* Authentic Capacities Left Gutter Block Handles (+ insert & 6-dot drag/menu) */
+/* Block insert and drag handles in the left gutter */
 .block-controls {
   position: absolute;
   right: 100%;
@@ -1506,7 +1506,7 @@ body.is-dragging-sidebar-types * {
   background: var(--bg-el);
 }
 
-/* Authentic Capacities Block Context Menu & Flyout Submenu */
+/* Block context menu and submenu */
 .cap-block-menu {
   position: fixed;
   z-index: 75;
@@ -1620,7 +1620,7 @@ body.is-dragging-sidebar-types * {
   margin: 5px 6px;
 }
 
-/* Authentic Capacities Bottom Floating Block Selection Rail */
+/* Floating block selection actions */
 .block-selection-rail {
   position: fixed;
   z-index: 68;
@@ -1850,7 +1850,7 @@ body.is-dragging-blocks * {
   opacity: 0.5;
 }
 
-/* Rich Display Mode — Authentic Capacities Underlined Inline Object Mentions! */
+/* Underlined object mentions in rich display mode */
 .block-rich-display {
   width: 100%;
   color: var(--text-primary);
@@ -1867,7 +1867,7 @@ body.is-dragging-blocks * {
   opacity: 0.5;
 }
 
-/* Real Capacities Inline Mention: Tiny colored icon + clean underlined text (zero chunky pill!) */
+/* Inline mention icon and underlined label */
 .inline-mention {
   display: inline-flex;
   align-items: center;
@@ -2290,7 +2290,7 @@ li.ProseMirror-selectednode:after {
   color: var(--text-primary);
 }
 
-/* Floating Selection Formatting Bar (Capacities .panel-chrome-group style) */
+/* Floating formatting toolbar */
 .selection-toolbar {
   position: fixed;
   z-index: 60;
@@ -2483,7 +2483,7 @@ li.ProseMirror-selectednode:after {
   background: var(--bg-el-subtle);
 }
 
-/* Capacities Code Block with Line Numbers */
+/* Code block with line numbers */
 .block-code-card {
   background: var(--bg-code);
   border: 1px solid var(--border-base);
@@ -2707,7 +2707,7 @@ li.ProseMirror-selectednode:after {
   opacity: 0.35;
 }
 
-/* Refined Capacities-style active cell surface (no harsh Win32 blue outline) */
+/* Active table cell */
 .pm-markdown-table th.is-editing,
 .pm-markdown-table td.is-editing {
   background: var(--cell-active-bg);
@@ -3224,7 +3224,7 @@ li.ProseMirror-selectednode:after {
   background: var(--bg-el);
 }
 
-/* Popover menus (Capacities Unified AppMenu) */
+/* Popover menus */
 .popover-backdrop {
   position: fixed;
   inset: 0;
@@ -3423,7 +3423,7 @@ li.ProseMirror-selectednode:after {
   border: 1px solid var(--border-subtle);
 }
 
-/* Gallery View (Capacities Clean Structured Cards) */
+/* Gallery view cards */
 .data-gallery {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(256px, 1fr));
@@ -3726,7 +3726,7 @@ li.ProseMirror-selectednode:after {
   padding: 4px 12px 48px 18px;
 }
 
-/* ==================== RIGHT SIDE PANEL & CAPACITIES OBJECT INSPECTOR ==================== */
+/* ==================== RIGHT SIDE PANEL AND OBJECT INSPECTOR ==================== */
 .right-sidepanel {
   width: var(--sidepanel-w);
   background: var(--bg-base);
@@ -3845,7 +3845,7 @@ li.ProseMirror-selectednode:after {
   width: 820px;
 }
 
-/* Dedicated Capacities Add Weblink Modal */
+/* Add Weblink dialog */
 .weblink-url-input-wrap {
   display: flex;
   align-items: center;
@@ -4180,7 +4180,7 @@ li.ProseMirror-selectednode:after {
 }
 
 
-/* ==================== CAPACITIES SIDEBAR + NEW PILL & SEARCH SQUARE ==================== */
+/* ==================== SIDEBAR NEW AND SEARCH CONTROLS ==================== */
 .sidebar-new-pill {
   flex: 1;
   height: 32px;
@@ -4225,7 +4225,7 @@ li.ProseMirror-selectednode:after {
   color: var(--text-primary);
 }
 
-/* ==================== CAPACITIES 2-PANE SETTINGS CENTER ==================== */
+/* ==================== TWO-PANE SETTINGS ==================== */
 .settings-modal {
   width: 940px;
   max-width: 94vw;
@@ -4541,7 +4541,7 @@ li.ProseMirror-selectednode:after {
   border-top: 1px solid var(--border-subtle);
 }
 
-/* Visual Theme Preview Cards (Exact Capacities "Abc" 4-Theme Selector!) */
+/* Theme preview cards */
 .theme-preview-grid {
   display: grid;
   grid-template-columns: repeat(2, 168px);
@@ -4706,7 +4706,7 @@ li.ProseMirror-selectednode:after {
   gap: 16px;
 }
 
-/* ==================== CAPACITIES TOP-RIGHT DATABASE FILTER / SORT / LAYOUT BAR ==================== */
+/* ==================== DATABASE VIEW CONTROLS ==================== */
 .db-header-row {
   padding: 16px 24px 10px;
   display: flex;
@@ -4800,7 +4800,7 @@ li.ProseMirror-selectednode:after {
   font-weight: 550;
 }
 
-/* Signature Capacities Grouped Top-Right Filter / Sort / Group / Layout / Display Pill Bar */
+/* Filter, sort, group, layout, and display controls */
 .db-controls-right {
   display: flex;
   align-items: center;
@@ -4874,7 +4874,7 @@ li.ProseMirror-selectednode:after {
   font-weight: 700;
 }
 
-/* Filter Builder Popover (Capacities "where + Filter" bar) */
+/* Filter builder popover */
 .filter-popover {
   position: absolute;
   top: 38px;
@@ -4914,7 +4914,7 @@ li.ProseMirror-selectednode:after {
   box-shadow: var(--focus-ring);
 }
 
-/* Group Section Header (Capacities "Other  3") */
+/* Group header with item count */
 .db-group-section {
   margin-bottom: 22px;
 }
@@ -4956,7 +4956,7 @@ li.ProseMirror-selectednode:after {
   gap: 10px;
 }
 
-/* Authentic Capacities Weblink Card Inset Thumbnail */
+/* Inset weblink card thumbnail */
 .weblink-card-inset-thumb {
   margin: 0 10px;
   height: 148px;
@@ -4991,7 +4991,7 @@ li.ProseMirror-selectednode:after {
   color: var(--text-muted);
 }
 
-/* Authentic Capacities Full-Width Weblink Hero Banner (Object Page) */
+/* Full-width weblink banner on object pages */
 .weblink-banner-shell {
   border-radius: var(--radius-lg);
   border: 1px solid var(--border-base);

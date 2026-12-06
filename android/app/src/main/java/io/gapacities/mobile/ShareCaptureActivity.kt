@@ -24,9 +24,9 @@ import androidx.lifecycle.lifecycleScope
 import io.gapacities.mobile.bridge.GapacitiesNative
 import io.gapacities.mobile.data.GapacitiesParsers
 import io.gapacities.mobile.ui.components.HardenedIncognitoEditText
-import io.gapacities.mobile.ui.theme.CapacitiesThemeMode
+import io.gapacities.mobile.ui.theme.StudioThemeMode
 import io.gapacities.mobile.ui.theme.GapacitiesTheme
-import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
+import io.gapacities.mobile.ui.theme.LocalStudioColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
@@ -66,8 +66,8 @@ class ShareCaptureActivity : ComponentActivity() {
         }
 
         setContent {
-            GapacitiesTheme(mode = CapacitiesThemeMode.DarkDimmed) {
-                val cap = LocalCapacitiesColors.current
+            GapacitiesTheme(mode = StudioThemeMode.DarkDimmed) {
+                val cap = LocalStudioColors.current
                 var title by remember {
                     mutableStateOf(
                         sharedSubject.ifBlank {

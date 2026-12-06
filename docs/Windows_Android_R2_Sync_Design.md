@@ -8,7 +8,7 @@
 
 | 設計軸 | 比較候補と棄却理由 | v3 最終採用仕様 |
 | --- | --- | --- |
-| **共通コアと Android UI** | Tauri Android（システム WebView 共有）は 150 MB 超の Chromium/V8 JIT 攻撃面・二重ヒープ平文残存・日本語フリック IME の不安定さを抱える。一方、TS 側にシリアライザを残したまま UI だけ別実装すると往復編集で AST が破損する。 | **Canonical Block AST と Markdown/テーブル変換を純 Rust 共通クレート（`crates/gapacities-core`）へ単一正本化**し、Windows は React + ProseMirror、**Android は WebView ゼロの Kotlin + Jetpack Compose ネイティブ UI**（Capacities Mobile の操作体系を踏襲）とする。 |
+| **共通コアと Android UI** | Tauri Android（システム WebView 共有）は 150 MB 超の Chromium/V8 JIT 攻撃面・二重ヒープ平文残存・日本語フリック IME の不安定さを抱える。一方、TS 側にシリアライザを残したまま UI だけ別実装すると往復編集で AST が破損する。 | **Canonical Block AST と Markdown/テーブル変換を純 Rust 共通クレート（`crates/gapacities-core`）へ単一正本化**し、Windows は React + ProseMirror、**Android は WebView ゼロの Kotlin + Jetpack Compose ネイティブ UI** とする。 |
 | **ブロック順序と移動** | ① 現行 `db/objects.rs` はフロントエンドの LIS 結果を旧 `sort_key` で上書きする欠陥と、単一 `hlc` による移動・本文編集の干渉があった。<br/>② Loro `MovableList` は内部 `PeerID` 偽装検査の困難性、カラムナ展開攻撃面、ページ間移動の非対応、二重バックアップ負担（旧 §8.3）を伴う。 | **純 Safe Rust（`#![forbid(unsafe_code)]`）の「Rust 側 LIS ＋ 一意接尾辞 Fractional Indexing（`<mid>0<非ゼロBase61(writer_ord, seq)>`）＋ `placement_hlc` / `content_hlc` 分離」** を採用。同時挿入・間への再挿入・同時移動・別ページ移動・移動と本文修正の並行がすべて重複ゼロ・外部 CRDT 依存ゼロで一意収束する。 |
 | **削除の物理消去と Edit-Wins** | 正本テーブルを論理削除化すると、完全削除後も DB とバックアップに機密平文が残り続け、GC トリガーも壊れる。逆に単純な物理削除のみでは圏外の並行編集時に未編集ブロックが失われる。 | **Causal-Frontier Purge ＋ Editing-Peer Rescue**。完全削除時は即座に SQL 物理 `DELETE`（`secure_delete = ON` ゼロ消去）＋ 平文を含まない `PurgeOp(id, observed_frontier)` を記録。並行編集していた端末は必ず削除前の全ブロックを保持しているため、未観測編集検知時に `RescueRestoreOp` で欠損なく自動救出する。 |
 | **インラインタグと機密鍵分離** | 現行はインラインタグが生文字列 `#name` のため、タグ名変更で全ブロック＋機密ノートまで復号書き換えが必要となり、機密鍵の独立ロックを阻害していた。 | インラインタグを `@メンション` と同様の **安定 ID 参照（`#[[tag_id\|label]]` / AST `tagId`）** に刷新。タグ名変更を O(1) にし、**機密領域の独立セッション（`ConfidentialSession`）ロック** と通常同期の継続を完全両立させる。 |
@@ -126,7 +126,7 @@ Gapacities/
 
 ---
 
-## 6. Android アプリ設計仕様（Capacities Mobile 準拠 UI × 最高水準 OS 防御）
+## 6. Android アプリの UI と OS レベルの保護
 
 ### 6.1 セキュリティ・OS 境界の必須要件
 1. **メモリ保護**: `LockedKey` は `sysconf(_SC_PAGESIZE)`（**Android 15+ 16 KB ページサイズ必須対応**）でページ境界確保し、`mmap(MAP_PRIVATE | MAP_ANONYMOUS)` + `mlock()`（zram 圧縮スワップへの鍵流出阻止）+ `madvise(MADV_DONTDUMP)` + リリース時 `prctl(PR_SET_DUMPABLE, 0)` を適用する。
@@ -144,8 +144,8 @@ Gapacities/
    - ボールトは `noBackupFilesDir` に配置し、`allowBackup="false"` および `<data-extraction-rules>` で `<cloud-backup>` と **`<device-transfer>`（端末間ケーブル移行）の双方から全データを除外**する。
 5. **NDK バイナリ防御**: `aarch64-linux-android` ビルドに `-Wl,-z,max-page-size=16384`、`-mbranch-protection=standard`（ARMv8.3 PAC/BTI）、`_FORTIFY_SOURCE=2`、TLS 1.3（`rustls`）を適用する。
 
-### 6.2 Capacities Mobile を踏襲した UI / UX 構成（Jetpack Compose）
-Capacities Mobile（1.74 系）の軽快な片手操作と OKLCH 4 テーマ（Light / Light Dimmed / Dark Dimmed / Pure Dark）・18 色パレットを忠実に再現する。
+### 6.2 片手で操作しやすい画面構成（Jetpack Compose）
+下部に主要操作をまとめ、OKLCH の4テーマ（Light / Light Dimmed / Dark Dimmed / Pure Dark）と18色のパレットを用意する。
 - **下部フローティング・グラスナビゲーションバー（タップ ＋ 300ms 長押しアクション）**:
   1. **オブジェクト一覧**: 全件、ピン留め、タイプ別、コレクション別の一覧（**長押し**: スペース切替）。
   2. **ホーム**: 今日の日誌、アクティビティのヒートマップ、活動統計、最近の作成・更新、未完了タスク、過去の同日、再発見。

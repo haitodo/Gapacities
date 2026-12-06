@@ -194,7 +194,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
   }
 
-  // 4. Instant Create from Query (Capacities signature!)
+  // 4. Create an object from the search query
   if (trimmed && !isUrl && !isHashMode) {
     const quickTypes = bootstrap.objectTypes
       .filter((t) => ["page", "concept", "task", "project", "book"].includes(t.slug))

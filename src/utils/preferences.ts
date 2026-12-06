@@ -1,5 +1,5 @@
 import type { DataViewMode, ObjectType } from "../types/models";
-import type { CapacitiesColorKey } from "./palette";
+import type { PaletteColorKey } from "./palette";
 
 export type ThemeId = "light" | "light-dimmed" | "dark" | "dark-dimmed";
 export type FontPreset = "sans" | "serif" | "mono";
@@ -24,7 +24,7 @@ export type HeatmapColorId =
 
 export interface HeatmapColorOption {
   id: HeatmapColorId;
-  colorKey: CapacitiesColorKey;
+  colorKey: PaletteColorKey;
   hex: string;
 }
 

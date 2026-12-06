@@ -20,8 +20,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.gapacities.mobile.data.ObjectDetailUi
 import io.gapacities.mobile.ui.components.WorkspaceGlyph
-import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
-import io.gapacities.mobile.ui.theme.resolveCapacitiesAccent
+import io.gapacities.mobile.ui.theme.LocalStudioColors
+import io.gapacities.mobile.ui.theme.resolveAccentColors
 
 private data class LinkNode(val id: String, val title: String, val icon: String, val color: String)
 
@@ -32,7 +32,7 @@ private val nodeSlots = listOf(
 
 @Composable
 internal fun ObjectLinkDiagram(detail: ObjectDetailUi, onOpenObject: (String) -> Unit) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val obj = detail.objectSummary
     val neighbors = (
         detail.outgoingLinks.map { LinkNode(it.id, it.title, it.icon ?: it.typeIcon, it.typeColor) } +
@@ -77,7 +77,7 @@ internal fun ObjectLinkDiagram(detail: ObjectDetailUi, onOpenObject: (String) ->
             }
             displayed.forEachIndexed { index, node ->
                 val slot = nodeSlots[index]
-                val accent = resolveCapacitiesAccent(node.color, cap.mode.isDark)
+                val accent = resolveAccentColors(node.color, cap.mode.isDark)
                 Box(
                     modifier = Modifier
                         .offset(x = travelX * slot.x, y = travelY * slot.y)

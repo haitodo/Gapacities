@@ -10,7 +10,7 @@ import io.gapacities.mobile.GapacitiesApp
 import io.gapacities.mobile.bridge.GapacitiesNative
 import io.gapacities.mobile.data.*
 import io.gapacities.mobile.security.SensitiveClipboardHelper
-import io.gapacities.mobile.ui.theme.CapacitiesThemeMode
+import io.gapacities.mobile.ui.theme.StudioThemeMode
 import io.gapacities.mobile.ui.theme.accentColorForStorage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -47,7 +47,7 @@ data class StudioUiState(
     val isBooting: Boolean = true,
     val isStrongBoxBacked: Boolean = false,
     val security: SecurityStatusUi? = null,
-    val themeMode: CapacitiesThemeMode = CapacitiesThemeMode.DarkDimmed,
+    val themeMode: StudioThemeMode = StudioThemeMode.DarkDimmed,
     val currentTab: MobileTab = MobileTab.Home,
     val showSpaceOverview: Boolean = false,
 
@@ -163,17 +163,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(bannerMessage = null) }
     }
 
-    fun setThemeMode(mode: CapacitiesThemeMode) {
+    fun setThemeMode(mode: StudioThemeMode) {
         _uiState.update { it.copy(themeMode = mode) }
     }
 
     fun toggleTheme() {
         _uiState.update {
             val mode = when (it.themeMode) {
-                CapacitiesThemeMode.Light -> CapacitiesThemeMode.Dark
-                CapacitiesThemeMode.LightDimmed -> CapacitiesThemeMode.DarkDimmed
-                CapacitiesThemeMode.DarkDimmed -> CapacitiesThemeMode.LightDimmed
-                CapacitiesThemeMode.Dark -> CapacitiesThemeMode.Light
+                StudioThemeMode.Light -> StudioThemeMode.Dark
+                StudioThemeMode.LightDimmed -> StudioThemeMode.DarkDimmed
+                StudioThemeMode.DarkDimmed -> StudioThemeMode.LightDimmed
+                StudioThemeMode.Dark -> StudioThemeMode.Light
             }
             it.copy(themeMode = mode)
         }

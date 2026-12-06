@@ -27,8 +27,8 @@ import io.gapacities.mobile.security.SensitiveClipboardHelper
 import io.gapacities.mobile.ui.StudioUiState
 import io.gapacities.mobile.ui.components.HardenedIncognitoEditText
 import io.gapacities.mobile.ui.components.PairingQrScannerDialog
-import io.gapacities.mobile.ui.theme.CapacitiesThemeMode
-import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
+import io.gapacities.mobile.ui.theme.StudioThemeMode
+import io.gapacities.mobile.ui.theme.LocalStudioColors
 
 @Composable
 fun VaultLockScreen(
@@ -36,7 +36,7 @@ fun VaultLockScreen(
     onUnlockHardware: () -> Unit,
     onUnlockTwoFactor: (String) -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val sec = state.security
     val isTwoFactor = sec?.protectionMode == "two_factor" || sec?.passphraseEnabled == true
     var passphrase by remember { mutableStateOf("") }
@@ -129,7 +129,7 @@ fun VaultLockScreen(
 @Composable
 fun SecurityAndSyncScreen(
     state: StudioUiState,
-    onSelectTheme: (CapacitiesThemeMode) -> Unit,
+    onSelectTheme: (StudioThemeMode) -> Unit,
     onRequestBiometricStepUp: () -> Unit,
     onLockConfidential: () -> Unit,
     onLockFullVault: () -> Unit,
@@ -144,7 +144,7 @@ fun SecurityAndSyncScreen(
     onRevokeMember: (String) -> Unit,
     onRecoverFromShamir: (String, String, String, String, String) -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val context = LocalContext.current
     val sec = state.security
     val sync = state.syncStatus
@@ -247,14 +247,14 @@ fun SecurityAndSyncScreen(
             }
         }
 
-        // 2. Capacities 4-Theme Selector
+        // 2. Appearance
         item {
-            SectionCard(title = "🎨 Capacities テーマ外観") {
+            SectionCard(title = "🎨 テーマと配色") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    CapacitiesThemeMode.entries.forEach { mode ->
+                    StudioThemeMode.entries.forEach { mode ->
                         val selected = state.themeMode == mode
                         Box(
                             modifier = Modifier
@@ -739,7 +739,7 @@ fun SecurityAndSyncScreen(
 
 @Composable
 private fun SyncMemberRow(member: MemberPublicUi, isSelf: Boolean, onRevokeMember: (String) -> Unit) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val active = member.status == "active"
     val deviceIcon = if (member.platform == "windows") "💻" else "📱"
     val deviceName = if (isSelf) "${member.displayName} (この端末)" else member.displayName
@@ -783,7 +783,7 @@ private fun PendingJoinSasCard(
     onRescanQr: () -> Unit,
     onCancelPendingJoin: () -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val failedRelay = relaySubmitted == false
     Column(
         modifier = Modifier
@@ -866,7 +866,7 @@ private fun SectionCard(
     title: String,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -892,7 +892,7 @@ private fun KeyValueRow(
     value: String,
     accent: Color? = null,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -916,7 +916,7 @@ private fun HardenedFieldBox(
     singleLine: Boolean = true,
     isPassword: Boolean = false,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     Box(
         modifier = Modifier
             .fillMaxWidth()

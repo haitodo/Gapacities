@@ -196,7 +196,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
       });
   }, [bootstrap.activeSpace.id, centerObjectId, includeTags, includeDaily, includeHighlights, wake, onToast]);
 
-  // Grow-over-time timeline animation (Capacities signature feature)
+  // Timeline animation showing how the graph grows
   useEffect(() => {
     if (!playing) return;
     const id = window.setInterval(() => {

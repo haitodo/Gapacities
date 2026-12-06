@@ -25,7 +25,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
-import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
+import io.gapacities.mobile.ui.theme.LocalStudioColors
 
 internal val StudioControlShape = RoundedCornerShape(18.dp)
 
@@ -33,7 +33,7 @@ internal data class StudioMode(val label: String, val icon: ImageVector)
 
 @Composable
 internal fun Modifier.studioChrome(shape: Shape = StudioControlShape): Modifier {
-    val colors = LocalCapacitiesColors.current
+    val colors = LocalStudioColors.current
     return this
         .shadow(2.dp, shape, clip = false)
         .clip(shape)
@@ -67,7 +67,7 @@ internal fun StudioHeaderButton(
     icon: ImageVector,
     label: String,
     onClick: () -> Unit,
-    tint: Color = LocalCapacitiesColors.current.textPrimary,
+    tint: Color = LocalStudioColors.current.textPrimary,
     framed: Boolean = true,
     iconSize: Dp = 22.dp,
 ) {
@@ -82,7 +82,7 @@ internal fun StudioHeaderButton(
 
 @Composable
 internal fun StudioModePicker(modes: List<StudioMode>, selectedIndex: Int, onSelect: (Int) -> Unit) {
-    val colors = LocalCapacitiesColors.current
+    val colors = LocalStudioColors.current
     Row(
         modifier = Modifier
             .widthIn(max = 204.dp)

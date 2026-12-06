@@ -40,7 +40,7 @@ import io.gapacities.mobile.data.BlockUi
 import io.gapacities.mobile.data.ObjectSummaryUi
 import io.gapacities.mobile.data.verifiedRichBody
 import io.gapacities.mobile.ui.components.WorkspaceGlyph
-import io.gapacities.mobile.ui.theme.LocalCapacitiesColors
+import io.gapacities.mobile.ui.theme.LocalStudioColors
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -53,7 +53,7 @@ internal fun StructuredBlockPreview(
     onOpenLinkedObject: (String) -> Unit,
     linkedObject: ObjectSummaryUi? = null,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val props = remember(block.rawPropsJson) {
         runCatching { JSONObject(block.rawPropsJson) }.getOrElse { JSONObject() }
     }
@@ -84,7 +84,7 @@ internal fun StructuredBlockPreview(
 
 @Composable
 private fun TablePreview(block: BlockUi, props: JSONObject) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val headers = props.optJSONArray("headers")
     if (headers == null || headers.length() == 0) {
         Text(
@@ -134,7 +134,7 @@ private fun TablePreviewRow(
     header: Boolean = false,
     shaded: Boolean = false,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val background = when {
         header -> Modifier.background(cap.bgElevated)
         shaded -> Modifier.background(cap.bgElevated.copy(alpha = 0.48f))
@@ -167,7 +167,7 @@ private fun TablePreviewRow(
 
 @Composable
 private fun TogglePreview(block: BlockUi, props: JSONObject, onOpenLinkedObject: (String) -> Unit) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val details = (props.opt("details") as? String).orEmpty()
     val collapsed = props.optBoolean("collapsed", false)
     var expanded by remember(block.id, collapsed) { mutableStateOf(!collapsed) }
@@ -192,7 +192,7 @@ private fun ObjectReferencePreview(
     linkedObject: ObjectSummaryUi?,
     onOpenLinkedObject: (String) -> Unit,
 ) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val id = (props.opt("refObjectId") as? String)?.takeIf {
         it.isNotBlank() && it.length <= 64 && it.none { char -> char.isWhitespace() || char.isISOControl() }
     }
@@ -214,7 +214,7 @@ private fun ObjectReferencePreview(
 
 @Composable
 private fun PreviewText(content: String, rawRich: JSONArray?, onOpenLinkedObject: (String) -> Unit) {
-    val cap = LocalCapacitiesColors.current
+    val cap = LocalStudioColors.current
     val body = remember(content, rawRich) { rawRich?.let { verifiedRichBody(content, it) } }
     if (body != null) {
         RichBlockText(body, onOpenLinkedObject)

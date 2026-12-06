@@ -73,7 +73,7 @@ import {
   resolveTemplateVariables,
 } from "../utils/templateVars";
 import { BlockContextMenu, type BlockWidthMode } from "./BlockContextMenu";
-import { CapacitiesPlusIcon, CapacitiesSixDotsIcon } from "./BlockHandleIcons";
+import { BlockInsertIcon, BlockDragHandleIcon } from "./BlockHandleIcons";
 import { BlockSelectionBar } from "./BlockSelectionBar";
 import { FileAttachmentCard, formatFileBytes, ScopedImageBlock } from "./FileAttachmentCard";
 import { CURATED_COLORS, StudioIcon } from "./Icon";
@@ -2908,7 +2908,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       });
     }, [tags]);
 
-    // Complete pointer drag selection on window mouseup (Capacities hides toolbar mid-drag, shows on release)
+    // Finish drag selection and show the formatting toolbar on pointer release
     useEffect(() => {
       const handleWindowMouseUp = () => {
         if (!isPointerSelectingRef.current) return;
@@ -3860,7 +3860,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
                 insertAdjacentBlock(activeHandleState.blockId, e.shiftKey ? "above" : "below");
               }}
             >
-              <CapacitiesPlusIcon size={15} />
+              <BlockInsertIcon size={15} />
             </button>
             <button
               ref={gripBtnRef}
@@ -3881,7 +3881,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
                 }
               }}
             >
-              <CapacitiesSixDotsIcon size={15} />
+              <BlockDragHandleIcon size={15} />
             </button>
           </div>
         )}
@@ -3892,7 +3892,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         {/* React Portals mounted into ProseMirror Image, ObjectRef, and Mention NodeViews */}
         {portalElements}
 
-        {/* Capacities Smart URL Paste Action Bar */}
+        {/* URL paste actions */}
         {urlPastePrompt && (
           <div className="paste-url-bar" style={{ marginTop: 8 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
@@ -3934,7 +3934,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           </div>
         )}
 
-        {/* Capacities Floating WYSIWYG Selection Formatting Toolbar */}
+        {/* Floating selection formatting toolbar */}
         {showSelectionToolbar &&
           typeof document !== "undefined" &&
           createPortal(
@@ -4667,7 +4667,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
             document.body,
           )}
 
-        {/* Authentic Capacities Block Context Menu */}
+        {/* Block context menu */}
         {blockMenu && activeMenuPrimaryBlock && menuTargetBlocks.length > 0 && (
           <BlockContextMenu
             anchorEl={gripBtnRef.current ?? blockMenu.anchorEl}
@@ -4694,7 +4694,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           />
         )}
 
-        {/* Authentic Capacities Bottom Floating Block Selection Rail */}
+        {/* Floating block selection actions */}
         {!dragState && selectedBlocksList.length > 0 && (
           <BlockSelectionBar
             containerEl={scrollContainerEl}
@@ -4741,7 +4741,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
                   top: dragState.pointerY + 12,
                 }}
               >
-                <CapacitiesSixDotsIcon size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                <BlockDragHandleIcon size={13} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
                 <span className="block-drag-ghost-text">{dragState.previewLabel}</span>
                 {dragState.count > 1 && (
                   <span className="block-drag-ghost-badge">{dragState.count}</span>

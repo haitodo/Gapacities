@@ -75,7 +75,6 @@ export function findTopLevelBlockById(doc: PMNode, blockId: string): TopLevelBlo
 /**
  * True when the mark covers ALL non-empty text in the current selection
  * (or is active in storedMarks / $from.marks() when collapsed).
- * Matches Capacities / Notion / Google Docs toggling semantics!
  */
 export function isMarkActive(state: EditorState, markName: InlineMarkName): boolean {
   const markType = gapacitiesSchema.marks[markName];
@@ -153,7 +152,7 @@ export function getActiveLinkRange(state: EditorState): { href: string; from: nu
 }
 
 /**
- * Toggles an inline mark using Capacities/Notion/Google Docs semantics:
+ * Toggles an inline mark:
  * - Collapsed selection: toggles storedMark so subsequent typing uses the mark.
  * - Range selection: removes mark only when the ENTIRE selection already has it;
  *   otherwise applies the mark cleanly across the full selection (even across blocks!).
@@ -797,7 +796,7 @@ export interface PopoverTriggerMatch {
 
 /**
  * Inspects the current collapsed caret inside a non-code textblock to detect
- * Capacities `/`, `+`, `@`, `[[`, `#` (and `{{` inside Template Studio) inline triggers cleanly without crossing atom nodes.
+ * Recognizes inline `/`, `+`, `@`, `[[`, `#`, and template `{{` triggers without crossing atom nodes.
  */
 export function detectPopoverTrigger(
   state: EditorState,

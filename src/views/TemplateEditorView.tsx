@@ -40,7 +40,7 @@ import type {
 } from "../types/models";
 import { getLocalTodayYmd } from "../utils/dates";
 import { enqueueObjectSave, registerFlushHandler } from "../utils/flushRegistry";
-import { CAPACITIES_PALETTE, getTagBadgeStyle, getTypeBadgeStyle } from "../utils/palette";
+import { COLOR_PALETTE, getTagBadgeStyle, getTypeBadgeStyle } from "../utils/palette";
 import { resolveObjectTypeUiConfig, type EditorPreferences } from "../utils/preferences";
 import {
   TEMPLATE_VARIABLE_PRESETS,
@@ -1338,7 +1338,7 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
                     padding: "4px 6px 8px",
                   }}
                 >
-                  {CAPACITIES_PALETTE.map((c) => (
+                  {COLOR_PALETTE.map((c) => (
                     <button
                       key={c.key}
                       type="button"
@@ -1604,7 +1604,7 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
         )}
       </div>
 
-      {/* ==================== SCROLLABLE BLUEPRINT BODY (LAYOUT-FAITHFUL) ==================== */}
+      {/* ==================== SCROLLABLE TEMPLATE BODY ==================== */}
       <div className="view-scroll">
         {pageLayout === "index_card" ? (
           <div className="layout-index-card-bg">

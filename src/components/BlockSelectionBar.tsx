@@ -26,10 +26,10 @@ import type { BlockType } from "../types/models";
 import { countSelectedBlockStats, type BlockLike } from "../utils/blockDnd";
 import type { BlockWidthMode } from "./BlockContextMenu";
 import {
-  CapacitiesGroupIcon,
-  CapacitiesHierarchyIcon,
-  CapacitiesQuoteIcon,
-  CapacitiesToggleIcon,
+  BlockGroupIcon,
+  BlockHeadingIcon,
+  BlockQuoteIcon,
+  BlockToggleIcon,
 } from "./BlockHandleIcons";
 
 type BarPopoverKind = "hierarchy" | "list" | "width";
@@ -54,7 +54,7 @@ export interface BlockSelectionBarProps {
 }
 
 /**
- * Authentic Capacities bottom floating action rail (`panel-chrome-rail-bottom`)
+ * Floating action toolbar (`panel-chrome-rail-bottom`)
  * displayed whenever one or more blocks are selected via the 6-dot handle or Ctrl+Shift+Click.
  */
 export const BlockSelectionBar: React.FC<BlockSelectionBarProps> = ({
@@ -181,7 +181,7 @@ export const BlockSelectionBar: React.FC<BlockSelectionBarProps> = ({
               title={t("editor.menu.hierarchyShort")}
               onClick={() => setOpenPopover((cur) => (cur === "hierarchy" ? null : "hierarchy"))}
             >
-              <CapacitiesHierarchyIcon size={13.5} />
+              <BlockHeadingIcon size={13.5} />
               <ChevronDown size={11} className="block-selection-caret" />
             </button>
             {openPopover === "hierarchy" && (
@@ -301,7 +301,7 @@ export const BlockSelectionBar: React.FC<BlockSelectionBarProps> = ({
               onToggleBlockType("toggle");
             }}
           >
-            <CapacitiesToggleIcon size={13} />
+            <BlockToggleIcon size={13} />
           </button>
 
           <button
@@ -313,7 +313,7 @@ export const BlockSelectionBar: React.FC<BlockSelectionBarProps> = ({
               onToggleBlockType("quote");
             }}
           >
-            <CapacitiesQuoteIcon size={14} />
+            <BlockQuoteIcon size={14} />
           </button>
 
           <button
@@ -425,7 +425,7 @@ export const BlockSelectionBar: React.FC<BlockSelectionBarProps> = ({
             title={t("editor.groupBtn")}
             onClick={onGroup}
           >
-            <CapacitiesGroupIcon size={13.5} />
+            <BlockGroupIcon size={13.5} />
           </button>
         )}
         <button

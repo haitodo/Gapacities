@@ -2,7 +2,7 @@
   "name": "gapacities",
   "version": "0.1.0",
   "private": true,
-  "description": "Local-first, high-security, Rust-powered object-based PKM desktop studio for Windows inspired by Capacities.",
+  "description": "Local-first object-based note-taking app for Windows and Android, with encrypted storage and optional end-to-end encrypted sync.",
   "type": "module",
   "scripts": {
     "dev": "vite",

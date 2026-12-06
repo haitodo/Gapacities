@@ -159,7 +159,7 @@ export function computeBlockDropTarget(
 }
 
 /**
- * Positions the Capacities-style Block Context Menu anchored to the 6-dot handle:
+ * Positions the block context menu anchored to the six-dot handle:
  * - Prefers opening cleanly to the LEFT of the handle so block text stays unobstructed.
  * - Automatically flips to the RIGHT when viewport space on the left is insufficient
  *   (e.g., narrow window, collapsed sidebar, or index-card/calendar layouts).
@@ -208,7 +208,7 @@ export function computeBlockMenuPosition(
 
 /**
  * Positions a flyout submenu next to its parent menu row:
- * - Prefers opening to the RIGHT of the parent menu (matching Capacities).
+ * - Prefers opening to the right of the parent menu.
  * - Flips to the LEFT if the submenu would overflow the right edge of the viewport.
  */
 export function computeSubmenuPosition(

@@ -1,6 +1,6 @@
 import type React from "react";
 
-export type CapacitiesColorKey =
+export type PaletteColorKey =
   | "gray"
   | "red"
   | "orange"
@@ -21,12 +21,12 @@ export type CapacitiesColorKey =
   | "rose";
 
 export interface PaletteColorOption {
-  key: CapacitiesColorKey;
+  key: PaletteColorKey;
   label: string;
   hex: string;
 }
 
-export const CAPACITIES_PALETTE: PaletteColorOption[] = [
+export const COLOR_PALETTE: PaletteColorOption[] = [
   { key: "gray", label: "Gray", hex: "#64748B" },
   { key: "red", label: "Red", hex: "#DC2626" },
   { key: "orange", label: "Orange", hex: "#EA580C" },
@@ -56,22 +56,22 @@ function hexToRgb(hex: string): [number, number, number] | null {
 }
 
 /**
- * Maps any hex color (stored in SQLite) to the closest of Capacities' 18 OKLCH semantic scales,
+ * Maps any hex color (stored in SQLite) to the closest of the 18 OKLCH palette colors,
  * guaranteeing razor-sharp readability in Light, Light Dimmed, Dark, and Dark Dimmed themes!
  */
-export function resolveColorKey(hex?: string | null): CapacitiesColorKey {
+export function resolveColorKey(hex?: string | null): PaletteColorKey {
   if (!hex) return "gray";
   const lower = hex.trim().toLowerCase();
-  const exact = CAPACITIES_PALETTE.find((p) => p.hex.toLowerCase() === lower);
+  const exact = COLOR_PALETTE.find((p) => p.hex.toLowerCase() === lower);
   if (exact) return exact.key;
 
   const rgb = hexToRgb(lower);
   if (!rgb) return "blue";
   const [r, g, b] = rgb;
-  let bestKey: CapacitiesColorKey = "blue";
+  let bestKey: PaletteColorKey = "blue";
   let bestDist = Number.POSITIVE_INFINITY;
 
-  for (const opt of CAPACITIES_PALETTE) {
+  for (const opt of COLOR_PALETTE) {
     const oRgb = hexToRgb(opt.hex);
     if (!oRgb) continue;
     const dr = r - oRgb[0];
@@ -86,7 +86,7 @@ export function resolveColorKey(hex?: string | null): CapacitiesColorKey {
   return bestKey;
 }
 
-/** High-contrast Capacities Tag Chip style (readable in all 4 themes!) */
+/** High-contrast tag chip style */
 export function getTagBadgeStyle(hex?: string | null): React.CSSProperties {
   const key = resolveColorKey(hex);
   return {
@@ -95,7 +95,7 @@ export function getTagBadgeStyle(hex?: string | null): React.CSSProperties {
   };
 }
 
-/** High-contrast Capacities Object Type badge style (e.g. Weblink / Page pill) */
+/** High-contrast object type badge style */
 export function getTypeBadgeStyle(hex?: string | null): React.CSSProperties {
   const key = resolveColorKey(hex);
   return {

@@ -590,7 +590,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
         style={isHighlight ? { borderLeft: `3.5px solid ${hlAccent}` } : undefined}
         onClick={(e) => handleItemClick(e, obj.id)}
       >
-        {/* Top Micro Type Eyebrow (Exact Capacities Card Header!) */}
+        {/* Object type label at the top of the card */}
         <div
           style={{
             display: "flex",
@@ -660,7 +660,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
           </div>
         </div>
 
-        {/* Inset Rounded Cover Thumbnail (Capacities Weblink & Cover Style!) */}
+        {/* Inset cover thumbnail */}
         {uiCfg.cardShowCover && obj.coverMediaId && (
           <div className={`weblink-card-inset-thumb ${uiCfg.coverFit === "contain" ? "contain" : ""}`}>
             <MediaImage mediaId={obj.coverMediaId} alt={obj.title} />
@@ -712,7 +712,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
             </div>
           )}
 
-          {/* Weblink Domain + External Open Row (Exact Capacities Weblink Card Footer!) */}
+          {/* Weblink domain and external-open action */}
           {isWeblink && urlVal && (
             <div
               style={{
@@ -793,7 +793,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
             </div>
           )}
 
-          {/* Bottom Hairline Tags Strip (Capacities exact "🏷 Empty" or High-Contrast Tag Chips!) */}
+          {/* Tag chips and empty state */}
           {uiCfg.cardShowTags && (
             <div className="card-tags-divider" style={{ marginTop: "auto" }}>
               <TagIcon size={11} style={{ opacity: 0.65, flexShrink: 0 }} />
@@ -1083,7 +1083,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
-      {/* ==================== ROW 1: CAPACITIES OBJECT TYPE / TAG HEADER ==================== */}
+      {/* ==================== ROW 1: OBJECT TYPE / TAG HEADER ==================== */}
       <div className="db-header-row">
         <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
           {tagItem && onBackToAllTags && (
@@ -1199,7 +1199,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
             </button>
           )}
 
-          {/* Object Type `...` Menu (Exact Capacities step_75_shot_2!) */}
+          {/* Object type actions menu */}
           <button
             className={`icon-btn ${openMenu === "more" ? "active" : ""}`}
             onClick={() => setOpenMenu((cur) => (cur === "more" ? null : "more"))}
@@ -1327,7 +1327,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
             </>
           )}
 
-          {/* Capacities High-Contrast Split Primary Button [+ New | ▾] */}
+          {/* Split button for creating objects */}
           {onCreateNew && (
             <div className="db-split-new">
               <button type="button" className="db-split-new-main" onClick={onCreateNew}>
@@ -1550,7 +1550,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
           )}
         </div>
 
-        {/* Exact Capacities Top-Right Grouped Control Pill Bar */}
+        {/* View controls */}
         <div className="db-controls-right">
           <div className="db-control-pill-group">
             {/* Count Badge */}
@@ -1625,7 +1625,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
             <Plus size={13} /> {t("db.saveQueryBtn")}
           </button>
 
-          {/* ===== POPOVER 1: FILTER BUILDER (Capacities "where + Filter") ===== */}
+          {/* ===== POPOVER 1: FILTER BUILDER ===== */}
           {openMenu === "filter" && (
             <>
               <div className="popover-backdrop" onClick={() => setOpenMenu(null)} />
@@ -2384,7 +2384,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
               ))}
             </div>
           ) : groupedBuckets ? (
-            /* Grouped Sections (Exact Capacities "Other  3" headers!) */
+            /* Grouped sections with item counts */
             <>
               {groupedBuckets.map((bucket) => {
                 const isCollapsed = collapsedGroups.has(bucket.key);
@@ -2417,7 +2417,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
             renderCollectionBlock(visibleItems)
           )}
 
-          {/* Pagination + Capacities Subtle "+ New Object" Inline Footer */}
+          {/* Pagination and inline object creation */}
           {activeSubView !== "templates" && (
             <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 14 }}>
               {!loading && visibleItems.length > 0 && onCreateNew && (

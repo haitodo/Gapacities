@@ -53,7 +53,7 @@ import type {
 import { DeleteSpaceConfirmModal } from "./DeleteSpaceConfirmModal";
 import { SyncSettingsPanel } from "./SyncSettingsPanel";
 import { AVAILABLE_ICONS, StudioIcon } from "./Icon";
-import { CAPACITIES_PALETTE, getTagBadgeStyle, getTypeBadgeStyle } from "../utils/palette";
+import { COLOR_PALETTE, getTagBadgeStyle, getTypeBadgeStyle } from "../utils/palette";
 import {
   HEATMAP_COLOR_OPTIONS,
   resolveObjectTypeUiConfig,
@@ -180,7 +180,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [archivePass, setArchivePass] = useState("");
   const [includeAttachmentsOnMd, setIncludeAttachmentsOnMd] = useState(false);
   const [capDestMode, setCapDestMode] = useState<"new" | "current">("new");
-  const [capNewSpaceName, setCapNewSpaceName] = useState("Capacities");
+  const [capNewSpaceName, setCapNewSpaceName] = useState(t("settings.capacities.newSpaceDefault"));
   const [capSkipBoilerplate, setCapSkipBoilerplate] = useState(true);
   const [capMergeWeblinkThumbs, setCapMergeWeblinkThumbs] = useState(true);
   const [capFetchWeblinkMetadata, setCapFetchWeblinkMetadata] = useState(true);
@@ -226,9 +226,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   // Quick Tag / Collection creation
   const [quickTagName, setQuickTagName] = useState("");
-  const [quickTagColor, setQuickTagColor] = useState(CAPACITIES_PALETTE[14].hex);
+  const [quickTagColor, setQuickTagColor] = useState(COLOR_PALETTE[14].hex);
   const [quickColName, setQuickColName] = useState("");
-  const [quickColColor, setQuickColColor] = useState(CAPACITIES_PALETTE[11].hex);
+  const [quickColColor, setQuickColColor] = useState(COLOR_PALETTE[11].hex);
 
   // Sync space form when active space updates
   useEffect(() => {
@@ -650,7 +650,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const report = await api.importCapacitiesDialog({
         spaceId: bootstrap.activeSpace.id,
         createNewSpace: capDestMode === "new",
-        newSpaceName: capNewSpaceName.trim() || "Capacities",
+        newSpaceName: capNewSpaceName.trim() || t("settings.capacities.newSpaceDefault"),
         sourceKind,
         skipBoilerplateAndEmptyLogs: capSkipBoilerplate,
         mergeWeblinkPreviewImages: capMergeWeblinkThumbs,
@@ -804,7 +804,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="settings-modal" onClick={(e) => e.stopPropagation()}>
-        {/* Left Settings Navigation Rail (Authentic Capacities Split Settings) */}
+        {/* Settings navigation */}
         <aside className="settings-sidebar">
           <div className="settings-search-wrap">
             <div className="search-input-wrap" style={{ minWidth: 0, width: "100%", height: 30 }}>
@@ -1513,7 +1513,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="form-field">
                     <label>{t("settings.space.color")}</label>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 7, paddingTop: 4 }}>
-                      {CAPACITIES_PALETTE.map((c) => (
+                      {COLOR_PALETTE.map((c) => (
                         <button
                           key={c.key}
                           type="button"
@@ -1773,7 +1773,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <div className="floating-popover" style={{ top: 58, left: 0, width: 220 }}>
                           <div className="popover-heading">{t("settings.types.colorsHeading")}</div>
                           <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: 6, padding: 6 }}>
-                            {CAPACITIES_PALETTE.map((c) => (
+                            {COLOR_PALETTE.map((c) => (
                               <button
                                 key={c.key}
                                 type="button"
@@ -1808,7 +1808,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 </div>
 
-                {/* Properties Section (Capacities stacked list + Add Property) */}
+                {/* Properties and add-property controls */}
                 <div className="settings-section">
                   <div style={{ fontWeight: 650, fontSize: 14, marginBottom: 3 }}>{t("settings.types.propertiesHeading")}</div>
                   <div style={{ fontSize: 12.5, color: "var(--text-muted)", marginBottom: 12 }}>
@@ -1975,7 +1975,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
 
-                {/* Templates Management Section (Capacities Object Type -> Templates) */}
+                {/* Templates for the selected object type */}
                 {editingType && (
                   <div className="settings-section">
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 4 }}>
@@ -2301,7 +2301,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
 
-                {/* Configuration Accordions (Exact Capacities "Page" & "Card view and linking"!) */}
+                {/* Page, card, and linking options */}
                 <div className="settings-section">
                   <div style={{ fontWeight: 650, fontSize: 14, marginBottom: 3 }}>{t("settings.types.configHeading")}</div>
                   <div style={{ fontSize: 12.5, color: "var(--text-muted)", marginBottom: 12 }}>
@@ -2635,7 +2635,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       value={quickTagColor}
                       onChange={(e) => setQuickTagColor(e.target.value)}
                     >
-                      {CAPACITIES_PALETTE.map((c) => (
+                      {COLOR_PALETTE.map((c) => (
                         <option key={c.key} value={c.hex}>{colorLabel(c.key, c.label)}</option>
                       ))}
                     </select>
@@ -2709,7 +2709,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       value={quickColColor}
                       onChange={(e) => setQuickColColor(e.target.value)}
                     >
-                      {CAPACITIES_PALETTE.map((c) => (
+                      {COLOR_PALETTE.map((c) => (
                         <option key={c.key} value={c.hex}>{colorLabel(c.key, c.label)}</option>
                       ))}
                     </select>
@@ -3446,7 +3446,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
-            {/* ==================== CAPACITIES MIGRATION ==================== */}
+            {/* ==================== DATA MIGRATION ==================== */}
             {section === "migration" && (
               <div>
                 <div className="settings-pane-header">
