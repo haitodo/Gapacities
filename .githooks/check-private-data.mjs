@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 
 const patternFile = ".githooks/private-data-patterns.ere";
 const messagePatterns = readFileSync(patternFile, "utf8").trimEnd().split(/\r?\n/);
+// Last commit before the reviewed lockfile was removed in 91a1c8c.
+const legacyCargoLockTip = "ceebace4ce02ff5d4001d31e103f2ae4fe467812";
 const [mode, remoteName] = process.argv.slice(2);
 const findings = new Set();
 
@@ -24,15 +26,19 @@ function reportFiles(description, paths) {
   }
 }
 
-function checkTree(revision) {
+function checkTree(revision, allowLegacyCargoLock = false) {
   const paths = revision
     ? git(["ls-tree", "-r", "--name-only", "-z", revision])
     : git(["ls-files", "--cached", "-z"]);
   if (paths) {
-    reportFiles("Ignored/local file tracked by Git:", git(
+    let ignoredPaths = git(
       ["check-ignore", "--no-index", "-z", "--stdin"],
       { input: paths, allowNoMatch: true },
-    ));
+    );
+    if (allowLegacyCargoLock) {
+      ignoredPaths = ignoredPaths.split("\0").filter((path) => path !== "src-tauri/Cargo.lock").join("\0");
+    }
+    reportFiles("Ignored/local file tracked by Git:", ignoredPaths);
   }
 
   const source = revision ? [revision] : ["--cached"];
@@ -64,8 +70,11 @@ try {
     checkTree();
   } else if (mode === "push" || mode === "history") {
     const commits = mode === "push" ? outgoingCommits() : git(["rev-list", "--all"]).trim().split("\n").filter(Boolean);
+    const legacyCargoLockCommits = mode === "history" && commits.includes(legacyCargoLockTip)
+      ? new Set(git(["rev-list", legacyCargoLockTip]).trim().split("\n"))
+      : new Set();
     for (const commit of commits) {
-      checkTree(commit);
+      checkTree(commit, legacyCargoLockCommits.has(commit));
       const match = git([
         "log", "--no-walk", "--format=%h", "-E",
         ...messagePatterns.map((pattern) => `--grep=${pattern}`), commit, "--",
