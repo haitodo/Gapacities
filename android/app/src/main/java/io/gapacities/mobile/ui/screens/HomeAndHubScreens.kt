@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -34,6 +35,7 @@ import androidx.compose.ui.unit.sp
 import io.gapacities.mobile.data.*
 import io.gapacities.mobile.ui.CalendarPanel
 import io.gapacities.mobile.ui.StudioUiState
+import io.gapacities.mobile.ui.TaskFilter
 import io.gapacities.mobile.ui.currentCalendarRead
 import io.gapacities.mobile.ui.components.HardenedIncognitoEditText
 import io.gapacities.mobile.ui.components.StudioHeader
@@ -504,37 +506,63 @@ fun CalendarAndDailyScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TasksHubScreen(
     state: StudioUiState,
     onBack: () -> Unit,
     onCreateTask: (() -> Unit)?,
-    onToggleFilterOnlyOpen: (Boolean) -> Unit,
+    onSelectFilter: (TaskFilter) -> Unit,
+    onRetry: () -> Unit,
     onToggleTask: (TaskItemUi) -> Unit,
     onOpenSourceObject: (String) -> Unit,
 ) {
     val cap = LocalCapacitiesColors.current
+    val today = LocalDate.now().toString()
+    val tasks = state.tasks
+    val selectedFilter = state.taskFilter
+    val counts = remember(tasks, today) {
+        tasks?.let { TaskFilter.entries.associateWith { filter -> it.count { task -> filter.matches(task, today) } } }
+    }
+    val visibleTasks = remember(tasks, selectedFilter, today) {
+        tasks.orEmpty().filter { selectedFilter.matches(it, today) }
+    }
 
     Scaffold(
         containerColor = cap.bgCanvas,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            StudioHeader(
-                onBack = onBack,
-                center = {
-                    Text(
-                        "タスク管理", color = cap.textPrimary,
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                },
-                end = {
-                    if (onCreateTask != null) {
-                        StudioHeaderButton(Icons.Outlined.Add, "新しいタスク", onCreateTask)
-                    } else {
-                        Spacer(Modifier.width(48.dp))
+            Column {
+                StudioHeader(
+                    onBack = onBack,
+                    center = {
+                        Text(
+                            "タスク管理", color = cap.textPrimary,
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    },
+                    end = {
+                        if (onCreateTask != null) {
+                            StudioHeaderButton(Icons.Outlined.Add, "新しいタスク", onCreateTask)
+                        } else {
+                            Spacer(Modifier.width(48.dp))
+                        }
+                    },
+                )
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp).selectableGroup(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    TaskFilter.entries.forEach { filter ->
+                        val label = counts?.get(filter)?.let { "${filter.label} ($it)" } ?: filter.label
+                        FilterChip(
+                            selected = filter == selectedFilter,
+                            onClick = { onSelectFilter(filter) },
+                            label = { Text(label) },
+                        )
                     }
-                },
-            )
+                }
+            }
         },
     ) { innerPadding ->
         LazyColumn(
@@ -544,30 +572,23 @@ fun TasksHubScreen(
             contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item {
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(cap.bgSurface)
-                            .border(1.dp, cap.borderSubtle, RoundedCornerShape(12.dp))
-                            .padding(3.dp),
+            if (state.taskLoadFailed) {
+                item {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        FilterTabSmall(
-                            text = "未完了",
-                            selected = state.tasksOnlyOpen,
-                            onClick = { onToggleFilterOnlyOpen(true) },
-                        )
-                        FilterTabSmall(
-                            text = "すべて",
-                            selected = !state.tasksOnlyOpen,
-                            onClick = { onToggleFilterOnlyOpen(false) },
-                        )
+                        Text("タスクを読み込めませんでした。", color = cap.textMuted)
+                        TextButton(onClick = onRetry) { Text("再試行") }
                     }
                 }
-            }
-
-            if (state.tasks.isEmpty()) {
+            } else if (tasks == null) {
+                item {
+                    Box(Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator()
+                    }
+                }
+            } else if (visibleTasks.isEmpty()) {
                 item {
                     Box(
                         modifier = Modifier
@@ -579,14 +600,18 @@ fun TasksHubScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
-                            text = if (state.tasksOnlyOpen) "未完了のタスクはありません 🎉" else "タスクがまだ登録されていません。",
+                            text = when (selectedFilter) {
+                                TaskFilter.Open -> "未完了のタスクはありません 🎉"
+                                TaskFilter.All -> "タスクがまだ登録されていません。"
+                                else -> "該当するタスクはありません。"
+                            },
                             fontSize = 13.sp,
                             color = cap.textMuted,
                         )
                     }
                 }
             } else {
-                items(state.tasks, key = { it.id }) { task ->
+                items(visibleTasks, key = { it.id }) { task ->
                     val ac = resolveCapacitiesAccent(task.objectTypeColor, cap.mode.isDark)
                     Row(
                         modifier = Modifier
@@ -640,25 +665,6 @@ fun TasksHubScreen(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun FilterTabSmall(text: String, selected: Boolean, onClick: () -> Unit) {
-    val cap = LocalCapacitiesColors.current
-    Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(9.dp))
-            .background(if (selected) cap.accentPrimarySoft else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-    ) {
-        Text(
-            text = text,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) cap.accentPrimary else cap.textSecondary,
-        )
     }
 }
 

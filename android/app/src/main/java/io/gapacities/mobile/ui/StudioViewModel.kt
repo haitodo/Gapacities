@@ -75,8 +75,9 @@ data class StudioUiState(
     val calendarPanel: CalendarPanel = CalendarPanel.Note,
     val calendarRead: CalendarRead? = null,
 
-    val tasksOnlyOpen: Boolean = true,
-    val tasks: List<TaskItemUi> = emptyList(),
+    val taskFilter: TaskFilter = TaskFilter.Open,
+    val tasks: List<TaskItemUi>? = null,
+    val taskLoadFailed: Boolean = false,
     val openTaskCount: Int = 0,
     val trash: TrashState? = null,
 
@@ -195,11 +196,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 activeObjectRevisions = emptyList(), objectBackstack = emptyList(),
                 startQuickNote = false, quickNoteDraft = "",
                 objectListFilter = null, objectListRead = null,
+                tasks = it.tasks.takeIf { tab == MobileTab.Tasks },
+                taskLoadFailed = false,
             )
         }
         when (tab) {
             MobileTab.Calendar -> loadCalendarForSelectedDate(_uiState.value.selectedDate)
-            MobileTab.Tasks -> loadTasks(_uiState.value.tasksOnlyOpen)
+            MobileTab.Tasks -> reloadTasks()
             MobileTab.SecuritySync -> {
                 refreshSyncAndHealth()
                 ensurePairingRendezvousPolling()
@@ -396,7 +399,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         val sec = GapacitiesParsers.parseSecurityStatus(
                             GapacitiesNative.rpcObject("unlockConfidentialSession")
                         )
-                        _uiState.update { it.copy(security = sec).dropObjectListReadOutsideScope() }
+                        _uiState.update {
+                            it.copy(security = sec, tasks = null, taskLoadFailed = false).dropObjectListReadOutsideScope()
+                        }
 
                         // If deferred confidential packs arrived while locked, apply them immediately!
                         val syncPre = GapacitiesParsers.parseSyncStatus(
@@ -440,6 +445,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             security = sec,
                             activeObject = if (dropActive) null else it.activeObject,
                             pinnedObjects = it.pinnedObjects.filterNot { pinned -> pinned.isConfidential },
+                            tasks = null,
+                            taskLoadFailed = false,
                             renderedBitmapsVersion = it.renderedBitmapsVersion + 1,
                         ).dropCalendarReadOutsideScope().dropObjectListReadOutsideScope().dropTrashOutsideScope()
                     }
@@ -474,7 +481,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             recentObjects = emptyList(),
                             objectListFilter = null,
                             objectListRead = null,
-                            tasks = emptyList(),
+                            tasks = null,
+                            taskLoadFailed = false,
                             searchHits = emptyList(),
                             calendarRead = null,
                             trash = null,
@@ -505,10 +513,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                             } else {
                                 it.copy(security = sec)
                             }
+                            val tasksInScope = !sec.isLocked && it.security?.confidentialLocked == sec.confidentialLocked
                             next.copy(
                                 pinnedObjects = if (sec.confidentialLocked) {
                                     next.pinnedObjects.filterNot { pinned -> pinned.isConfidential }
                                 } else next.pinnedObjects,
+                                tasks = it.tasks.takeIf { tasksInScope },
+                                taskLoadFailed = tasksInScope && it.taskLoadFailed,
                             ).dropCalendarReadOutsideScope().dropObjectListReadOutsideScope().dropTrashOutsideScope()
                         }
                         if (!sec.isLocked) {
@@ -535,16 +546,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val bootJson = payload.optJSONObject("bootstrap")
         if (sec.isLocked || bootJson == null) {
             _uiState.update {
-                it.copy(security = sec, calendarRead = null, objectListFilter = null, objectListRead = null, trash = null)
+                it.copy(
+                    security = sec, calendarRead = null, objectListFilter = null, objectListRead = null, trash = null,
+                    tasks = null, taskLoadFailed = false,
+                )
             }
             return
         }
         val boot = GapacitiesParsers.parseSpaceBootstrap(bootJson)
-        val openTasksArr = GapacitiesNative.rpcArray(
-            "listTasks",
-            JSONObject().put("spaceId", boot.activeSpace.id).put("onlyOpen", true)
-        )
-        val openTasks = GapacitiesParsers.parseTaskList(openTasksArr)
+        val onlyOpen = _uiState.value.currentTab != MobileTab.Tasks
+        val tasks = readTasksLocked(boot.activeSpace.id, onlyOpen)
+        val openTaskCount = tasks.count { !it.completed }
         val sync = runCatching {
             GapacitiesParsers.parseSyncStatus(GapacitiesNative.rpcObject("getSyncStatus"))
         }.getOrNull()
@@ -564,8 +576,9 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 recentObjects = boot.recentObjects,
                 homeActivityRevision = it.homeActivityRevision + 1,
                 objectListFilter = listFilter,
-                openTaskCount = openTasks.size,
-                tasks = if (it.tasksOnlyOpen) openTasks else it.tasks,
+                openTaskCount = openTaskCount,
+                tasks = if (!onlyOpen && it.currentTab == MobileTab.Tasks) tasks else null,
+                taskLoadFailed = false,
                 syncStatus = sync ?: it.syncStatus,
                 pendingJoinSasCode = when {
                     sync?.initialized == true -> null
@@ -638,6 +651,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     quickNoteDraft = "",
                     objectListFilter = null,
                     objectListRead = null,
+                    tasks = null,
+                    taskLoadFailed = false,
                 )
             }
             withContext(Dispatchers.IO) {
@@ -1310,7 +1325,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             when (current.currentTab) {
                 MobileTab.Trash -> loadTrashPage(more = false)
                 MobileTab.Calendar -> loadCalendarForSelectedDate(current.selectedDate)
-                MobileTab.Tasks -> loadTasks(current.tasksOnlyOpen)
                 else -> Unit
             }
             if (current.showSearchSheet && current.searchQuery.isNotBlank()) updateSearchQuery(current.searchQuery)
@@ -1968,21 +1982,44 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         loadCalendarForSelectedDate(nextYm.atDay(1).toString())
     }
 
-    fun loadTasks(onlyOpen: Boolean) {
-        val sid = _uiState.value.activeSpace?.id ?: return
-        _uiState.update { it.copy(tasksOnlyOpen = onlyOpen) }
+    fun selectTaskFilter(filter: TaskFilter) {
+        _uiState.update { it.copy(taskFilter = filter) }
+    }
+
+    fun reloadTasks() {
+        _uiState.update { it.copy(taskLoadFailed = false) }
         viewModelScope.launch(Dispatchers.IO) {
             app.runtimeMutex.withLock {
-                runCatching {
-                    val list = GapacitiesParsers.parseTaskList(
-                        GapacitiesNative.rpcArray(
-                            "listTasks",
-                            JSONObject().put("spaceId", sid).put("onlyOpen", onlyOpen)
-                        )
-                    )
-                    val openCount = if (onlyOpen) list.size else list.count { !it.completed }
-                    _uiState.update { it.copy(tasks = list, openTaskCount = openCount) }
-                }
+                if (_uiState.value.currentTab == MobileTab.Tasks) refreshTasksLocked()
+            }
+        }
+    }
+
+    private fun readTasksLocked(spaceId: String, onlyOpen: Boolean): List<TaskItemUi> =
+        GapacitiesParsers.parseTaskList(
+            GapacitiesNative.rpcArray("listTasks", JSONObject().put("spaceId", spaceId).put("onlyOpen", onlyOpen)),
+        )
+
+    private fun refreshTasksLocked() {
+        val state = _uiState.value
+        val spaceId = state.activeSpace?.id ?: return
+        if (state.security?.isLocked != false) return
+        val onlyOpen = state.currentTab != MobileTab.Tasks
+        try {
+            val tasks = readTasksLocked(spaceId, onlyOpen)
+            val openTaskCount = tasks.count { !it.completed }
+            _uiState.update {
+                it.copy(
+                    tasks = if (!onlyOpen && it.currentTab == MobileTab.Tasks) tasks else null,
+                    openTaskCount = openTaskCount,
+                    taskLoadFailed = false,
+                )
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            _uiState.update {
+                if (it.currentTab == MobileTab.Tasks) it.copy(tasks = null, taskLoadFailed = true) else it
             }
         }
     }
@@ -1997,6 +2034,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                         .put("completed", !task.completed)
                     if (task.blockId != null) req.put("blockId", task.blockId)
                     GapacitiesNative.rpcObject("toggleTask", req)
+                    refreshTasksLocked()
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -2005,7 +2043,6 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
             _uiState.update { it.copy(homeActivityRevision = it.homeActivityRevision + 1) }
-            loadTasks(_uiState.value.tasksOnlyOpen)
             scheduleForegroundAutoSync()
         }
     }

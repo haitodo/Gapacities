@@ -359,7 +359,8 @@ private fun StudioDestination(
                 state = state,
                 onBack = { viewModel.selectTab(MobileTab.Home) },
                 onCreateTask = taskType?.let { type -> { viewModel.quickCreateObject(type.id) } },
-                onToggleFilterOnlyOpen = viewModel::loadTasks,
+                onSelectFilter = viewModel::selectTaskFilter,
+                onRetry = viewModel::reloadTasks,
                 onToggleTask = viewModel::toggleTaskItem,
                 onOpenSourceObject = viewModel::openObject,
             )
