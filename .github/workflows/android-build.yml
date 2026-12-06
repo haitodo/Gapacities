@@ -19,6 +19,8 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      GAPACITIES_MAVEN_CENTRAL_URL: https://maven-central.storage-download.googleapis.com/maven2/
     outputs:
       release_version: ${{ steps.release.outputs.version_name }}
 
@@ -71,12 +73,12 @@ jobs:
               build_status=$?
             fi
 
-            if [[ "$attempt" == 3 ]] || ! grep -Eq 'https://repo\.maven\.apache\.org/maven2/.*Received status code 429' "$gradle_log"; then
+            if [[ "$attempt" == 3 ]] || ! grep -Eq 'Could not (GET|HEAD) .*Received status code 429' "$gradle_log"; then
               exit "$build_status"
             fi
 
             retry_delay=$((30 * attempt))
-            echo "::warning::Maven Central returned HTTP 429. Retrying the release build in ${retry_delay}s."
+            echo "::warning::A Gradle dependency repository returned HTTP 429. Retrying the release build in ${retry_delay}s."
             sleep "$retry_delay"
           done
 
