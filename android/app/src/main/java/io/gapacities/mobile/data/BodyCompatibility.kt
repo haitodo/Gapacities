@@ -45,6 +45,54 @@ internal fun BlockUi.canConvertBodyTo(targetType: String): Boolean {
     return true
 }
 
+private fun JSONObject.todoIndent(): Int = optInt("indent").coerceIn(0, 4)
+
+internal val BlockUi.todoIndent: Int
+    get() = bodyProps()?.todoIndent() ?: 0
+
+private fun BlockUi.exitTodo(): BlockUi {
+    val props = JSONObject(rawPropsJson)
+    val indent = props.todoIndent()
+    if (indent > 0) {
+        if (indent == 1) props.remove("indent") else props.put("indent", indent - 1)
+        return copy(rawPropsJson = props.toString())
+    }
+    props.remove("checked")
+    props.remove("priority")
+    props.remove("dueDate")
+    return copy(blockType = "paragraph", checked = false, rawPropsJson = props.toString())
+}
+
+private fun BlockUi.matchesTodoInput(text: String): Boolean =
+    blockType == "todo" && content == text && bodyMode == BodyEditMode.Source
+
+internal fun BlockUi.backspaceAtTodoStart(text: String): BlockUi =
+    if (matchesTodoInput(text)) exitTodo() else this
+
+internal fun List<BlockUi>.enterInTodo(
+    id: String,
+    text: String,
+    selectionStart: Int,
+    selectionEnd: Int,
+    newTodo: BlockUi,
+): List<BlockUi> {
+    val index = indexOfFirst { it.id == id }
+    val todo = getOrNull(index) ?: return this
+    if (!todo.matchesTodoInput(text) || selectionStart !in 0..selectionEnd || selectionEnd > text.length) return this
+
+    return toMutableList().apply {
+        if (text.isEmpty()) {
+            this[index] = todo.exitTodo()
+        } else {
+            val props = JSONObject().put("checked", false).put("priority", "medium")
+            val indent = todo.todoIndent
+            if (indent > 0) props.put("indent", indent)
+            this[index] = todo.copy(content = text.substring(0, selectionStart))
+            add(index + 1, newTodo.copy(content = text.substring(selectionEnd), rawPropsJson = props.toString()))
+        }
+    }
+}
+
 internal fun BlockUi.canReceiveQuickNote(): Boolean =
     blockType == "paragraph" && bodyMode == BodyEditMode.Source && content.isBlank() &&
         mediaId == null && assetId == null

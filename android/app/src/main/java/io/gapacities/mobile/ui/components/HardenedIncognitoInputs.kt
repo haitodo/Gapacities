@@ -1,5 +1,6 @@
 package io.gapacities.mobile.ui.components
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -10,12 +11,18 @@ import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.ActionMode
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.Menu
 import android.view.MenuItem
 import android.view.View
+import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputConnectionWrapper
 import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.TextAttribute
 import android.widget.EditText
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -60,14 +67,23 @@ fun HardenedIncognitoEditText(
     onFocusChanged: ((Boolean) -> Unit)? = null,
     focusOnAttach: Boolean = false,
     lineSpacingMultiplier: Float = 1f,
+    onBackspaceAtStart: ((String) -> Boolean)? = null,
+    onEnter: ((String, Int, Int) -> Boolean)? = null,
+    focusAtStart: Boolean = false,
 ) {
     val currentOnValueChange by rememberUpdatedState(onValueChange)
     val currentOnFocusChanged by rememberUpdatedState(onFocusChanged)
+    val currentOnBackspaceAtStart by rememberUpdatedState(onBackspaceAtStart)
+    val currentOnEnter by rememberUpdatedState(onEnter)
 
     AndroidView(
         modifier = modifier.fillMaxWidth(),
         factory = { context ->
-            EditText(context).apply {
+            IncognitoEditText(
+                context,
+                onBackspaceAtStart = { currentOnBackspaceAtStart?.invoke(it) == true },
+                onEnter = { text, start, end -> currentOnEnter?.invoke(text, start, end) == true },
+            ).apply {
                 background = ColorDrawable(android.graphics.Color.TRANSPARENT)
                 setPadding(0, 6, 0, 6)
                 gravity = Gravity.TOP or Gravity.START
@@ -179,8 +195,83 @@ fun HardenedIncognitoEditText(
                 edit.setSelection(prevSel.coerceAtMost(value.length))
                 edit.addTextChangedListener(watcher)
             }
+            edit.updateFocusAtStart(focusAtStart)
         },
     )
+}
+
+private class IncognitoEditText(
+    context: Context,
+    private val onBackspaceAtStart: (String) -> Boolean,
+    private val onEnter: (String, Int, Int) -> Boolean,
+) : EditText(context) {
+    private var focusAtStartRequested = false
+
+    fun updateFocusAtStart(requested: Boolean) {
+        if (focusAtStartRequested == requested) return
+        focusAtStartRequested = requested
+        if (requested) {
+            doOnAttach {
+                post {
+                    if (isAttachedToWindow && focusAtStartRequested && requestFocus()) {
+                        setSelection(0)
+                        context.getSystemService(InputMethodManager::class.java)
+                            ?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (event.hasNoModifiers()) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_DEL -> if (handleBackspaceAtStart()) return true
+                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> if (handleEnter()) return true
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        val connection = super.onCreateInputConnection(outAttrs) ?: return null
+        // Soft keyboards can edit or submit text without sending key events.
+        return object : InputConnectionWrapper(connection, false) {
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean =
+                (beforeLength > 0 && afterLength == 0 && handleBackspaceAtStart()) ||
+                    super.deleteSurroundingText(beforeLength, afterLength)
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean =
+                (beforeLength > 0 && afterLength == 0 && handleBackspaceAtStart()) ||
+                    super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean =
+                (text?.contentEquals("\n") == true && handleEnter()) || super.commitText(text, newCursorPosition)
+
+            @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+            override fun commitText(text: CharSequence, newCursorPosition: Int, textAttribute: TextAttribute?): Boolean =
+                (text.contentEquals("\n") && handleEnter()) ||
+                    super.commitText(text, newCursorPosition, textAttribute)
+
+            override fun performEditorAction(actionCode: Int): Boolean =
+                ((actionCode == EditorInfo.IME_NULL || actionCode == EditorInfo.IME_ACTION_NONE) && handleEnter()) ||
+                    super.performEditorAction(actionCode)
+        }
+    }
+
+    private fun handleBackspaceAtStart(): Boolean {
+        val text = editableText ?: return false
+        return isFocused && selectionStart == 0 && selectionEnd == 0 &&
+            BaseInputConnection.getComposingSpanStart(text) < 0 && onBackspaceAtStart(text.toString())
+    }
+
+    private fun handleEnter(): Boolean {
+        val text = editableText ?: return false
+        val start = minOf(selectionStart, selectionEnd)
+        val end = maxOf(selectionStart, selectionEnd)
+        return isFocused && start >= 0 && end <= text.length &&
+            BaseInputConnection.getComposingSpanStart(text) < 0 && onEnter(text.toString(), start, end)
+    }
 }
 
 private fun stripExternalProcessTextItems(menu: Menu?) {

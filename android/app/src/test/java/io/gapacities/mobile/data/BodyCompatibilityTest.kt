@@ -70,6 +70,75 @@ class BodyCompatibilityTest {
     }
 
     @Test
+    fun backspaceTurnsTheEmptyMiddleTodoIntoAnEmptyParagraph() {
+        val first = paragraph.copy(id = "first", blockType = "todo", content = "First", rawPropsJson = "{}")
+        val middle = first.copy(
+            id = "middle", content = "", checked = true,
+            rawPropsJson = """{"width":"wide","checked":true,"priority":"high","dueDate":"2026-12-08"}""",
+        )
+        val last = first.copy(id = "last", content = "Last")
+        val converted = middle.copy(blockType = "paragraph", checked = false, rawPropsJson = """{"width":"wide"}""")
+
+        assertEquals(listOf(first, converted, last), listOf(first, middle.backspaceAtTodoStart(""), last))
+        assertEquals(first, first.backspaceAtTodoStart(""))
+    }
+
+    @Test
+    fun backspacePreservesTaskTextAndOutdentsBeforeConverting() {
+        val todo = paragraph.copy(
+            blockType = "todo", checked = true, content = "Keep this text",
+            rawPropsJson = """{"width":"wide","checked":true,"indent":1}""",
+        )
+        val outdented = todo.backspaceAtTodoStart(todo.content)
+        assertEquals(todo.copy(rawPropsJson = """{"width":"wide","checked":true}"""), outdented)
+        assertEquals(
+            todo.copy(blockType = "paragraph", checked = false, rawPropsJson = """{"width":"wide"}"""),
+            outdented.backspaceAtTodoStart(todo.content),
+        )
+
+        val protected = todo.copy(rawPropsJson = """{"rich":null}""")
+        assertEquals(protected, protected.backspaceAtTodoStart(protected.content))
+    }
+
+    @Test
+    fun enterInsertsAnUncheckedTodoBetweenRowsAndSplitsTheTextAtTheSelection() {
+        val current = paragraph.copy(
+            blockType = "todo", checked = true, content = "見積もり📋を送る",
+            rawPropsJson = """{"checked":true,"priority":"high","dueDate":"2026-12-08","indent":2,"width":"wide"}""",
+        )
+        val newTodo = current.copy(id = "new-todo", sortKey = "", content = "", checked = false, rawPropsJson = "{}")
+        val later = current.copy(id = "later-todo", content = "次のタスク")
+        val blocks = listOf(current, later)
+        val expectedProps = JSONObject("""{"checked":false,"priority":"medium","indent":2}""")
+        val end = current.content.length
+
+        val inserted = blocks.enterInTodo(current.id, current.content, end, end, newTodo)
+        assertTrue(expectedProps.similar(JSONObject(inserted[1].rawPropsJson)))
+        assertEquals(listOf(current, newTodo.copy(rawPropsJson = inserted[1].rawPropsJson), later), inserted)
+
+        val split = blocks.enterInTodo(current.id, current.content, 4, 6, newTodo)
+        assertTrue(expectedProps.similar(JSONObject(split[1].rawPropsJson)))
+        assertEquals(
+            listOf(current.copy(content = "見積もり"), newTodo.copy(content = "を送る", rawPropsJson = split[1].rawPropsJson), later),
+            split,
+        )
+        assertEquals(blocks, blocks.enterInTodo(current.id, current.content, 4, end + 1, newTodo))
+    }
+
+    @Test
+    fun enterOnAnEmptyTodoOutdentsAndThenReturnsToAParagraph() {
+        val empty = paragraph.copy(blockType = "todo", content = "", rawPropsJson = """{"indent":1}""")
+        val newTodo = empty.copy(id = "new-todo")
+        val outdented = empty.copy(rawPropsJson = "{}")
+
+        assertEquals(listOf(outdented), listOf(empty).enterInTodo(empty.id, "", 0, 0, newTodo))
+        assertEquals(
+            listOf(outdented.copy(blockType = "paragraph", checked = false)),
+            listOf(outdented).enterInTodo(outdented.id, "", 0, 0, newTodo),
+        )
+    }
+
+    @Test
     fun editsLinkLabelsWithoutChangingTheirDestinationAndRejectsStaleOrAtomicRuns() {
         val nodes = requireNotNull(paragraph.verifiedRichBody()).nodes
         val linkIndex = nodes.indexOfFirst { it is BodyInlineNode.Text && it.marks.any { mark -> mark.type == "link" } }
