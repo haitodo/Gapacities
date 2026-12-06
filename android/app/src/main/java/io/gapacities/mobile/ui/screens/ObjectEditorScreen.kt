@@ -61,7 +61,7 @@ private enum class ObjectPanel(val mode: StudioMode) {
 }
 
 private data class RichBlockEdit(val block: BlockUi, val runIndex: Int?)
-private data class TodoFocusRequest(val blockId: String, val itemIndex: Int)
+private data class BodyFocusRequest(val blockId: String, val itemIndex: Int, val cursorAtEnd: Boolean)
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -122,10 +122,15 @@ fun ObjectEditorScreen(
     }
     BackHandler(onBack = leaveEditor)
     var focusedBlockId by rememberSaveable(editorKey) { mutableStateOf<String?>(null) }
-    var todoFocusRequest by remember(editorKey) { mutableStateOf<TodoFocusRequest?>(null) }
+    var bodyFocusRequest by remember(editorKey) { mutableStateOf<BodyFocusRequest?>(null) }
     val listState = key(editorKey) { rememberLazyListState() }
-    LaunchedEffect(panel, todoFocusRequest, detail.blocks) {
-        val request = todoFocusRequest ?: return@LaunchedEffect
+    fun requestBodyFocus(blockId: String, blockIndex: Int, cursorAtEnd: Boolean) {
+        // The content rows end immediately before the footer.
+        val firstItemIndex = listState.layoutInfo.totalItemsCount - detail.blocks.size - 1
+        bodyFocusRequest = BodyFocusRequest(blockId, firstItemIndex + blockIndex, cursorAtEnd)
+    }
+    LaunchedEffect(panel, bodyFocusRequest, detail.blocks) {
+        val request = bodyFocusRequest ?: return@LaunchedEffect
         if (panel == ObjectPanel.Content && detail.blocks.any { it.id == request.blockId }) {
             withFrameNanos { }
             if (listState.layoutInfo.visibleItemsInfo.none { it.key == request.blockId }) {
@@ -508,20 +513,38 @@ fun ObjectEditorScreen(
                     bitmapTick = bitmapTick,
                     getCachedBitmap = getCachedBitmap,
                     linkedObjects = detail.outgoingLinks,
-                    onFocused = {
-                        focusedBlockId = blk.id
-                        if (todoFocusRequest?.blockId == blk.id) todoFocusRequest = null
+                    onFocused = { focusedBlockId = blk.id },
+                    requestedCursorPosition = bodyFocusRequest?.takeIf { it.blockId == blk.id }?.let {
+                        if (it.cursorAtEnd) blk.content.length else 0
                     },
-                    focusAtStart = todoFocusRequest?.blockId == blk.id,
+                    onCursorPositionApplied = {
+                        if (bodyFocusRequest?.blockId == blk.id) bodyFocusRequest = null
+                    },
+                    onEmptyParagraphBackspace = {
+                        var previous: BlockUi? = null
+                        var previousIndex = -1
+                        val changed = onUpdateBlocks({ blocks ->
+                            val paragraphIndex = blocks.indexOfFirst { it.id == blk.id }
+                            val next = blocks.backspaceAtEmptyParagraph(paragraphIndex)
+                            previousIndex = paragraphIndex - 1
+                            previous = if (next.size < blocks.size) blocks[previousIndex] else null
+                            next
+                        }, true)
+                        if (changed) previous?.let { block ->
+                            focusedBlockId = block.id
+                            if (block.bodyMode == BodyEditMode.Source) {
+                                requestBodyFocus(block.id, previousIndex, cursorAtEnd = true)
+                            }
+                        }
+                        changed
+                    },
                     onTodoEnter = { text, start, end ->
                         val newTodo = newTextBlock(obj.id, index + 1, type = "todo")
                         val changed = onUpdateBlocks({ blocks ->
                             blocks.enterInTodo(blk.id, text, start, end, newTodo)
                         }, true)
                         if (changed && text.isNotEmpty()) {
-                            // The content rows end immediately before the footer.
-                            val itemIndex = listState.layoutInfo.totalItemsCount - detail.blocks.size + index
-                            todoFocusRequest = TodoFocusRequest(newTodo.id, itemIndex)
+                            requestBodyFocus(newTodo.id, index + 1, cursorAtEnd = false)
                         }
                         changed
                     },
@@ -1017,7 +1040,9 @@ private fun BlockRowEditor(
     getCachedBitmap: (String) -> Bitmap?,
     linkedObjects: List<ObjectSummaryUi>,
     onFocused: () -> Unit,
-    focusAtStart: Boolean,
+    requestedCursorPosition: Int?,
+    onCursorPositionApplied: () -> Unit,
+    onEmptyParagraphBackspace: () -> Boolean,
     onTodoEnter: (String, Int, Int) -> Boolean,
     onBlockChanged: ((BlockUi) -> BlockUi, Boolean) -> Boolean,
     onDeleteBlock: () -> Unit,
@@ -1182,7 +1207,8 @@ private fun BlockRowEditor(
             val isQuote = block.blockType == "quote" || block.blockType == "callout"
             val isCode = block.blockType == "code"
             val isTodo = block.blockType == "todo"
-            val indent = if (isTodo) block.todoIndent else 0
+            val isParagraph = block.blockType == "paragraph"
+            val indent = if (isTodo || isParagraph) block.bodyIndent else 0
 
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
@@ -1283,11 +1309,14 @@ private fun BlockRowEditor(
                             isMonospace = isCode,
                             lineSpacingMultiplier = if (isCode) 1.18f else 1.28f,
                             onFocusChanged = { hasFocus -> if (hasFocus) onFocused() },
-                            onBackspaceAtStart = if (isTodo) {
-                                { text -> onBlockChanged({ it.backspaceAtTodoStart(text) }, true) }
-                            } else null,
+                            onBackspaceAtStart = when {
+                                isTodo -> { text -> onBlockChanged({ it.backspaceAtTodoStart(text) }, true) }
+                                isParagraph -> { text -> text.isEmpty() && onEmptyParagraphBackspace() }
+                                else -> null
+                            },
                             onEnter = onTodoEnter.takeIf { isTodo },
-                            focusAtStart = focusAtStart,
+                            requestedCursorPosition = requestedCursorPosition,
+                            onCursorPositionApplied = onCursorPositionApplied,
                         )
                     }
                 }

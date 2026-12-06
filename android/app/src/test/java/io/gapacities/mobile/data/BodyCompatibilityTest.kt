@@ -84,6 +84,33 @@ class BodyCompatibilityTest {
     }
 
     @Test
+    fun secondBackspaceRemovesTheEmptyParagraphBetweenTodos() {
+        val first = paragraph.copy(
+            id = "first", blockType = "todo", content = "First", checked = true,
+            rawPropsJson = """{"checked":true,"priority":"high"}""",
+        )
+        val middle = first.copy(id = "middle", content = "").backspaceAtTodoStart("")
+        val last = first.copy(id = "last", content = "Last", checked = false)
+        assertEquals(listOf(first, last), listOf(first, middle, last).backspaceAtEmptyParagraph(1))
+    }
+
+    @Test
+    fun backspaceKeepsTheFirstParagraphAndPreservesContentAndIndentation() {
+        val empty = paragraph.copy(content = "", rawPropsJson = "{}")
+        val previous = empty.copy(id = "previous", content = "Previous")
+        val spaces = listOf(previous, empty.copy(content = " "))
+        val protected = listOf(previous, empty.copy(rawPropsJson = """{"rich":null}"""))
+        val afterImage = listOf(previous.copy(blockType = "image"), empty)
+        val indented = listOf(previous, empty.copy(rawPropsJson = """{"indent":1}"""))
+
+        assertEquals(listOf(empty), listOf(empty).backspaceAtEmptyParagraph(0))
+        assertEquals(spaces, spaces.backspaceAtEmptyParagraph(1))
+        assertEquals(protected, protected.backspaceAtEmptyParagraph(1))
+        assertEquals(afterImage, afterImage.backspaceAtEmptyParagraph(1))
+        assertEquals(listOf(previous, empty), indented.backspaceAtEmptyParagraph(1))
+    }
+
+    @Test
     fun backspacePreservesTaskTextAndOutdentsBeforeConverting() {
         val todo = paragraph.copy(
             blockType = "todo", checked = true, content = "Keep this text",

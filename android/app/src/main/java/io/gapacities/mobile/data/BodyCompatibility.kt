@@ -45,18 +45,20 @@ internal fun BlockUi.canConvertBodyTo(targetType: String): Boolean {
     return true
 }
 
-private fun JSONObject.todoIndent(): Int = optInt("indent").coerceIn(0, 4)
+private fun JSONObject.bodyIndent(): Int = optInt("indent").coerceIn(0, 4)
 
-internal val BlockUi.todoIndent: Int
-    get() = bodyProps()?.todoIndent() ?: 0
+internal val BlockUi.bodyIndent: Int
+    get() = bodyProps()?.bodyIndent() ?: 0
+
+private fun BlockUi.outdent(props: JSONObject, indent: Int): BlockUi {
+    if (indent == 1) props.remove("indent") else props.put("indent", indent - 1)
+    return copy(rawPropsJson = props.toString())
+}
 
 private fun BlockUi.exitTodo(): BlockUi {
     val props = JSONObject(rawPropsJson)
-    val indent = props.todoIndent()
-    if (indent > 0) {
-        if (indent == 1) props.remove("indent") else props.put("indent", indent - 1)
-        return copy(rawPropsJson = props.toString())
-    }
+    val indent = props.bodyIndent()
+    if (indent > 0) return outdent(props, indent)
     props.remove("checked")
     props.remove("priority")
     props.remove("dueDate")
@@ -85,7 +87,7 @@ internal fun List<BlockUi>.enterInTodo(
             this[index] = todo.exitTodo()
         } else {
             val props = JSONObject().put("checked", false).put("priority", "medium")
-            val indent = todo.todoIndent
+            val indent = todo.bodyIndent
             if (indent > 0) props.put("indent", indent)
             this[index] = todo.copy(content = text.substring(0, selectionStart))
             add(index + 1, newTodo.copy(content = text.substring(selectionEnd), rawPropsJson = props.toString()))
@@ -93,9 +95,22 @@ internal fun List<BlockUi>.enterInTodo(
     }
 }
 
-internal fun BlockUi.canReceiveQuickNote(): Boolean =
-    blockType == "paragraph" && bodyMode == BodyEditMode.Source && content.isBlank() &&
-        mediaId == null && assetId == null
+private fun BlockUi.isPlainParagraph(): Boolean =
+    blockType == "paragraph" && bodyMode == BodyEditMode.Source && mediaId == null && assetId == null
+
+internal fun BlockUi.canReceiveQuickNote(): Boolean = isPlainParagraph() && content.isBlank()
+
+internal fun List<BlockUi>.backspaceAtEmptyParagraph(index: Int): List<BlockUi> {
+    val paragraph = getOrNull(index) ?: return this
+    if (paragraph.content.isNotEmpty() || !paragraph.isPlainParagraph()) return this
+    val props = JSONObject(paragraph.rawPropsJson)
+    val indent = props.bodyIndent()
+    return when {
+        indent > 0 -> toMutableList().apply { this[index] = paragraph.outdent(props, indent) }
+        getOrNull(index - 1)?.blockType in inlineBlockTypes -> toMutableList().apply { removeAt(index) }
+        else -> this
+    }
+}
 
 internal fun BlockUi.verifiedRichBody(): BodyRichText? =
     bodyProps()?.optJSONArray("rich")?.let { verifiedRichBody(content, it) }

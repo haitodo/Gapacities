@@ -69,12 +69,14 @@ fun HardenedIncognitoEditText(
     lineSpacingMultiplier: Float = 1f,
     onBackspaceAtStart: ((String) -> Boolean)? = null,
     onEnter: ((String, Int, Int) -> Boolean)? = null,
-    focusAtStart: Boolean = false,
+    requestedCursorPosition: Int? = null,
+    onCursorPositionApplied: (() -> Unit)? = null,
 ) {
     val currentOnValueChange by rememberUpdatedState(onValueChange)
     val currentOnFocusChanged by rememberUpdatedState(onFocusChanged)
     val currentOnBackspaceAtStart by rememberUpdatedState(onBackspaceAtStart)
     val currentOnEnter by rememberUpdatedState(onEnter)
+    val currentOnCursorPositionApplied by rememberUpdatedState(onCursorPositionApplied)
 
     AndroidView(
         modifier = modifier.fillMaxWidth(),
@@ -83,6 +85,7 @@ fun HardenedIncognitoEditText(
                 context,
                 onBackspaceAtStart = { currentOnBackspaceAtStart?.invoke(it) == true },
                 onEnter = { text, start, end -> currentOnEnter?.invoke(text, start, end) == true },
+                onCursorPositionApplied = { currentOnCursorPositionApplied?.invoke() },
             ).apply {
                 background = ColorDrawable(android.graphics.Color.TRANSPARENT)
                 setPadding(0, 6, 0, 6)
@@ -195,7 +198,7 @@ fun HardenedIncognitoEditText(
                 edit.setSelection(prevSel.coerceAtMost(value.length))
                 edit.addTextChangedListener(watcher)
             }
-            edit.updateFocusAtStart(focusAtStart)
+            edit.updateRequestedCursorPosition(requestedCursorPosition)
         },
     )
 }
@@ -204,17 +207,19 @@ private class IncognitoEditText(
     context: Context,
     private val onBackspaceAtStart: (String) -> Boolean,
     private val onEnter: (String, Int, Int) -> Boolean,
+    private val onCursorPositionApplied: () -> Unit,
 ) : EditText(context) {
-    private var focusAtStartRequested = false
+    private var requestedCursorPosition: Int? = null
 
-    fun updateFocusAtStart(requested: Boolean) {
-        if (focusAtStartRequested == requested) return
-        focusAtStartRequested = requested
-        if (requested) {
+    fun updateRequestedCursorPosition(position: Int?) {
+        if (requestedCursorPosition == position) return
+        requestedCursorPosition = position
+        if (position != null) {
             doOnAttach {
                 post {
-                    if (isAttachedToWindow && focusAtStartRequested && requestFocus()) {
-                        setSelection(0)
+                    if (isAttachedToWindow && requestedCursorPosition == position && requestFocus()) {
+                        setSelection(position.coerceIn(0, length()))
+                        onCursorPositionApplied()
                         context.getSystemService(InputMethodManager::class.java)
                             ?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
                     }
