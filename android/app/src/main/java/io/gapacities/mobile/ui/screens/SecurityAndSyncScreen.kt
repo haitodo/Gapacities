@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -16,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
@@ -129,6 +131,8 @@ fun VaultLockScreen(
 @Composable
 fun SecurityAndSyncScreen(
     state: StudioUiState,
+    keyboardVoiceTypingEnabled: Boolean,
+    onSetKeyboardVoiceTyping: (Boolean) -> Unit,
     onSelectTheme: (StudioThemeMode) -> Unit,
     onRequestBiometricStepUp: () -> Unit,
     onLockConfidential: () -> Unit,
@@ -215,9 +219,28 @@ fun SecurityAndSyncScreen(
                     value = "isolatedProcess=true / SharedMemory(memfd) / 3s Watchdog",
                 )
                 KeyValueRow(
-                    label = "画面・IME・クリップボード",
-                    value = "FLAG_SECURE / シークレットIME強制 / 45秒自動消去",
+                    label = "画面・クリップボード",
+                    value = "FLAG_SECURE / 45秒自動消去",
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth().toggleable(
+                        value = keyboardVoiceTypingEnabled,
+                        role = Role.Switch,
+                        onValueChange = onSetKeyboardVoiceTyping,
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("キーボードの音声入力", color = cap.textPrimary, fontSize = 13.sp)
+                        Text(
+                            text = "通常のオブジェクト編集と共有キャプチャに適用します。音声の処理や入力内容の学習は、キーボードとその設定に従います。",
+                            color = cap.textSecondary,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Switch(checked = keyboardVoiceTypingEnabled, onCheckedChange = null)
+                }
                 state.vaultHealth?.let { h ->
                     KeyValueRow(
                         label = "Vault整合性検証",

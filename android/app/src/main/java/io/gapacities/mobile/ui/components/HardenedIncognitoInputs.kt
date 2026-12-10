@@ -36,15 +36,25 @@ import io.gapacities.mobile.security.SensitiveClipboardHelper
 
 private const val HARDENED_WATCHER_TAG_KEY = 0x5A71_0001
 
+internal fun editorImeOptions(singleLine: Boolean, isPassword: Boolean, voiceTypingAllowed: Boolean): Int {
+    val action = if (singleLine) EditorInfo.IME_ACTION_DONE else EditorInfo.IME_ACTION_NONE
+    val noPersonalizedLearning = if (voiceTypingAllowed && !isPassword) {
+        0
+    } else {
+        EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+    }
+    return EditorInfo.IME_FLAG_NO_EXTRACT_UI or action or noPersonalizedLearning
+}
+
 /**
  * Hardened OS-Level Incognito Text Input (`HardenedIncognitoEditText`).
  *
- * Enforces Android platform security guarantees that standard Compose `BasicTextField` cannot
- * express uniformly across OEM keyboards:
- * 1. `EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING` — instructs Gboard / Samsung / AOSP IMEs to
- *    disable personalized dictionary learning and cloud telemetry.
- * 2. `InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS` (or `TYPE_TEXT_VARIATION_PASSWORD` when [isPassword]) —
- *    suppresses system spellchecker / predictive cloud lookahead.
+ * Applies Android platform input and selection protections:
+ * 1. [EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING] requests that the keyboard avoid personalized
+ *    learning. [voiceTypingAllowed] omits this request for eligible text fields so keyboards
+ *    such as Gboard can offer voice typing. Password fields always request no learning.
+ * 2. [InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS] requests that the keyboard suppress suggestions.
+ *    [isPassword] uses [InputType.TYPE_TEXT_VARIATION_PASSWORD] to mask text.
  * 3. `IMPORTANT_FOR_AUTOFILL_NO` & `IMPORTANT_FOR_CONTENT_CAPTURE_NO` — blocks third-party Autofill
  *    services and Android System Intelligence screen-text harvesting.
  * 4. Strips `Intent.ACTION_PROCESS_TEXT` items from the floating text selection menu so installed
@@ -71,7 +81,9 @@ fun HardenedIncognitoEditText(
     onEnter: ((String, Int, Int) -> Boolean)? = null,
     requestedCursorPosition: Int? = null,
     onCursorPositionApplied: (() -> Unit)? = null,
+    voiceTypingAllowed: Boolean = false,
 ) {
+    val fieldImeOptions = editorImeOptions(singleLine, isPassword, voiceTypingAllowed)
     val currentOnValueChange by rememberUpdatedState(onValueChange)
     val currentOnFocusChanged by rememberUpdatedState(onFocusChanged)
     val currentOnBackspaceAtStart by rememberUpdatedState(onBackspaceAtStart)
@@ -95,9 +107,7 @@ fun HardenedIncognitoEditText(
                     importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO
                 }
 
-                imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or
-                    EditorInfo.IME_FLAG_NO_EXTRACT_UI or
-                    (if (singleLine) EditorInfo.IME_ACTION_DONE else EditorInfo.IME_ACTION_NONE)
+                imeOptions = fieldImeOptions
 
                 inputType = when {
                     isPassword -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -175,6 +185,12 @@ fun HardenedIncognitoEditText(
             }
         },
         update = { edit ->
+            if (edit.imeOptions != fieldImeOptions) {
+                edit.imeOptions = fieldImeOptions
+                if (edit.isFocused) {
+                    edit.context.getSystemService(InputMethodManager::class.java)?.restartInput(edit)
+                }
+            }
             edit.hint = hint
             edit.setTextColor(textColor.toArgb())
             edit.setHintTextColor(hintColor.toArgb())

@@ -28,6 +28,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+private const val VOICE_TYPING_ENABLED = "voice_typing_enabled"
+
 /**
  * Hardened Application container (`GapacitiesApp`).
  *
@@ -42,6 +44,17 @@ import kotlinx.coroutines.withContext
  *      if the timeout elapsed while backgrounded.
  */
 class GapacitiesApp : Application(), DefaultLifecycleObserver {
+
+    private val keyboardPreferences by lazy { getSharedPreferences("keyboard", MODE_PRIVATE) }
+    private val _keyboardVoiceTypingEnabled by lazy {
+        MutableStateFlow(keyboardPreferences.getBoolean(VOICE_TYPING_ENABLED, false))
+    }
+    internal val keyboardVoiceTypingEnabled by lazy { _keyboardVoiceTypingEnabled.asStateFlow() }
+
+    internal fun setKeyboardVoiceTypingEnabled(enabled: Boolean) {
+        keyboardPreferences.edit().putBoolean(VOICE_TYPING_ENABLED, enabled).apply()
+        _keyboardVoiceTypingEnabled.value = enabled
+    }
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val runtimeMutex = Mutex()

@@ -69,6 +69,7 @@ fun ObjectEditorScreen(
     state: StudioUiState,
     detail: ObjectDetailUi,
     keyboardVisible: Boolean,
+    keyboardVoiceTypingEnabled: Boolean,
     getCachedBitmap: (String) -> Bitmap?,
     onBack: () -> Unit,
     onUpdateMeta: (
@@ -101,6 +102,7 @@ fun ObjectEditorScreen(
 ) {
     val cap = LocalStudioColors.current
     val obj = detail.objectSummary
+    val voiceTypingAllowed = keyboardVoiceTypingEnabled && !obj.isConfidential
     val editorKey = obj.editorStateKey()
     val objectType = remember(state.objectTypes, obj.typeId) {
         state.objectTypes.firstOrNull { it.id == obj.typeId }
@@ -318,6 +320,7 @@ fun ObjectEditorScreen(
                         textSizeSp = 29f,
                         isBold = true,
                         singleLine = true,
+                        voiceTypingAllowed = voiceTypingAllowed,
                     )
                     HardenedIncognitoEditText(
                         value = obj.subtitle,
@@ -327,6 +330,7 @@ fun ObjectEditorScreen(
                         hintColor = cap.textMuted,
                         textSizeSp = 14f,
                         singleLine = true,
+                        voiceTypingAllowed = voiceTypingAllowed,
                     )
                 }
             }
@@ -443,6 +447,7 @@ fun ObjectEditorScreen(
                                                 hintColor = cap.textMuted,
                                                 textSizeSp = 13f,
                                                 singleLine = true,
+                                                voiceTypingAllowed = voiceTypingAllowed,
                                             )
                                         }
                                     }
@@ -471,6 +476,7 @@ fun ObjectEditorScreen(
                             hintColor = cap.textSecondary,
                             modifier = Modifier.heightIn(min = 54.dp, max = 160.dp),
                             focusOnAttach = true,
+                            voiceTypingAllowed = voiceTypingAllowed,
                         )
                         Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             TextButton(onClick = {
@@ -508,6 +514,7 @@ fun ObjectEditorScreen(
                 BlockRowEditor(
                     block = blk,
                     index = index,
+                    voiceTypingAllowed = voiceTypingAllowed,
                     assetRefs = detail.assetRefs,
                     hydratingAssetIds = state.hydratingAssetIds,
                     bitmapTick = bitmapTick,
@@ -800,6 +807,7 @@ fun ObjectEditorScreen(
                             textColor = cap.textPrimary,
                             hintColor = cap.textMuted,
                             singleLine = true,
+                            voiceTypingAllowed = voiceTypingAllowed,
                         )
                     }
                     Button(
@@ -872,6 +880,7 @@ fun ObjectEditorScreen(
     richBlockEdit?.let { target ->
         RichBlockEditSheet(
             target = target,
+            voiceTypingAllowed = voiceTypingAllowed,
             onChoose = { richBlockEdit = target.copy(runIndex = it) },
             onDismiss = { richBlockEdit = null },
             onApply = { index, previous, replacement ->
@@ -974,6 +983,7 @@ fun ObjectEditorScreen(
 @Composable
 private fun RichBlockEditSheet(
     target: RichBlockEdit,
+    voiceTypingAllowed: Boolean,
     onChoose: (Int) -> Unit,
     onDismiss: () -> Unit,
     onApply: (Int, String, String) -> Boolean,
@@ -1013,6 +1023,7 @@ private fun RichBlockEditSheet(
                     textColor = cap.textPrimary,
                     hintColor = cap.textMuted,
                     focusOnAttach = true,
+                    voiceTypingAllowed = voiceTypingAllowed,
                 )
                 if (rejected) {
                     Text("本文が更新されたため適用できません。入力はここからコピーできます。", color = cap.dangerRed)
@@ -1034,6 +1045,7 @@ private fun RichBlockEditSheet(
 private fun BlockRowEditor(
     block: BlockUi,
     index: Int,
+    voiceTypingAllowed: Boolean,
     assetRefs: Map<String, FileAssetUi>,
     hydratingAssetIds: Set<String>,
     bitmapTick: Int,
@@ -1285,6 +1297,7 @@ private fun BlockRowEditor(
                     } else Box(Modifier.weight(1f)) {
                         HardenedIncognitoEditText(
                             value = block.content,
+                            voiceTypingAllowed = voiceTypingAllowed,
                             onValueChange = { next ->
                                 onBlockChanged({ latest ->
                                     if (latest.bodyMode == BodyEditMode.Source) latest.copy(content = next) else latest

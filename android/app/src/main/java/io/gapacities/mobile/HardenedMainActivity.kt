@@ -77,8 +77,10 @@ class HardenedMainActivity : FragmentActivity() {
 
         enableEdgeToEdge()
 
+        val app = application as GapacitiesApp
         setContent {
             val state by viewModel.uiState.collectAsState()
+            val keyboardVoiceTypingEnabled by app.keyboardVoiceTypingEnabled.collectAsState()
             SideEffect {
                 WindowCompat.getInsetsController(window, window.decorView).apply {
                     isAppearanceLightStatusBars = !state.themeMode.isDark
@@ -89,6 +91,8 @@ class HardenedMainActivity : FragmentActivity() {
                 GapacitiesStudioRoot(
                     state = state,
                     viewModel = viewModel,
+                    keyboardVoiceTypingEnabled = keyboardVoiceTypingEnabled,
+                    onSetKeyboardVoiceTyping = app::setKeyboardVoiceTypingEnabled,
                     onLaunchBiometricStepUp = ::launchHardwareCryptoBiometricStepUp,
                 )
             }
@@ -157,6 +161,8 @@ class HardenedMainActivity : FragmentActivity() {
 private fun GapacitiesStudioRoot(
     state: StudioUiState,
     viewModel: StudioViewModel,
+    keyboardVoiceTypingEnabled: Boolean,
+    onSetKeyboardVoiceTyping: (Boolean) -> Unit,
     onLaunchBiometricStepUp: () -> Unit,
 ) {
     val cap = LocalStudioColors.current
@@ -243,11 +249,24 @@ private fun GapacitiesStudioRoot(
                 Box(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding)) {
                     if (activeDetail != null) {
                         destinationState.SaveableStateProvider(activeDetail.objectSummary.editorStateKey()) {
-                            StudioObjectEditor(state, activeDetail, keyboardVisible, viewModel)
+                            StudioObjectEditor(
+                                state = state,
+                                detail = activeDetail,
+                                keyboardVisible = keyboardVisible,
+                                keyboardVoiceTypingEnabled = keyboardVoiceTypingEnabled,
+                                viewModel = viewModel,
+                            )
                         }
                     } else {
                         destinationState.SaveableStateProvider(visibleTab.name) {
-                            StudioDestination(state, visibleTab, viewModel, onLaunchBiometricStepUp)
+                            StudioDestination(
+                                state = state,
+                                tab = visibleTab,
+                                viewModel = viewModel,
+                                keyboardVoiceTypingEnabled = keyboardVoiceTypingEnabled,
+                                onSetKeyboardVoiceTyping = onSetKeyboardVoiceTyping,
+                                onLaunchBiometricStepUp = onLaunchBiometricStepUp,
+                            )
                         }
                     }
                 }
@@ -304,6 +323,8 @@ private fun StudioDestination(
     state: StudioUiState,
     tab: MobileTab,
     viewModel: StudioViewModel,
+    keyboardVoiceTypingEnabled: Boolean,
+    onSetKeyboardVoiceTyping: (Boolean) -> Unit,
     onLaunchBiometricStepUp: () -> Unit,
 ) {
     when (tab) {
@@ -376,6 +397,8 @@ private fun StudioDestination(
 
         MobileTab.SecuritySync -> SecurityAndSyncScreen(
             state = state,
+            keyboardVoiceTypingEnabled = keyboardVoiceTypingEnabled,
+            onSetKeyboardVoiceTyping = onSetKeyboardVoiceTyping,
             onSelectTheme = viewModel::setThemeMode,
             onRequestBiometricStepUp = onLaunchBiometricStepUp,
             onLockConfidential = viewModel::lockConfidentialSessionNow,
@@ -399,12 +422,14 @@ private fun StudioObjectEditor(
     state: StudioUiState,
     detail: ObjectDetailUi,
     keyboardVisible: Boolean,
+    keyboardVoiceTypingEnabled: Boolean,
     viewModel: StudioViewModel,
 ) {
     ObjectEditorScreen(
         state = state,
         detail = detail,
         keyboardVisible = keyboardVisible,
+        keyboardVoiceTypingEnabled = keyboardVoiceTypingEnabled,
         getCachedBitmap = viewModel::getCachedCdrBitmap,
         onBack = viewModel::closeActiveObject,
         onUpdateMeta = viewModel::updateActiveObjectMetaDraft,

@@ -137,7 +137,7 @@ Gapacities/
 3. **画面・AI 収集・キーボード・クリップボード防御**:
    - `WindowManager.LayoutParams.FLAG_SECURE` によるスクリーンショット・タスクスイッチャー縮小画像・画面録画の遮断（既定 ON、機密ノート・鍵画面は強制 ON）。
    - ルート View への `IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS` および `IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS` 適用による **Android System Intelligence 画面テキスト収集の完全遮断**。
-   - 全エディタ入力欄への `IME_FLAG_NO_PERSONALIZED_LEARNING` 付与。
+   - 入力欄は既定で `IME_FLAG_NO_PERSONALIZED_LEARNING` を付与し、キーボードに学習の抑止を求める。端末ごとの「キーボードの音声入力」を有効にすると、通常のオブジェクト編集と共有キャプチャではキーボードの学習・音声処理の設定に従う。機密オブジェクトや認証・同期入力では引き続き学習の抑止を求める。
    - 機密コピー時の `ClipDescription.EXTRA_IS_SENSITIVE` 付与と自動クリア。
 4. **ファイル TOCTOU 防御とバックアップ完全除外**:
    - 外部ファイル取り込み・書き出しは SAF `ParcelFileDescriptor` → `OwnedFd` のみとし、`fstat` で通常ファイル確認および **`st_uid != getuid()` 検査**（シンボリックリンクによるアプリ内部ファイルの自己取り込み攻撃阻止）を実施する。

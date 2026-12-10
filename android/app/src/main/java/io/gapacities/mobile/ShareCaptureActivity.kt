@@ -66,6 +66,7 @@ class ShareCaptureActivity : ComponentActivity() {
         }
 
         setContent {
+            val keyboardVoiceTypingEnabled by (application as GapacitiesApp).keyboardVoiceTypingEnabled.collectAsState()
             GapacitiesTheme(mode = StudioThemeMode.DarkDimmed) {
                 val cap = LocalStudioColors.current
                 var title by remember {
@@ -115,6 +116,7 @@ class ShareCaptureActivity : ComponentActivity() {
                             textColor = cap.textPrimary,
                             hintColor = cap.textMuted,
                             singleLine = true,
+                            voiceTypingAllowed = keyboardVoiceTypingEnabled,
                         )
                     }
 
@@ -131,6 +133,7 @@ class ShareCaptureActivity : ComponentActivity() {
                             hint = "メモまたはURL...",
                             textColor = cap.textPrimary,
                             hintColor = cap.textMuted,
+                            voiceTypingAllowed = keyboardVoiceTypingEnabled,
                         )
                     }
 
