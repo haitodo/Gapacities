@@ -17,7 +17,7 @@
 
 1. [Cloudflare ダッシュボード](https://dash.cloudflare.com/) にログインし、**Storage & databases → R2 → Overview** を開きます。R2 を初めて使う場合は、画面に従って利用登録を完了します。 [R2 の利用開始](https://developers.cloudflare.com/r2/get-started/)
 2. **Create bucket** を押して、名前を **`gapacities-sync`**、ストレージクラスを **Standard** にして作成します。Standard には無料枠があり、超過分は従量課金です。 [R2 の料金](https://developers.cloudflare.com/r2/pricing/)
-3. バケットは非公開のまま使います。既存の非公開バケットを使う場合は、[wrangler.toml](workers/r2-sync-gate/wrangler.toml) の `bucket_name` を実際の名前に合わせます。バケットと Worker は同じ Cloudflare アカウントに置きます。
+3. バケットは非公開のまま使います。既存の非公開バケットを使う場合は、[wrangler.toml](services/r2-sync-gate/wrangler.toml) の `bucket_name` を実際の名前に合わせます。バケットと Worker は同じ Cloudflare アカウントに置きます。
 
 ### 3. 同期用 Worker を公開する
 
@@ -25,9 +25,9 @@
 2. リポジトリのルートで PowerShell を開き、次を実行します。`login` でブラウザーが開いたら、R2 バケットを作成したアカウントで Wrangler を許可します。
 
    ```powershell
-   pnpm --dir workers/r2-sync-gate install --frozen-lockfile
-   pnpm --dir workers/r2-sync-gate exec wrangler login
-   pnpm --dir workers/r2-sync-gate exec wrangler deploy
+   pnpm install --frozen-lockfile
+   pnpm --dir services/r2-sync-gate exec wrangler login
+   pnpm --dir services/r2-sync-gate exec wrangler deploy
    ```
 
 3. デプロイ中に `Would you like to register a workers.dev subdomain now?` と表示された場合は、`y`、使いたい名前、確認の `y` を順に入力して登録できます。
@@ -64,7 +64,7 @@ Worker の URL は公開されます。既存の同期データを取得する�
 
 | 表示 | 確認すること |
 | --- | --- |
-| `ERR_PNPM_IGNORED_BUILDS` | Worker の [`pnpm-workspace.yaml`](workers/r2-sync-gate/pnpm-workspace.yaml) がある状態で、上の `pnpm --dir workers/r2-sync-gate install --frozen-lockfile` を実行します。このファイルで Worker の依存関係に必要なバージョンだけを許可しています。 |
+| `ERR_PNPM_IGNORED_BUILDS` | ルートの [`pnpm-workspace.yaml`](pnpm-workspace.yaml) と `pnpm-lock.yaml` を同じコミットから取得して `pnpm install --frozen-lockfile` を実行します。Worker の依存関係に必要なビルドはバージョンを指定して許可しています。 |
 | `R2 bucket … not found`（`10085`） | R2 を作成したアカウントで Wrangler にログインし、`wrangler.toml` の `bucket_name` が R2 一覧の名前と一致することを確認します。 |
 | `You need to register a workers.dev subdomain` | 個別 Worker の設定画面から **Workers & Pages** の一覧に戻り、アカウントの `workers.dev` を登録します。登録後に `wrangler deploy` を再実行します。 |
 | `INVALID_BOOTSTRAP_TOKEN` | 対象 Worker にシークレット名 `BOOTSTRAP_TOKEN` を設定して **Deploy** を押したことを確認し、入力した **Value** と同じ文字列を Windows に貼り付けます。 |
@@ -134,6 +134,21 @@ Worker の URL は公開されます。既存の同期データを取得する�
 
 ## 開発・ビルド方法
 
+### フォルダ構成
+
+| ディレクトリ | 内容 |
+| --- | --- |
+| [apps/windows/ui/](apps/windows/ui/) | Windows 版の UI とエディタ（React、Vite、ProseMirror） |
+| [apps/windows/src-tauri/](apps/windows/src-tauri/) | Windows 版の Tauri ホストとブラウザ連携 |
+| [apps/android/](apps/android/) | Android アプリと Gradle プロジェクト |
+| [apps/browser-extension/](apps/browser-extension/) | Chrome・Edge 向け拡張機能 |
+| [crates/](crates/) | Windows・Android 共通の Rust コアと Android 用 JNI ライブラリ |
+| [services/r2-sync-gate/](services/r2-sync-gate/) | Cloudflare Workers 上の同期サービス |
+| [contracts/fixtures/](contracts/fixtures/) | Windows と Android のノート互換性テストで使う共通データ |
+| [assets/logo/](assets/logo/) | ロゴの元画像と Windows・拡張機能で共用するアイコン |
+
+Windows UI、拡張機能、同期サービスの依存関係はルートの pnpm ワークスペースで管理します。フォルダ構成の変更を取り込んだ場合も、ルートで `pnpm install --frozen-lockfile` を実行してください。
+
 ### Windows のビルド
 
 前提環境は Windows 10 / 11（x64）です。
@@ -151,7 +166,10 @@ pnpm install
 # 開発モードで起動
 pnpm tauri:dev
 
-# フロントエンド (Vitest) & Rust バックエンド統合テストの一括実行
+# Windows UI・拡張機能・同期サービスの型チェック
+pnpm typecheck
+
+# Windows UI と同期サービスの Vitest、Rust ワークスペースのテストを一括実行
 pnpm test:all
 
 # フロントエンド型チェック & 本番バンドルビルド
@@ -162,6 +180,12 @@ pnpm tauri:build
 ```
 
 インストーラーの出力先は `target/release/bundle/nsis/` または `target/release/bundle/msi/` です。`CARGO_TARGET_DIR` を設定している場合は、そのディレクトリ配下の `release/bundle/` に出力されます。
+
+### ブラウザ拡張機能のビルド
+
+既存の拡張機能 ID を引き継ぐ場合は、ビルド前に以前の `browser-extension/keys/gapacities-clipper.pem` を `apps/browser-extension/keys/` に移してください。署名鍵は Git 管理外です。
+
+ルートで `pnpm build:extension` を実行し、Chrome または Edge の拡張機能画面から `apps/browser-extension/dist/` を読み込みます。以前の場所から読み込んでいた場合は、フォルダを指定し直してください。ZIP・CRX は `apps/browser-extension/package.bat` で作成できます。
 
 ### Android APK のビルド
 
@@ -193,19 +217,19 @@ cargo build --locked --release -p gapacities-android --target aarch64-linux-andr
 if ($LASTEXITCODE -ne 0) { throw 'Android のネイティブライブラリのビルドに失敗しました。' }
 
 $cargoTarget = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
-$jniDir = 'android/app/src/main/jniLibs/arm64-v8a'
+$jniDir = 'apps/android/app/src/main/jniLibs/arm64-v8a'
 New-Item -ItemType Directory -Force -Path $jniDir | Out-Null
 Copy-Item (Join-Path $cargoTarget 'aarch64-linux-android/release/libgapacities_android.so') -Destination $jniDir -ErrorAction Stop
 
-Push-Location android
+Push-Location apps/android
 try {
-    .\gradlew.bat :app:assembleDebug
+    .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug
 } finally {
     Pop-Location
 }
 ```
 
-APK の出力先は `android/app/build/outputs/apk/debug/app-debug.apk` です。
+APK の出力先は `apps/android/app/build/outputs/apk/debug/app-debug.apk` です。
 
 ---
 

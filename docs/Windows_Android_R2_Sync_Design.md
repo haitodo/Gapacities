@@ -38,10 +38,15 @@ Gapacities/
  │   ├─ gapacities-core/        # OS非依存 共通Rustコア（SQLite3MC, BLAKE3/XChaCha20/X-Wing/P-256,
  │   │                          #   Canonical Block AST, Rust LIS + Unique PosKey, GCBLOB03, CDRコア, E2EE同期）
  │   └─ gapacities-android/     # Android向け cdylib JNI ブリッジ（Tauri非依存・16KBページ・PAC/BTI適用）
- ├─ src-tauri/                  # Windows Tauri殻（TPM 2.0 + DPAPI, Win32ハンドルFS, JobObject CDR, Clipper Pipe）
- ├─ src/                        # Windows UI（React + ProseMirror）
- ├─ android/                    # Android ネイティブアプリ（Kotlin + Jetpack Compose, StrongBox, isolatedProcess CDR）
- └─ workers/
+ ├─ apps/
+ │   ├─ windows/
+ │   │   ├─ src-tauri/          # Windows Tauri殻（TPM 2.0 + DPAPI, Win32ハンドルFS, JobObject CDR, Clipper Pipe）
+ │   │   └─ ui/                 # Windows UI（React + ProseMirror）
+ │   ├─ browser-extension/      # Chrome・Edge 向け拡張機能
+ │   └─ android/                # Android ネイティブアプリ（Kotlin + Jetpack Compose, StrongBox, isolatedProcess CDR）
+ ├─ contracts/fixtures/        # Windows と Android の互換性テストデータ
+ ├─ assets/logo/               # ロゴと共通アイコン
+ └─ services/
      └─ r2-sync-gate/           # Cloudflare Worker（ステートレス P-256 PoP認可・Quota・R2 CAS/Multipart中継）
 ```
 

@@ -3,7 +3,7 @@ resolver = "2"
 members = [
   "crates/gapacities-core",
   "crates/gapacities-android",
-  "src-tauri",
+  "apps/windows/src-tauri",
 ]
 
 [workspace.package]

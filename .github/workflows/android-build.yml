@@ -50,18 +50,18 @@ jobs:
 
           cargo +stable build --locked --release -p gapacities-android --target aarch64-linux-android
           install -D target/aarch64-linux-android/release/libgapacities_android.so \
-            android/app/src/main/jniLibs/arm64-v8a/libgapacities_android.so
+            apps/android/app/src/main/jniLibs/arm64-v8a/libgapacities_android.so
 
       - name: Assemble the debug APK
         if: inputs.build_type == 'debug'
-        working-directory: android
+        working-directory: apps/android
         run: bash ./gradlew --no-daemon :app:assembleDebug
 
       - name: Assemble the release APK
         id: release
         if: inputs.build_type == 'release'
         shell: bash
-        working-directory: android
+        working-directory: apps/android
         run: |
           gradle_log="$(mktemp)"
           trap 'rm -f -- "$gradle_log"' EXIT
@@ -88,7 +88,7 @@ jobs:
       - name: Sign and verify the release APK
         if: inputs.build_type == 'release'
         shell: bash
-        working-directory: android
+        working-directory: apps/android
         env:
           ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
           ANDROID_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
@@ -114,7 +114,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: gapacities-android-debug
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: apps/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
       - name: Upload the release APK
@@ -122,7 +122,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: gapacities-android-release-${{ steps.release.outputs.version_name }}
-          path: android/app/build/outputs/apk/release/app-release.apk
+          path: apps/android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
 
   publish:

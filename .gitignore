@@ -12,14 +12,12 @@ coverage/
 .vite/
 *.tsbuildinfo
 target/
-src-tauri/target/
-src-tauri/gen/
-src-tauri/WixTools/
-src-tauri/Cargo.lock
+**/src-tauri/gen/
+**/src-tauri/WixTools/
+**/src-tauri/Cargo.lock
 .cargo/config.local.toml
-browser-extension/dist/
-browser-extension/release/
-browser-extension/keys/
+**/browser-extension/release/
+**/browser-extension/keys/
 *.crx
 extension-id.txt
 update.xml
@@ -43,9 +41,9 @@ local.properties
 .externalNativeBuild/
 .navigation/
 captures/
-android/app/src/main/jniLibs/
-android/app/release/
-android/app/debug/
+apps/android/app/src/main/jniLibs/
+apps/android/app/release/
+apps/android/app/debug/
 *.so
 *.apk
 *.ap_
@@ -55,7 +53,7 @@ android/app/debug/
 *.hprof
 *.iml
 *.jar
-!android/gradle/wrapper/gradle-wrapper.jar
+!**/android/gradle/wrapper/gradle-wrapper.jar
 
 # Cloudflare Workers / Wrangler local state & secrets
 .wrangler/
@@ -68,7 +66,6 @@ wrangler.local.json
 wrangler.local.jsonc
 wrangler.*.local.json
 wrangler.*.local.jsonc
-workers/*/dist/
 
 # Secrets, environment variables, signing keys & certificates
 .env

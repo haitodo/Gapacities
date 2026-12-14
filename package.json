@@ -5,39 +5,18 @@
   "description": "Local-first object-based note-taking app for Windows and Android, with encrypted storage and optional end-to-end encrypted sync.",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
-    "build:extension": "tsc -p browser-extension/tsconfig.json --noEmit && vite build --config browser-extension/vite.config.ts",
-    "typecheck": "tsc --noEmit && tsc -p browser-extension/tsconfig.json --noEmit",
-    "test": "vitest run",
+    "dev": "pnpm --filter @gapacities/windows-ui dev",
+    "build": "pnpm --filter @gapacities/windows-ui build",
+    "build:extension": "pnpm --filter @gapacities/browser-extension build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
     "test:rust": "cargo test --workspace",
     "test:all": "pnpm test && pnpm test:rust",
-    "tauri": "tauri",
-    "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
-  },
-  "dependencies": {
-    "@tauri-apps/api": "^2.13.0",
-    "lucide-react": "^1.78.0",
-    "prosemirror-commands": "^1.7.2",
-    "prosemirror-gapcursor": "^1.4.1",
-    "prosemirror-history": "^1.5.2",
-    "prosemirror-inputrules": "^1.7.0",
-    "prosemirror-keymap": "^1.2.3",
-    "prosemirror-model": "^1.25.13",
-    "prosemirror-state": "^1.4.4",
-    "prosemirror-transform": "^1.12.7",
-    "prosemirror-view": "^1.43.0",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "tauri": "cd apps/windows && tauri",
+    "tauri:dev": "pnpm tauri dev",
+    "tauri:build": "pnpm tauri build"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.13.0",
-    "@types/react": "^19.3.0",
-    "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.0",
-    "typescript": "^5.8.3",
-    "vite": "^8.3.8",
-    "vitest": "^5.1.1"
+    "@tauri-apps/cli": "^2.13.0"
   }
 }
