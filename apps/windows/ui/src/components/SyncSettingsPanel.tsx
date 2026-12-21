@@ -31,11 +31,11 @@ import type {
 } from "../types/models";
 import { flushAllPendingSaves } from "../utils/flushRegistry";
 import { generateQrSvgPath } from "../utils/qrSvg";
-import { CloudflareFreeTierMonitor } from "./CloudflareFreeTierMonitor";
 
 interface SyncSettingsPanelProps {
   autoSyncEnabled: boolean;
   onToggleAutoSync: (enabled: boolean) => void;
+  onOpenCloudflareSettings?: () => void;
   onWorkspaceMutated: () => void;
   onVaultReplaced?: () => void;
   onToast: (msg: string, kind?: "info" | "success" | "error") => void;
@@ -44,6 +44,7 @@ interface SyncSettingsPanelProps {
 export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({
   autoSyncEnabled,
   onToggleAutoSync,
+  onOpenCloudflareSettings,
   onWorkspaceMutated,
   onVaultReplaced,
   onToast,
@@ -426,6 +427,34 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({
         </div>
       )}
 
+      {/* R2 Free-Tier Hard-Brake Pause Notice */}
+      {status?.quotaPausedReason && (
+        <div
+          className="settings-card"
+          style={{
+            borderColor: "var(--warning, #d97706)",
+            background: "rgba(217, 119, 6, 0.08)",
+            marginBottom: 14,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--warning, #d97706)", fontWeight: 600, fontSize: 13 }}>
+              <AlertTriangle size={15} />
+              <span>{status.quotaPausedReason}</span>
+            </div>
+            {onOpenCloudflareSettings && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={onOpenCloudflareSettings}
+              >
+                {t("settings.sync.quotaPausedLink")}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Shamir 2-of-3 Recovery Kit Display (shown immediately after Genesis initialization) */}
       {shamirShares.length > 0 && (
         <div
@@ -595,12 +624,6 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({
               </label>
             </div>
           </div>
-
-          {/* Cloudflare R2 & Workers Free Tier Monitor + 90% Overage Brake */}
-          <CloudflareFreeTierMonitor
-            syncRevision={status.lastVerifiedHeadSeq * 1000 + status.pendingOutboxOps}
-            onToast={onToast}
-          />
 
           {/* 2. Pair Android / Secondary PC (QR + Zero-PSK Rendezvous + 6-Digit SAS) */}
           <div className="settings-card" style={{ marginBottom: 14 }}>
@@ -1058,12 +1081,6 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({
               </div>
             </form>
           )}
-        </div>
-      )}
-
-      {!status?.initialized && (
-        <div style={{ marginTop: 14 }}>
-          <CloudflareFreeTierMonitor syncRevision={0} onToast={onToast} />
         </div>
       )}
     </div>

@@ -1436,7 +1436,9 @@ export const en = {
 
   // ==================== CLOUDFLARE R2 POST-QUANTUM E2EE SYNC ====================
   "settings.nav.sync": "Cloud Sync (R2 E2EE)",
+  "settings.nav.cloudflare": "Cloudflare Free Tier",
   "settings.badge.e2ee": "PQ-E2EE",
+  "settings.sync.quotaPausedLink": "Open Cloudflare Free Tier ›",
   "settings.sync.title": "Cloudflare R2 Post-Quantum E2EE Sync",
   "settings.sync.subtitle": "Zero-knowledge encrypted synchronization across Windows & Android using X-Wing (ML-KEM-768 + X25519), ECDSA P-256 Proof-of-Possession, and PADME length-padded XChaCha20-Poly1305 packs.",
   "settings.sync.autoLabel": "Automatic background sync",

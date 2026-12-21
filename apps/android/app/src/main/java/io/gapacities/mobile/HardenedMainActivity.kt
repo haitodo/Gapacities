@@ -339,6 +339,7 @@ private fun StudioDestination(
                     onLockConfidential = viewModel::lockConfidentialSessionNow,
                     onRunQuickSync = viewModel::runSyncNow,
                     onRefreshCloudflareUsage = { viewModel.refreshCloudflareUsage(false) },
+                    onOpenCloudflareSettings = viewModel::openCloudflareMonitorSettings,
                     onToggleTheme = viewModel::toggleTheme,
                 )
             }
@@ -416,6 +417,7 @@ private fun StudioDestination(
             onRecoverFromShamir = viewModel::recoverVaultFromShamirShares,
             onRefreshCloudflareUsage = viewModel::refreshCloudflareUsage,
             onSaveCloudflareMonitorConfig = viewModel::saveCloudflareMonitorConfig,
+            onConsumedScrollToCloudflare = viewModel::consumeScrollToCloudflare,
         )
     }
 }

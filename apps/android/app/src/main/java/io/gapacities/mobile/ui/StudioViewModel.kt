@@ -112,6 +112,7 @@ data class StudioUiState(
     val cfMonitorConfig: CloudflareMonitorConfigUi? = null,
     val cfUsageReport: CloudflareUsageReportUi? = null,
     val isRefreshingCfUsage: Boolean = false,
+    val scrollToCloudflareNonce: Int = 0,
     val isBusy: Boolean = false,
     val bannerMessage: String? = null,
 )
@@ -2628,6 +2629,15 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     // =========================================================================
     // 7. Cloudflare R2 & Workers Free Tier Monitor
     // =========================================================================
+
+    fun openCloudflareMonitorSettings() {
+        _uiState.update { it.copy(scrollToCloudflareNonce = it.scrollToCloudflareNonce + 1) }
+        selectTab(MobileTab.SecuritySync)
+    }
+
+    fun consumeScrollToCloudflare() {
+        _uiState.update { it.copy(scrollToCloudflareNonce = 0) }
+    }
 
     fun refreshCloudflareUsage(force: Boolean) {
         viewModelScope.launch {

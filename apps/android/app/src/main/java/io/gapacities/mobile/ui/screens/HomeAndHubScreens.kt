@@ -68,6 +68,7 @@ internal fun WorkspaceSpaceHeader(
     onLockConfidential: () -> Unit,
     onRunQuickSync: () -> Unit,
     onRefreshCloudflareUsage: () -> Unit,
+    onOpenCloudflareSettings: () -> Unit,
     onToggleTheme: () -> Unit,
 ) {
     val cap = LocalStudioColors.current
@@ -110,7 +111,7 @@ internal fun WorkspaceSpaceHeader(
             QuotaIndicatorBadge(
                 overview = state.cfUsageReport?.overview,
                 onRequestRefresh = onRefreshCloudflareUsage,
-                onOpenSyncSettings = onOpenSecurityAndSync,
+                onOpenSyncSettings = onOpenCloudflareSettings,
             )
         }
         Row(

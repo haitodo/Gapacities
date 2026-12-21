@@ -39,6 +39,7 @@ interface TitleBarProps {
   settingsOpen?: boolean;
   onClickSync?: () => void;
   onOpenSyncSettings?: () => void;
+  onOpenCloudflareSettings?: () => void;
   onToggleSidebar: () => void;
   onToggleSidePanel: () => void;
   onGoBack: () => void;
@@ -110,6 +111,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   settingsOpen = false,
   onClickSync,
   onOpenSyncSettings,
+  onOpenCloudflareSettings,
   onToggleSidebar,
   onToggleSidePanel,
   onGoBack,
@@ -255,7 +257,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
                 revision={syncIndicator.headSeq * 1000 + syncIndicator.pendingOps}
                 syncing={syncIndicator.phase === "syncing"}
                 settingsOpen={settingsOpen}
-                onOpenSettings={onOpenSyncSettings}
+                onOpenSettings={onOpenCloudflareSettings ?? onOpenSyncSettings}
               />
               <button
               type="button"

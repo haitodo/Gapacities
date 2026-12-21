@@ -1438,7 +1438,9 @@ export const ja: TranslationDict = {
 
   // ==================== CLOUDFLARE R2 POST-QUANTUM E2EE SYNC ====================
   "settings.nav.sync": "クラウド同期 (R2 E2EE)",
+  "settings.nav.cloudflare": "Cloudflare 無料枠",
   "settings.badge.e2ee": "耐量子E2EE",
+  "settings.sync.quotaPausedLink": "Cloudflare 無料枠を確認 ›",
   "settings.sync.title": "Cloudflare R2 耐量子エンドツーエンド暗号化同期",
   "settings.sync.subtitle": "Cloudflare 側に復号鍵や API トークンを一切持たせず、X-Wing (ML-KEM-768 + X25519)・ECDSA P-256 端末署名・PADME 長さ秘匿付き XChaCha20-Poly1305 で Windows と Android を高速・安全に同期します。",
   "settings.sync.autoLabel": "バックグラウンド自動同期",

@@ -13,6 +13,7 @@ import {
   FileText,
   FolderInput,
   FolderOpen,
+  Gauge,
   Globe,
   HardDrive,
   KeyRound,
@@ -51,6 +52,7 @@ import type {
   VaultHealthReport,
 } from "../types/models";
 import { DeleteSpaceConfirmModal } from "./DeleteSpaceConfirmModal";
+import { CloudflareFreeTierMonitor } from "./CloudflareFreeTierMonitor";
 import { SyncSettingsPanel } from "./SyncSettingsPanel";
 import { AVAILABLE_ICONS, StudioIcon } from "./Icon";
 import { COLOR_PALETTE, getTagBadgeStyle, getTypeBadgeStyle } from "../utils/palette";
@@ -79,6 +81,7 @@ export type SettingsSection =
   | "tags_collections"
   | "browser_clipper"
   | "sync"
+  | "cloudflare"
   | "security"
   | "backup"
   | "migration";
@@ -95,6 +98,7 @@ interface SettingsModalProps {
   homePrefs: HomePreferences;
   securityStatus: SecurityStatus;
   autoSyncEnabled?: boolean;
+  syncRevision?: number;
   onToggleAutoSync?: (enabled: boolean) => void;
   onChangeTheme: (t: ThemeId) => void;
   onChangeUiFontPreset: (f: UiFontPreset) => void;
@@ -132,6 +136,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   homePrefs,
   securityStatus,
   autoSyncEnabled,
+  syncRevision = 0,
   onToggleAutoSync,
   onChangeTheme,
   onChangeUiFontPreset,
@@ -765,6 +770,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           keywords: "cloud sync r2 cloudflare android mobile pair qr shamir e2ee クラウド 同期 スマホ ペアリング 復旧",
           icon: <Cloud size={14} />,
           badge: { text: t("settings.badge.e2ee"), tone: "success" },
+        },
+        {
+          id: "cloudflare",
+          label: t("settings.nav.cloudflare"),
+          keywords: "cloudflare r2 workers graphql quota free tier monitor cpu billable brake 無料枠 使用量 容量 課金 保護 監視",
+          icon: <Gauge size={14} />,
         },
         {
           id: "security",
@@ -3866,10 +3877,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <SyncSettingsPanel
                 autoSyncEnabled={autoSyncEnabled ?? true}
                 onToggleAutoSync={(enabled) => onToggleAutoSync?.(enabled)}
+                onOpenCloudflareSettings={() => setSection("cloudflare")}
                 onWorkspaceMutated={onBootstrapRefresh}
                 onVaultReplaced={onVaultRestored}
                 onToast={onToast}
               />
+            )}
+
+            {/* ==================== CLOUDFLARE FREE TIER MONITOR ==================== */}
+            {section === "cloudflare" && (
+              <div>
+                <div className="settings-pane-header">
+                  <div className="settings-pane-icon" style={getTypeBadgeStyle("#F59E0B")}>
+                    <Gauge size={20} />
+                  </div>
+                  <div>
+                    <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>{t("settings.cf.title")}</h2>
+                    <p style={{ margin: "3px 0 0", fontSize: 13, color: "var(--text-muted)" }}>
+                      {t("settings.cf.desc")}
+                    </p>
+                  </div>
+                </div>
+                <CloudflareFreeTierMonitor
+                  syncRevision={syncRevision}
+                  onToast={onToast}
+                />
+              </div>
             )}
           </div>
         </div>

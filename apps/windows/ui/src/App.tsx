@@ -2069,6 +2069,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         settingsOpen={settingsState.open}
         onClickSync={() => void handleManualSyncNow()}
         onOpenSyncSettings={() => openSettings("sync")}
+        onOpenCloudflareSettings={() => openSettings("cloudflare")}
         onToggleSidebar={handleToggleSidebar}
         onToggleSidePanel={handleToggleSidePanel}
         onGoBack={goBack}
@@ -2544,6 +2545,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           homePrefs={homePrefs}
           securityStatus={securityStatus}
           autoSyncEnabled={autoSyncEnabled}
+          syncRevision={syncIndicator.headSeq * 1000 + syncIndicator.pendingOps}
           onToggleAutoSync={setAutoSyncEnabled}
           onChangeTheme={setTheme}
           onChangeUiFontPreset={setUiFontPreset}

@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
@@ -152,6 +153,7 @@ fun SecurityAndSyncScreen(
     onRecoverFromShamir: (String, String, String, String, String) -> Unit,
     onRefreshCloudflareUsage: (Boolean) -> Unit,
     onSaveCloudflareMonitorConfig: (String, String?, Boolean, Int, Boolean) -> Unit,
+    onConsumedScrollToCloudflare: () -> Unit,
 ) {
     val cap = LocalStudioColors.current
     val context = LocalContext.current
@@ -201,9 +203,18 @@ fun SecurityAndSyncScreen(
         }
     }
 
+    val listState = rememberLazyListState()
+    LaunchedEffect(state.scrollToCloudflareNonce) {
+        if (state.scrollToCloudflareNonce > 0) {
+            listState.animateScrollToItem(CLOUDFLARE_MONITOR_ITEM_INDEX)
+            onConsumedScrollToCloudflare()
+        }
+    }
+
     val sasToShow = state.pendingJoinSasCode ?: sync?.pendingJoinSas
 
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .background(cap.bgCanvas),
@@ -1162,6 +1173,8 @@ private fun KeyValueRow(
         )
     }
 }
+
+private const val CLOUDFLARE_MONITOR_ITEM_INDEX = 5
 
 @Composable
 private fun MobileQuotaMetricBar(metric: CloudflareQuotaMetricUi) {

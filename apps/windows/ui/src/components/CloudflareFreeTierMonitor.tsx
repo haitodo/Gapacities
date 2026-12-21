@@ -520,41 +520,29 @@ export const CloudflareFreeTierMonitor: React.FC<{
         style={{
           display: "flex",
           justifyContent: "space-between",
-          alignItems: "flex-start",
+          alignItems: "center",
           gap: 10,
           flexWrap: "wrap",
           marginBottom: 10,
         }}
       >
-        <div style={{ flex: 1, minWidth: 220 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <Gauge size={15} style={{ color: "var(--accent)" }} />
-            <span style={{ fontWeight: 600, fontSize: 13.5 }}>{t("settings.cf.title")}</span>
-            {report && (
-              <span
-                style={{
-                  fontSize: 10.5,
-                  fontWeight: 600,
-                  padding: "1px 7px",
-                  borderRadius: "var(--radius-pill)",
-                  color: statusColor(report.overallStatus),
-                  border: `1px solid ${statusColor(report.overallStatus)}`,
-                }}
-              >
-                {statusBadgeText(report.overallStatus)}
-              </span>
-            )}
-          </div>
-          <div
-            style={{
-              fontSize: 12,
-              color: "var(--text-secondary)",
-              lineHeight: 1.5,
-              marginTop: 4,
-            }}
-          >
-            {t("settings.cf.desc")}
-          </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <Gauge size={15} style={{ color: "var(--accent)" }} />
+          <span style={{ fontWeight: 600, fontSize: 13.5 }}>{t("titlebar.quota.title")}</span>
+          {report && (
+            <span
+              style={{
+                fontSize: 10.5,
+                fontWeight: 600,
+                padding: "1px 7px",
+                borderRadius: "var(--radius-pill)",
+                color: statusColor(report.overallStatus),
+                border: `1px solid ${statusColor(report.overallStatus)}`,
+              }}
+            >
+              {statusBadgeText(report.overallStatus)}
+            </span>
+          )}
         </div>
 
         {isConfigured && (
