@@ -278,6 +278,7 @@ data class SyncStatusUi(
     val hasPendingInvite: Boolean = false,
     val hasPendingJoin: Boolean = false,
     val pendingJoinSas: String? = null,
+    val quotaPausedReason: String? = null,
 )
 
 data class SyncCycleReportUi(
@@ -289,6 +290,66 @@ data class SyncCycleReportUi(
     val rescuedObjects: Int,
     val conflictBackupsCreated: Int,
     val headSeq: Long,
+    val quotaPausedReason: String? = null,
+)
+
+data class CloudflareMonitorConfigUi(
+    val accountId: String,
+    val hasApiToken: Boolean,
+    val billableEnabled: Boolean,
+    val hardBrakeEnabled: Boolean,
+    val hardBrakePct: Int,
+)
+
+data class CloudflareQuotaMetricUi(
+    val id: String,
+    val service: String,
+    val label: String,
+    val unit: String,
+    val resetCycle: String,
+    val used: Long,
+    val freeLimit: Long,
+    val usagePct: Double,
+    val isEstimated: Boolean,
+    val projectedEndPct: Double?,
+    val overagePolicy: String,
+    val status: String,
+)
+
+data class QuotaOverviewUi(
+    val level: String,
+    val compact: String,
+    val message: String,
+    val r2StorageBytes: Long?,
+    val r2StorageLimitBytes: Long,
+    val r2ClassAOps: Long?,
+    val r2ClassALimitOps: Long,
+    val workersRequestsToday: Long?,
+    val workersRequestsLimit: Long,
+    val isEstimatedStorage: Boolean,
+    val hardBrakeActive: Boolean,
+    val hardBrakeReason: String?,
+    val expiresAt: Long?,
+    val details: List<Pair<String, String>>,
+)
+
+data class CloudflareUsageReportUi(
+    val overview: QuotaOverviewUi,
+    val source: String,
+    val configured: Boolean,
+    val accountIdMasked: String?,
+    val fetchedAt: Long?,
+    val overallStatus: String,
+    val hardBrakeEnabled: Boolean,
+    val hardBrakePct: Int,
+    val metrics: List<CloudflareQuotaMetricUi>,
+    val cpuSummaryText: String?,
+    val billableUsd: Double?,
+    val estimatedVaultR2Bytes: Long,
+    val vaultBlobsBytes: Long,
+    val vaultBlobCount: Long,
+    val vaultCommitCount: Long,
+    val warnings: List<String>,
 )
 
 data class VaultHealthUi(
@@ -666,6 +727,7 @@ object GapacitiesParsers {
             hasPendingInvite = j.optBoolean("hasPendingInvite", false),
             hasPendingJoin = j.optBoolean("hasPendingJoin", false),
             pendingJoinSas = j.optNullableString("pendingJoinSas"),
+            quotaPausedReason = j.optNullableString("quotaPausedReason"),
         )
     }
 
@@ -678,7 +740,101 @@ object GapacitiesParsers {
         rescuedObjects = j.optInt("rescuedObjects", 0),
         conflictBackupsCreated = j.optInt("conflictBackupsCreated", 0),
         headSeq = j.optLong("headSeq", 0L),
+        quotaPausedReason = j.optNullableString("quotaPausedReason"),
     )
+
+    fun parseCloudflareMonitorConfig(j: JSONObject): CloudflareMonitorConfigUi =
+        CloudflareMonitorConfigUi(
+            accountId = j.optString("accountId"),
+            hasApiToken = j.optBoolean("hasApiToken", false),
+            billableEnabled = j.optBoolean("billableEnabled", false),
+            hardBrakeEnabled = j.optBoolean("hardBrakeEnabled", true),
+            hardBrakePct = j.optInt("hardBrakePct", 90),
+        )
+
+    fun parseCloudflareUsageReport(j: JSONObject): CloudflareUsageReportUi {
+        val ov = j.optJSONObject("overview") ?: JSONObject()
+        val detArr = ov.optJSONArray("details") ?: JSONArray()
+        val details = ArrayList<Pair<String, String>>(detArr.length())
+        for (i in 0 until detArr.length()) {
+            val pair = detArr.optJSONArray(i) ?: continue
+            if (pair.length() >= 2) {
+                details += pair.optString(0) to pair.optString(1)
+            }
+        }
+        val overview = QuotaOverviewUi(
+            level = ov.optString("level", "unknown"),
+            compact = ov.optString("compact", "R2 —"),
+            message = ov.optString("message", ""),
+            r2StorageBytes = if (ov.isNull("r2StorageBytes")) null else ov.optLong("r2StorageBytes"),
+            r2StorageLimitBytes = ov.optLong("r2StorageLimitBytes", 10_000_000_000L),
+            r2ClassAOps = if (ov.isNull("r2ClassAOps")) null else ov.optLong("r2ClassAOps"),
+            r2ClassALimitOps = ov.optLong("r2ClassALimitOps", 1_000_000L),
+            workersRequestsToday = if (ov.isNull("workersRequestsToday")) null else ov.optLong("workersRequestsToday"),
+            workersRequestsLimit = ov.optLong("workersRequestsLimit", 100_000L),
+            isEstimatedStorage = ov.optBoolean("isEstimatedStorage", false),
+            hardBrakeActive = ov.optBoolean("hardBrakeActive", false),
+            hardBrakeReason = ov.optNullableString("hardBrakeReason"),
+            expiresAt = if (ov.isNull("expiresAt")) null else ov.optLong("expiresAt"),
+            details = details,
+        )
+
+        val mArr = j.optJSONArray("metrics") ?: JSONArray()
+        val metrics = List(mArr.length()) { i ->
+            val m = mArr.getJSONObject(i)
+            CloudflareQuotaMetricUi(
+                id = m.optString("id"),
+                service = m.optString("service"),
+                label = m.optString("label"),
+                unit = m.optString("unit"),
+                resetCycle = m.optString("resetCycle"),
+                used = m.optLong("used", 0L),
+                freeLimit = m.optLong("freeLimit", 1L),
+                usagePct = m.optDouble("usagePct", 0.0),
+                isEstimated = m.optBoolean("isEstimated", false),
+                projectedEndPct = if (m.isNull("projectedEndPct")) null else m.optDouble("projectedEndPct"),
+                overagePolicy = m.optString("overagePolicy", "payg_guarded"),
+                status = m.optString("status", "ok"),
+            )
+        }
+
+        val cpu = j.optJSONObject("workersCpu")
+            ?.optJSONObject("profile")
+            ?.optJSONObject("http")
+            ?.let { w ->
+                String.format(
+                    java.util.Locale.JAPAN,
+                    "P50 %.2f / P95 %.2f / P99 %.2f ms (超過 %d件)",
+                    w.optDouble("p50Ms", 0.0),
+                    w.optDouble("p95Ms", 0.0),
+                    w.optDouble("p99Ms", 0.0),
+                    w.optLong("exceeded", 0L),
+                )
+            }
+        val billUsd = j.optJSONObject("billable")?.optDouble("currentPeriodUsd")
+        val ledger = j.optJSONObject("vaultLedger") ?: JSONObject()
+        val warnArr = j.optJSONArray("warnings") ?: JSONArray()
+        val warnings = List(warnArr.length()) { i -> warnArr.optString(i) }.filter { it.isNotBlank() }
+
+        return CloudflareUsageReportUi(
+            overview = overview,
+            source = j.optString("source", "unconfigured"),
+            configured = j.optBoolean("configured", false),
+            accountIdMasked = j.optNullableString("accountIdMasked"),
+            fetchedAt = if (j.isNull("fetchedAt")) null else j.optLong("fetchedAt"),
+            overallStatus = j.optString("overallStatus", "unknown"),
+            hardBrakeEnabled = j.optBoolean("hardBrakeEnabled", true),
+            hardBrakePct = j.optInt("hardBrakePct", 90),
+            metrics = metrics,
+            cpuSummaryText = cpu,
+            billableUsd = billUsd,
+            estimatedVaultR2Bytes = ledger.optLong("estimatedTotalR2Bytes", 0L),
+            vaultBlobsBytes = ledger.optLong("blobsBytes", 0L),
+            vaultBlobCount = ledger.optLong("blobCount", 0L),
+            vaultCommitCount = ledger.optLong("commitCount", 0L),
+            warnings = warnings,
+        )
+    }
 
     fun parseVaultHealth(j: JSONObject): VaultHealthUi = VaultHealthUi(
         integrityOk = j.optBoolean("integrityOk", false),

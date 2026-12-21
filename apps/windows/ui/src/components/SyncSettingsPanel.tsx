@@ -31,6 +31,7 @@ import type {
 } from "../types/models";
 import { flushAllPendingSaves } from "../utils/flushRegistry";
 import { generateQrSvgPath } from "../utils/qrSvg";
+import { CloudflareFreeTierMonitor } from "./CloudflareFreeTierMonitor";
 
 interface SyncSettingsPanelProps {
   autoSyncEnabled: boolean;
@@ -595,6 +596,12 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({
             </div>
           </div>
 
+          {/* Cloudflare R2 & Workers Free Tier Monitor + 90% Overage Brake */}
+          <CloudflareFreeTierMonitor
+            syncRevision={status.lastVerifiedHeadSeq * 1000 + status.pendingOutboxOps}
+            onToast={onToast}
+          />
+
           {/* 2. Pair Android / Secondary PC (QR + Zero-PSK Rendezvous + 6-Digit SAS) */}
           <div className="settings-card" style={{ marginBottom: 14 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 13.5, marginBottom: 4 }}>
@@ -1051,6 +1058,12 @@ export const SyncSettingsPanel: React.FC<SyncSettingsPanelProps> = ({
               </div>
             </form>
           )}
+        </div>
+      )}
+
+      {!status?.initialized && (
+        <div style={{ marginTop: 14 }}>
+          <CloudflareFreeTierMonitor syncRevision={0} onToast={onToast} />
         </div>
       )}
     </div>

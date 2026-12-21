@@ -38,6 +38,7 @@ import io.gapacities.mobile.ui.StudioUiState
 import io.gapacities.mobile.ui.TaskFilter
 import io.gapacities.mobile.ui.currentCalendarRead
 import io.gapacities.mobile.ui.components.HardenedIncognitoEditText
+import io.gapacities.mobile.ui.components.QuotaIndicatorBadge
 import io.gapacities.mobile.ui.components.StudioHeader
 import io.gapacities.mobile.ui.components.StudioHeaderButton
 import io.gapacities.mobile.ui.components.StudioIcons
@@ -66,6 +67,7 @@ internal fun WorkspaceSpaceHeader(
     onRequestBiometricStepUp: () -> Unit,
     onLockConfidential: () -> Unit,
     onRunQuickSync: () -> Unit,
+    onRefreshCloudflareUsage: () -> Unit,
     onToggleTheme: () -> Unit,
 ) {
     val cap = LocalStudioColors.current
@@ -103,6 +105,13 @@ internal fun WorkspaceSpaceHeader(
                 )
                 Icon(Icons.Outlined.UnfoldMore, null, tint = cap.textSecondary, modifier = Modifier.size(17.dp))
             }
+        }
+        if (state.syncStatus?.initialized == true) {
+            QuotaIndicatorBadge(
+                overview = state.cfUsageReport?.overview,
+                onRequestRefresh = onRefreshCloudflareUsage,
+                onOpenSyncSettings = onOpenSecurityAndSync,
+            )
         }
         Row(
             modifier = Modifier.studioChrome(),

@@ -2066,6 +2066,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         canGoBack={canStepTabHistory(tabs, activeTabId, "back")}
         canGoForward={canStepTabHistory(tabs, activeTabId, "forward")}
         syncIndicator={syncIndicator}
+        settingsOpen={settingsState.open}
         onClickSync={() => void handleManualSyncNow()}
         onOpenSyncSettings={() => openSettings("sync")}
         onToggleSidebar={handleToggleSidebar}

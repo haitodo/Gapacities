@@ -2,6 +2,7 @@ pub mod ast;
 pub mod backup;
 pub mod blob_store;
 pub mod capacities_import;
+pub mod cf_analytics;
 pub mod db;
 pub mod diagnostics;
 pub mod error;

@@ -109,6 +109,9 @@ data class StudioUiState(
     val pendingJoinPskB64: String? = null,
     val pendingJoinEndpoint: String? = null,
     val vaultHealth: VaultHealthUi? = null,
+    val cfMonitorConfig: CloudflareMonitorConfigUi? = null,
+    val cfUsageReport: CloudflareUsageReportUi? = null,
+    val isRefreshingCfUsage: Boolean = false,
     val isBusy: Boolean = false,
     val bannerMessage: String? = null,
 )
@@ -589,6 +592,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val sync = runCatching {
             GapacitiesParsers.parseSyncStatus(GapacitiesNative.rpcObject("getSyncStatus"))
         }.getOrNull()
+        val cfCfg = runCatching {
+            GapacitiesParsers.parseCloudflareMonitorConfig(
+                GapacitiesNative.rpcObject("getCloudflareMonitorConfig")
+            )
+        }.getOrNull()
+        val cfRep = runCatching {
+            GapacitiesParsers.parseCloudflareUsageReport(
+                GapacitiesNative.rpcObject("getCachedCloudflareUsageReport")
+            )
+        }.getOrNull()
 
         val refreshed = _uiState.updateAndGet {
             val listFilter = it.objectListFilter?.takeIf { filter ->
@@ -609,6 +622,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 tasks = if (!onlyOpen && it.currentTab == MobileTab.Tasks) tasks else null,
                 taskLoadFailed = false,
                 syncStatus = sync ?: it.syncStatus,
+                cfMonitorConfig = cfCfg ?: it.cfMonitorConfig,
+                cfUsageReport = cfRep ?: it.cfUsageReport,
                 pendingJoinSasCode = when {
                     sync?.initialized == true -> null
                     !sync?.pendingJoinSas.isNullOrBlank() -> sync?.pendingJoinSas
@@ -2110,8 +2125,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     if (displayedSyncUpdate !== update && (update.status != null || update.report != null)) {
                         // Pairing or a vault transition may have changed status since this cycle finished.
                         val current = GapacitiesParsers.parseSyncStatus(GapacitiesNative.rpcObject("getSyncStatus"))
+                        val cfRep = runCatching {
+                            GapacitiesParsers.parseCloudflareUsageReport(
+                                GapacitiesNative.rpcObject("getCachedCloudflareUsageReport")
+                            )
+                        }.getOrNull()
                         _uiState.update {
-                            it.copy(syncStatus = current, lastSyncReport = update.report ?: it.lastSyncReport)
+                            it.copy(
+                                syncStatus = current,
+                                lastSyncReport = update.report ?: it.lastSyncReport,
+                                cfUsageReport = cfRep ?: it.cfUsageReport,
+                            )
                         }
                         displayedSyncUpdate = update
                     }
@@ -2597,6 +2621,109 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(bannerMessage = "Shamir災害復旧エラー: ${t.message}") }
             } finally {
                 _uiState.update { it.copy(isBusy = false) }
+            }
+        }
+    }
+
+    // =========================================================================
+    // 7. Cloudflare R2 & Workers Free Tier Monitor
+    // =========================================================================
+
+    fun refreshCloudflareUsage(force: Boolean) {
+        viewModelScope.launch {
+            if (_uiState.value.isRefreshingCfUsage) return@launch
+            if (_uiState.value.security?.isLocked != false) return@launch
+            _uiState.update { it.copy(isRefreshingCfUsage = true) }
+            try {
+                // `getCloudflareUsageReport` runs via `dispatch_nonblocking_android_rpc` without holding `ANDROID_RUNTIME` across HTTPS!
+                val report = withContext(Dispatchers.IO) {
+                    GapacitiesParsers.parseCloudflareUsageReport(
+                        GapacitiesNative.rpcObject(
+                            "getCloudflareUsageReport",
+                            JSONObject().put("force", force),
+                        )
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        cfUsageReport = report,
+                        bannerMessage = if (force && report.source == "graphql") {
+                            "Cloudflare 無料枠の使用状況を更新しました。"
+                        } else {
+                            it.bannerMessage
+                        },
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (force) {
+                    _uiState.update { it.copy(bannerMessage = "無料枠の取得エラー: ${error.message}") }
+                }
+            } finally {
+                _uiState.update { it.copy(isRefreshingCfUsage = false) }
+            }
+        }
+    }
+
+    fun saveCloudflareMonitorConfig(
+        accountId: String,
+        apiToken: String?,
+        hardBrakeEnabled: Boolean,
+        hardBrakePct: Int,
+        billableEnabled: Boolean,
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isRefreshingCfUsage = true) }
+            try {
+                val savedCfg = withContext(Dispatchers.IO) {
+                    app.runtimeMutex.withLock {
+                        val params = JSONObject()
+                            .put("accountId", accountId.trim())
+                            .put("hardBrakeEnabled", hardBrakeEnabled)
+                            .put("hardBrakePct", hardBrakePct)
+                            .put("billableEnabled", billableEnabled)
+                        if (!apiToken.isNullOrBlank()) {
+                            params.put("apiToken", apiToken.trim())
+                        }
+                        GapacitiesParsers.parseCloudflareMonitorConfig(
+                            GapacitiesNative.rpcObject("saveCloudflareMonitorConfig", params)
+                        )
+                    }
+                }
+                val report = withContext(Dispatchers.IO) {
+                    if (savedCfg.accountId.isNotBlank() && savedCfg.hasApiToken) {
+                        GapacitiesParsers.parseCloudflareUsageReport(
+                            GapacitiesNative.rpcObject(
+                                "getCloudflareUsageReport",
+                                JSONObject().put("force", true),
+                            )
+                        )
+                    } else {
+                        app.runtimeMutex.withLock {
+                            GapacitiesParsers.parseCloudflareUsageReport(
+                                GapacitiesNative.rpcObject("getCachedCloudflareUsageReport")
+                            )
+                        }
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        cfMonitorConfig = savedCfg,
+                        cfUsageReport = report,
+                        bannerMessage = if (apiToken == "__CLEAR__") {
+                            "保存済みの Analytics API トークンを削除しました。"
+                        } else {
+                            "Cloudflare 無料枠モニター設定を保存しました。"
+                        },
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _uiState.update { it.copy(bannerMessage = "無料枠設定エラー: ${error.message}") }
+            } finally {
+                _uiState.update { it.copy(isRefreshingCfUsage = false) }
             }
         }
     }

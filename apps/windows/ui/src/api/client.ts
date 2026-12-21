@@ -9,6 +9,8 @@ import type {
   CalendarDayDetail,
   CalendarDaySummary,
   CapacitiesImportOptions,
+  CloudflareMonitorConfig,
+  CloudflareUsageReport,
   Collection,
   DeleteSpaceResult,
   ExpandTemplateBlocksResult,
@@ -30,6 +32,7 @@ import type {
   PairingJoinRequest,
   PendingJoinCandidate,
   PropertyDefinition,
+  SaveCloudflareMonitorConfigInput,
   SavedQuery,
   SearchHit,
   SecurityStatus,
@@ -559,4 +562,14 @@ export const api = {
       workerEndpoint,
     }),
   runSyncNow: () => invoke<SyncCycleReport>("run_sync_now"),
+
+  // Cloudflare R2 & Workers Free Tier Monitor
+  getCloudflareMonitorConfig: () =>
+    invoke<CloudflareMonitorConfig>("get_cloudflare_monitor_config"),
+  saveCloudflareMonitorConfig: (input: SaveCloudflareMonitorConfigInput) =>
+    invoke<CloudflareMonitorConfig>("save_cloudflare_monitor_config", { input }),
+  getCachedCloudflareUsageReport: () =>
+    invoke<CloudflareUsageReport>("get_cached_cloudflare_usage_report"),
+  getCloudflareUsageReport: (force = false) =>
+    invoke<CloudflareUsageReport>("get_cloudflare_usage_report", { force }),
 };

@@ -1,7 +1,7 @@
 pub use gapacities_core::{
-    ast, backup, blob_store, capacities_import, db, diagnostics, error, graph, image_sanitizer,
-    models, pq_crypto, runtime, security, sync_engine, sync_primitives, vault_crypto, weblink,
-    win_fs,
+    ast, backup, blob_store, capacities_import, cf_analytics, db, diagnostics, error, graph,
+    image_sanitizer, models, pq_crypto, runtime, security, sync_engine, sync_primitives,
+    vault_crypto, weblink, win_fs,
 };
 
 pub mod browser_clipper;
@@ -405,7 +405,13 @@ pub fn run() {
                                         } else {
                                             let just_unlocked = !was_unlocked;
                                             was_unlocked = true;
-                                            Some((st.worker_endpoint, st.pending_outbox_ops, just_unlocked))
+                                            let quota_paused = st.quota_paused_reason.is_some();
+                                            Some((
+                                                st.worker_endpoint,
+                                                st.pending_outbox_ops,
+                                                just_unlocked,
+                                                quota_paused,
+                                            ))
                                         }
                                     } else {
                                         None
@@ -421,7 +427,7 @@ pub fn run() {
                         break;
                     };
 
-                    let Some((endpoint, pending_ops, just_unlocked)) = probe else {
+                    let Some((endpoint, pending_ops, just_unlocked, quota_paused)) = probe else {
                         continue;
                     };
 
@@ -435,8 +441,9 @@ pub fn run() {
                         continue;
                     }
 
-                    // Debounce local edits by 1 tick (~3s) so rapid typing coalesces cleanly
-                    let should_push = if pending_ops > 0 {
+                    // Debounce local edits by 1 tick (~3s) so rapid typing coalesces cleanly;
+                    // suppress automatic push triggers while the R2 90% hard brake is active.
+                    let should_push = if pending_ops > 0 && !quota_paused {
                         if saw_pending_prev_tick || just_unlocked {
                             saw_pending_prev_tick = false;
                             true
@@ -494,6 +501,7 @@ pub fn run() {
                                     "pendingOps": rem_pending,
                                     "pulledCommits": rep.pulled_commits,
                                     "conflictBackupsCreated": rep.conflict_backups_created,
+                                    "quotaPausedReason": rep.quota_paused_reason,
                                 }),
                             );
                         }
@@ -657,6 +665,10 @@ pub fn run() {
             commands::revoke_sync_member,
             commands::recover_sync_from_shamir,
             commands::run_sync_now,
+            commands::get_cloudflare_monitor_config,
+            commands::save_cloudflare_monitor_config,
+            commands::get_cached_cloudflare_usage_report,
+            commands::get_cloudflare_usage_report,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gapacities");

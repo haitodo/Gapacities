@@ -18,6 +18,7 @@ import {
 import type { WorkspaceTab } from "../types/models";
 import { useI18n } from "../i18n";
 import { StudioIcon } from "./Icon";
+import { QuotaIndicator } from "./QuotaIndicator";
 
 export interface TitleBarSyncIndicator {
   initialized: boolean;
@@ -35,6 +36,7 @@ interface TitleBarProps {
   canGoBack: boolean;
   canGoForward: boolean;
   syncIndicator?: TitleBarSyncIndicator;
+  settingsOpen?: boolean;
   onClickSync?: () => void;
   onOpenSyncSettings?: () => void;
   onToggleSidebar: () => void;
@@ -105,6 +107,7 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
   canGoBack,
   canGoForward,
   syncIndicator,
+  settingsOpen = false,
   onClickSync,
   onOpenSyncSettings,
   onToggleSidebar,
@@ -247,7 +250,14 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
         )}
         {!focusMode && syncIndicator && (
           syncIndicator.initialized ? (
-            <button
+            <>
+              <QuotaIndicator
+                revision={syncIndicator.headSeq * 1000 + syncIndicator.pendingOps}
+                syncing={syncIndicator.phase === "syncing"}
+                settingsOpen={settingsOpen}
+                onOpenSettings={onOpenSyncSettings}
+              />
+              <button
               type="button"
               className={`sync-pill ${syncIndicator.phase === "quarantined" ? "quarantined" : ""}`}
               onClick={() => {
@@ -288,14 +298,15 @@ export const TitleBar: React.FC<TitleBarProps> = React.memo(({
                   }}
                 />
               )}
-              <span>
-                {syncIndicator.phase === "quarantined"
-                  ? "!"
-                  : syncIndicator.pendingOps > 0
-                    ? `+${syncIndicator.pendingOps}`
-                    : `#${syncIndicator.headSeq}`}
-              </span>
-            </button>
+                <span>
+                  {syncIndicator.phase === "quarantined"
+                    ? "!"
+                    : syncIndicator.pendingOps > 0
+                      ? `+${syncIndicator.pendingOps}`
+                      : `#${syncIndicator.headSeq}`}
+                </span>
+              </button>
+            </>
           ) : (
             <button
               type="button"

@@ -658,6 +658,15 @@ fn shared_http() -> AppResult<&'static SharedHttpRuntime> {
         .map_err(|msg| AppError::Network(msg.clone()))
 }
 
+pub(crate) fn execute_external_http<T, F, Fut>(f: F) -> AppResult<T>
+where
+    F: FnOnce(reqwest::Client) -> Fut,
+    Fut: std::future::Future<Output = AppResult<T>>,
+{
+    let pool = shared_http()?;
+    pool.rt.block_on(f(pool.client.clone()))
+}
+
 fn validate_worker_base_url(endpoint_url: &str) -> AppResult<String> {
     let trimmed = endpoint_url.trim().trim_end_matches('/').to_string();
     let parsed = url::Url::parse(&trimmed)
@@ -688,6 +697,7 @@ pub fn ping_worker_endpoint(endpoint_url: &str) -> AppResult<WorkerPingStatus> {
             .send()
             .await
             .map_err(|e| AppError::Network(format!("Worker への接続に失敗しました: {e}")))?;
+        crate::cf_analytics::record_transport_usage(0, 0, 1);
         let latency_ms = t0.elapsed().as_millis() as u64;
         if !resp.status().is_success() {
             return Err(AppError::Network(format!(
@@ -823,6 +833,7 @@ impl SyncTransport for WorkerHttpTransport {
                 let resp = self
                     .send_signed_with_retry(s, reqwest::Method::POST, &init_path, b"", &[])
                     .await?;
+                crate::cf_analytics::record_transport_usage(1, 2, 1);
                 if resp.status().as_u16() == 409 {
                     return Ok(());
                 }
@@ -852,6 +863,7 @@ impl SyncTransport for WorkerHttpTransport {
                     let presp = self
                         .send_signed_with_retry(s, reqwest::Method::PUT, &part_path, chunk, &[])
                         .await?;
+                    crate::cf_analytics::record_transport_usage(1, 1, 1);
                     if !presp.status().is_success() {
                         return Err(AppError::Network(format!(
                             "Multipart part HTTP {}",
@@ -886,6 +898,7 @@ impl SyncTransport for WorkerHttpTransport {
                         &[("Content-Type", "application/json")],
                     )
                     .await?;
+                crate::cf_analytics::record_transport_usage(1, 2, 1);
                 if !cresp.status().is_success() && cresp.status().as_u16() != 409 {
                     return Err(AppError::Network(format!(
                         "Multipart complete HTTP {}",
@@ -907,6 +920,7 @@ impl SyncTransport for WorkerHttpTransport {
                     &[("If-None-Match", "*")],
                 )
                 .await?;
+            crate::cf_analytics::record_transport_usage(1, 1, 1);
             if resp.status().is_success() || resp.status().as_u16() == 409 {
                 Ok(())
             } else {
@@ -942,6 +956,7 @@ impl SyncTransport for WorkerHttpTransport {
             let resp = self
                 .send_signed_with_retry(s, reqwest::Method::POST, &init_path, b"", &[])
                 .await?;
+            crate::cf_analytics::record_transport_usage(1, 2, 1);
             if resp.status().as_u16() == 409 {
                 return Ok(());
             }
@@ -984,6 +999,7 @@ impl SyncTransport for WorkerHttpTransport {
                 let presp = self
                     .send_signed_with_retry(s, reqwest::Method::PUT, &part_path, chunk, &[])
                     .await?;
+                crate::cf_analytics::record_transport_usage(1, 1, 1);
                 if !presp.status().is_success() {
                     return Err(AppError::Network(format!(
                         "Multipart part HTTP {}",
@@ -1019,6 +1035,7 @@ impl SyncTransport for WorkerHttpTransport {
                     &[("Content-Type", "application/json")],
                 )
                 .await?;
+            crate::cf_analytics::record_transport_usage(1, 2, 1);
             if !cresp.status().is_success() && cresp.status().as_u16() != 409 {
                 return Err(AppError::Network(format!(
                     "Multipart complete HTTP {}",
@@ -1047,6 +1064,7 @@ impl SyncTransport for WorkerHttpTransport {
             let resp = self
                 .send_signed_with_retry(s, reqwest::Method::GET, &path, b"", &extra)
                 .await?;
+            crate::cf_analytics::record_transport_usage(0, if range.is_some() { 3 } else { 2 }, 1);
             if resp.status().as_u16() == 404 {
                 return Ok(None);
             }
@@ -1080,6 +1098,7 @@ impl SyncTransport for WorkerHttpTransport {
                     &[("Accept-Encoding", "identity")],
                 )
                 .await?;
+            crate::cf_analytics::record_transport_usage(0, 1, 1);
             if resp.status().as_u16() == 404 {
                 return Ok(None);
             }
@@ -1157,6 +1176,7 @@ impl SyncTransport for WorkerHttpTransport {
                     ],
                 )
                 .await?;
+            crate::cf_analytics::record_transport_usage(1, 1, 1);
             if resp.status().as_u16() == 412 {
                 let cur_etag = extract_head_etag(resp.headers());
                 let cur_bytes = resp
@@ -1272,6 +1292,11 @@ impl SyncTransport for WorkerHttpTransport {
                 }
             }
 
+            crate::cf_analytics::record_transport_usage(
+                0,
+                1 + (commits_raw.len() as u64) + (packs_raw.len() as u64),
+                1,
+            );
             Ok(Some(DeltaBundlePayload {
                 up_to_date,
                 truncated: false,
@@ -1306,6 +1331,7 @@ impl SyncTransport for WorkerHttpTransport {
                     &[("Content-Type", "application/json")],
                 )
                 .await?;
+            crate::cf_analytics::record_transport_usage(1, 1, 1);
             Ok(resp.status().is_success())
         })
     }
@@ -1333,6 +1359,7 @@ impl SyncTransport for WorkerHttpTransport {
                     &[("Content-Type", "application/json")],
                 )
                 .await?;
+            crate::cf_analytics::record_transport_usage(1, 2, 1);
             let status = resp.status();
             if status.is_success() || status.as_u16() == 409 {
                 Ok(true)
@@ -1371,6 +1398,7 @@ impl SyncTransport for WorkerHttpTransport {
             let resp = self
                 .send_signed_with_retry(s, reqwest::Method::GET, &path, b"", &[])
                 .await?;
+            crate::cf_analytics::record_transport_usage(0, 2, 1);
             if resp.status().as_u16() == 404 {
                 return Ok(None);
             }
@@ -1560,6 +1588,8 @@ pub struct SyncStatusSummary {
     pub has_pending_join: bool,
     #[serde(default)]
     pub pending_join_sas: Option<String>,
+    #[serde(default)]
+    pub quota_paused_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1573,6 +1603,8 @@ pub struct SyncCycleReport {
     pub rescued_objects: usize,
     pub conflict_backups_created: usize,
     pub head_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_paused_reason: Option<String>,
 }
 
 impl SyncCycleReport {
@@ -1584,6 +1616,9 @@ impl SyncCycleReport {
         self.rescued_objects += pulled.rescued_objects;
         self.conflict_backups_created += pulled.conflict_backups_created;
         self.head_seq = self.head_seq.max(pulled.head_seq);
+        if self.quota_paused_reason.is_none() {
+            self.quota_paused_reason = pulled.quota_paused_reason;
+        }
     }
 }
 
@@ -4204,6 +4239,9 @@ pub fn sync_now(
     report.include_pull(extra_pulled);
     report.pushed_commit_seq = pushed_seq;
     report.head_seq = report.head_seq.max(pushed_seq.unwrap_or(0));
+    if let Ok(db) = rt.db() {
+        let _ = crate::cf_analytics::flush_ledger_after_sync(&db.conn);
+    }
 
     Ok(report)
 }
@@ -5702,6 +5740,41 @@ fn push_pending_outbox(
                 return Ok((last_pushed_seq, cumulative_pull));
             }
 
+            // Enforce 90% R2 Free Tier Upload Hard Brake before pushing new blobs/packs
+            {
+                let mut est_blob_bytes = 0u64;
+                let mut est_class_a = 3u64; // pack(s) + commit + head CAS
+                let mut seen_pending_blobs = HashSet::new();
+                for (_, _, _, _, _, _, _, _, deps_json) in &pending_rows {
+                    let deps: Vec<String> = serde_json::from_str(deps_json).unwrap_or_default();
+                    for bid in deps {
+                        if !uploaded_blobs.contains(&bid) && seen_pending_blobs.insert(bid.clone())
+                            && let Ok(gpath) = blob_store::gblob_path(&vault_dir, &bid)
+                            && let Ok(meta) = fs::metadata(&gpath)
+                        {
+                            let len = meta.len();
+                            est_blob_bytes = est_blob_bytes.saturating_add(len);
+                            let parts = len.div_ceil(MULTIPART_PART_BYTES as u64).max(1);
+                            est_class_a = est_class_a
+                                .saturating_add(parts + if len > MULTIPART_PART_BYTES as u64 { 2 } else { 0 });
+                        }
+                    }
+                }
+                let est_pack_bytes = ((pending_rows.len() as u64).saturating_mul(512)).max(4096) + 2048;
+                let db = rt.db()?;
+                if let Some(brake_reason) = crate::cf_analytics::evaluate_upload_hard_brake(
+                    &db.conn,
+                    est_blob_bytes.saturating_add(est_pack_bytes),
+                    est_class_a,
+                )? {
+                    let _ = crate::cf_analytics::set_last_hard_brake_reason(&db.conn, Some(&brake_reason));
+                    cumulative_pull.quota_paused_reason = Some(brake_reason);
+                    return Ok((last_pushed_seq, cumulative_pull));
+                } else {
+                    let _ = crate::cf_analytics::set_last_hard_brake_reason(&db.conn, None);
+                }
+            }
+
             let signer = WorkerAuthSigner {
                 sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
                 device_id: local_keys.device_id.clone(),
@@ -5897,9 +5970,13 @@ fn push_pending_outbox(
             };
             sign_head_record(&mut new_head, &local_keys.sign_kp)?;
 
+            let raw_commit_bytes = serde_json::to_vec(&commit)?;
+            let raw_head_bytes = serde_json::to_vec(&new_head)?;
+            let pushed_pack_lens: Vec<u64> = commit.packs.iter().map(|p| p.byte_len).collect();
+
             match transport.put_immutable(
                 &commit_r2_key(&commit_hash_hex),
-                &serde_json::to_vec(&commit)?,
+                &raw_commit_bytes,
                 Some(&signer),
             ) {
                 Ok(()) => {}
@@ -5912,7 +5989,7 @@ fn push_pending_outbox(
 
             match transport.cas_head(
                 Some(&head_etag),
-                &serde_json::to_vec(&new_head)?,
+                &raw_head_bytes,
                 Some(&signer),
             ) {
                 Ok(CasOutcome::Updated { .. }) => {
@@ -5941,6 +6018,16 @@ fn push_pending_outbox(
                         ],
                     )?;
                     tx.commit()?;
+                    let _ = crate::cf_analytics::record_observed_commit_and_packs(
+                        &db.conn,
+                        next_seq,
+                        raw_commit_bytes.len() as u64,
+                        &pushed_pack_lens,
+                    );
+                    let _ = crate::cf_analytics::record_observed_head_bytes(
+                        &db.conn,
+                        raw_head_bytes.len() as u64,
+                    );
                     last_pushed_seq = Some(next_seq);
                     batch_committed = true;
                     break;
@@ -6592,6 +6679,16 @@ pub fn pull_and_apply_remote(
                     now_iso(),
                 ],
             )?;
+            let commit_est_len = serde_json::to_vec(&commit)
+                .map(|v| v.len() as u64)
+                .unwrap_or(1536);
+            let pack_lens: Vec<u64> = commit.packs.iter().map(|p| p.byte_len).collect();
+            let _ = crate::cf_analytics::record_observed_commit_and_packs(
+                &db.conn,
+                seq,
+                commit_est_len,
+                &pack_lens,
+            );
             Ok(())
         })();
 
@@ -8926,21 +9023,52 @@ pub fn sync_now_shared(
                     if included_op_seqs.is_empty() {
                         None
                     } else {
-                        Some((
-                            vault_dir,
-                            local_keys,
-                            cur_epoch,
-                            rec_epoch,
-                            min_ckpt,
-                            read_verified_head(&db.conn)?,
-                            conf_locked,
-                            norm_kek,
-                            conf_kek_opt,
-                            norm_ops,
-                            conf_ops,
-                            included_op_seqs,
-                            blobs_to_upload,
-                        ))
+                        // Enforce 90% R2 Free Tier Upload Hard Brake before pushing
+                        let mut est_blob_bytes = 0u64;
+                        let mut est_class_a = 3u64;
+                        for bid in &blobs_to_upload {
+                            if let Ok(gpath) = blob_store::gblob_path(&vault_dir, bid)
+                                && let Ok(meta) = fs::metadata(&gpath)
+                            {
+                                let len = meta.len();
+                                est_blob_bytes = est_blob_bytes.saturating_add(len);
+                                let parts = len.div_ceil(MULTIPART_PART_BYTES as u64).max(1);
+                                est_class_a = est_class_a.saturating_add(
+                                    parts + if len > MULTIPART_PART_BYTES as u64 { 2 } else { 0 },
+                                );
+                            }
+                        }
+                        let est_pack_bytes =
+                            ((included_op_seqs.len() as u64).saturating_mul(512)).max(4096) + 2048;
+                        if let Some(brake_reason) = crate::cf_analytics::evaluate_upload_hard_brake(
+                            &db.conn,
+                            est_blob_bytes.saturating_add(est_pack_bytes),
+                            est_class_a,
+                        )? {
+                            let _ = crate::cf_analytics::set_last_hard_brake_reason(
+                                &db.conn,
+                                Some(&brake_reason),
+                            );
+                            report.quota_paused_reason = Some(brake_reason);
+                            None
+                        } else {
+                            let _ = crate::cf_analytics::set_last_hard_brake_reason(&db.conn, None);
+                            Some((
+                                vault_dir,
+                                local_keys,
+                                cur_epoch,
+                                rec_epoch,
+                                min_ckpt,
+                                read_verified_head(&db.conn)?,
+                                conf_locked,
+                                norm_kek,
+                                conf_kek_opt,
+                                norm_ops,
+                                conf_ops,
+                                included_op_seqs,
+                                blobs_to_upload,
+                            ))
+                        }
                     }
                 }
             };
@@ -8961,6 +9089,14 @@ pub fn sync_now_shared(
                 blobs_to_upload,
             )) = prep_opt
             else {
+                if let Ok(mut g) = shared_rt.lock()
+                    && let Some(rt) = g.as_mut()
+                    && !rt.crypto.is_locked()
+                    && let Ok(db) = rt.db()
+                {
+                    let _ = crate::cf_analytics::flush_ledger_after_sync(&db.conn);
+                }
+                let _ = crate::cf_analytics::maybe_piggyback_refresh_shared(shared_rt);
                 return Ok(report);
             };
 
@@ -9113,9 +9249,13 @@ pub fn sync_now_shared(
             };
             sign_head_record(&mut new_head, &local_keys.sign_kp)?;
 
+            let raw_commit_bytes = serde_json::to_vec(&commit)?;
+            let raw_head_bytes = serde_json::to_vec(&new_head)?;
+            let pushed_pack_lens: Vec<u64> = commit.packs.iter().map(|p| p.byte_len).collect();
+
             match transport.put_immutable(
                 &commit_r2_key(&commit_hash_hex),
-                &serde_json::to_vec(&commit)?,
+                &raw_commit_bytes,
                 Some(&signer),
             ) {
                 Ok(()) => {}
@@ -9128,7 +9268,7 @@ pub fn sync_now_shared(
 
             let committed_ok = match transport.cas_head(
                 Some(&head_etag),
-                &serde_json::to_vec(&new_head)?,
+                &raw_head_bytes,
                 Some(&signer),
             ) {
                 Ok(CasOutcome::Updated { .. }) => true,
@@ -9182,6 +9322,17 @@ pub fn sync_now_shared(
                     ],
                 )?;
                 tx.commit()?;
+                let _ = crate::cf_analytics::record_observed_commit_and_packs(
+                    &db.conn,
+                    next_seq,
+                    raw_commit_bytes.len() as u64,
+                    &pushed_pack_lens,
+                );
+                let _ = crate::cf_analytics::record_observed_head_bytes(
+                    &db.conn,
+                    raw_head_bytes.len() as u64,
+                );
+                let _ = crate::cf_analytics::flush_ledger_after_sync(&db.conn);
                 report.pushed_commit_seq = Some(next_seq);
                 report.head_seq = next_seq;
                 batch_committed = true;
@@ -9260,6 +9411,7 @@ pub fn get_sync_status(rt: &mut VaultRuntime) -> AppResult<SyncStatusSummary> {
             has_pending_invite: false,
             has_pending_join,
             pending_join_sas,
+            quota_paused_reason: None,
         });
     };
 
@@ -9281,6 +9433,7 @@ pub fn get_sync_status(rt: &mut VaultRuntime) -> AppResult<SyncStatusSummary> {
             has_pending_invite: false,
             has_pending_join,
             pending_join_sas,
+            quota_paused_reason: None,
         });
     }
 
@@ -9326,6 +9479,8 @@ pub fn get_sync_status(rt: &mut VaultRuntime) -> AppResult<SyncStatusSummary> {
         has_pending_invite = chrono::Utc::now().timestamp() <= st.expires_at_epoch;
     }
 
+    let quota_paused_reason = crate::cf_analytics::get_last_hard_brake_reason(&db.conn)?;
+
     Ok(SyncStatusSummary {
         initialized: true,
         sync_vault_id_hex: Some(vid),
@@ -9342,6 +9497,7 @@ pub fn get_sync_status(rt: &mut VaultRuntime) -> AppResult<SyncStatusSummary> {
         has_pending_invite,
         has_pending_join,
         pending_join_sas,
+        quota_paused_reason,
     })
 }
 

@@ -687,6 +687,7 @@ export interface SyncStatusSummary {
   hasPendingInvite: boolean;
   hasPendingJoin: boolean;
   pendingJoinSas: string | null;
+  quotaPausedReason?: string | null;
 }
 
 export interface SyncCycleReport {
@@ -698,6 +699,7 @@ export interface SyncCycleReport {
   rescuedObjects: number;
   conflictBackupsCreated: number;
   headSeq: number;
+  quotaPausedReason?: string | null;
 }
 
 export interface WorkerPingStatus {
@@ -756,5 +758,149 @@ export interface SyncStateEventPayload {
   pendingOps?: number;
   pulledCommits?: number;
   conflictBackupsCreated?: number;
+  quotaPausedReason?: string | null;
   error?: string;
+}
+
+// ---------- Cloudflare R2 & Workers Free Tier Monitor ----------
+
+export type CfQuotaStatusLevel = "ok" | "notice" | "warning" | "critical" | "unknown";
+
+export interface CloudflareMonitorConfig {
+  accountId: string;
+  hasApiToken: boolean;
+  billableEnabled: boolean;
+  hardBrakeEnabled: boolean;
+  hardBrakePct: number;
+}
+
+export interface SaveCloudflareMonitorConfigInput {
+  accountId: string;
+  apiToken?: string | null;
+  billableEnabled: boolean;
+  hardBrakeEnabled: boolean;
+  hardBrakePct: number;
+}
+
+export interface VaultR2LedgerSummary {
+  syncInitialized: boolean;
+  headSeq: number;
+  headBytes: number;
+  commitCount: number;
+  commitsBytes: number;
+  packCount: number;
+  packsBytes: number;
+  blobCount: number;
+  blobsBytes: number;
+  estimatedTotalR2Bytes: number;
+  pendingUploadBytes: number;
+  thisDeviceMonthClassA: number;
+  thisDeviceMonthClassB: number;
+  thisDeviceTodayWorkerRequests: number;
+  updatedAtMs: number | null;
+}
+
+export interface CloudflareQuotaMetric {
+  id: string;
+  service: "R2" | "Workers" | string;
+  label: string;
+  unit: "bytes" | "ops" | "requests" | string;
+  resetCycle: "daily_utc" | "monthly_utc" | string;
+  used: number;
+  freeLimit: number;
+  usagePct: number;
+  isEstimated: boolean;
+  projectedEndUsed?: number | null;
+  projectedEndPct?: number | null;
+  estimatedHoursToLimit?: number | null;
+  overagePolicy: "payg_guarded" | "hard_stop" | string;
+  estimatedOverageUsd: number;
+  status: CfQuotaStatusLevel | string;
+}
+
+export interface CpuWindow {
+  requests: number;
+  p50Ms: number;
+  p95Ms: number;
+  p99Ms: number;
+  exceeded: number;
+}
+
+export interface CpuProfile {
+  http?: CpuWindow | null;
+}
+
+export interface CfWorkersCpuMetric {
+  scriptName: string | null;
+  cpuP50Ms: number;
+  cpuP95Ms?: number | null;
+  cpuP99Ms: number;
+  profile?: CpuProfile | null;
+  cpuLimitMs: number;
+  errorsToday: number;
+  subrequestsToday: number;
+  status: CfQuotaStatusLevel | string;
+}
+
+export interface CfDailyUsagePoint {
+  date: string;
+  r2StorageBytes: number;
+  r2ClassAOps: number;
+  r2ClassBOps: number;
+}
+
+export interface CfBillableSummary {
+  fetchedAt: number;
+  currentPeriodUsd: number;
+  itemCount: number;
+  periodStart?: string | null;
+  periodEnd?: string | null;
+}
+
+export interface CfQuotaAlert {
+  level: CfQuotaStatusLevel | string;
+  metricId: string;
+  title: string;
+  message: string;
+}
+
+export interface QuotaOverview {
+  level: CfQuotaStatusLevel | string;
+  compact: string;
+  message: string;
+  r2StorageBytes: number | null;
+  r2StorageLimitBytes: number;
+  r2ClassAOps: number | null;
+  r2ClassALimitOps: number;
+  r2ClassBOps: number | null;
+  r2ClassBLimitOps: number;
+  workersRequestsToday: number | null;
+  workersRequestsLimit: number;
+  isEstimatedStorage: boolean;
+  hardBrakeActive: boolean;
+  hardBrakeReason: string | null;
+  measuredAt: number | null;
+  expiresAt: number | null;
+  details: [string, string][];
+}
+
+export interface CloudflareUsageReport {
+  overview: QuotaOverview;
+  source: "graphql" | "local_vault_ledger" | "unconfigured" | string;
+  configured: boolean;
+  accountIdMasked?: string | null;
+  fetchedAt?: number | null;
+  isCached: boolean;
+  overallStatus: CfQuotaStatusLevel | string;
+  nextDailyResetAt: number;
+  nextMonthlyResetAt: number;
+  hardBrakeEnabled: boolean;
+  hardBrakePct: number;
+  metrics: CloudflareQuotaMetric[];
+  workersCpu?: CfWorkersCpuMetric | null;
+  dailyHistory30d: CfDailyUsagePoint[];
+  billable?: CfBillableSummary | null;
+  vaultLedger: VaultR2LedgerSummary;
+  alerts: CfQuotaAlert[];
+  warnings: string[];
 }

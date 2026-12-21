@@ -24,13 +24,16 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.gapacities.mobile.data.CloudflareQuotaMetricUi
 import io.gapacities.mobile.data.MemberPublicUi
 import io.gapacities.mobile.security.SensitiveClipboardHelper
 import io.gapacities.mobile.ui.StudioUiState
 import io.gapacities.mobile.ui.components.HardenedIncognitoEditText
 import io.gapacities.mobile.ui.components.PairingQrScannerDialog
+import io.gapacities.mobile.ui.components.formatCloudflareBytesJa
 import io.gapacities.mobile.ui.theme.StudioThemeMode
 import io.gapacities.mobile.ui.theme.LocalStudioColors
+import java.util.Locale
 
 @Composable
 fun VaultLockScreen(
@@ -147,6 +150,8 @@ fun SecurityAndSyncScreen(
     onCancelPendingJoin: () -> Unit,
     onRevokeMember: (String) -> Unit,
     onRecoverFromShamir: (String, String, String, String, String) -> Unit,
+    onRefreshCloudflareUsage: (Boolean) -> Unit,
+    onSaveCloudflareMonitorConfig: (String, String?, Boolean, Int, Boolean) -> Unit,
 ) {
     val cap = LocalStudioColors.current
     val context = LocalContext.current
@@ -176,6 +181,25 @@ fun SecurityAndSyncScreen(
     var shamirA by remember { mutableStateOf("") }
     var shamirB by remember { mutableStateOf("") }
     var shamirVaultId by remember { mutableStateOf("") }
+
+    val cfCfg = state.cfMonitorConfig
+    val cfRep = state.cfUsageReport
+    var cfAccountId by remember(cfCfg?.accountId) { mutableStateOf(cfCfg?.accountId.orEmpty()) }
+    var cfApiToken by remember { mutableStateOf("") }
+    var cfHardBrakeEnabled by remember(cfCfg?.hardBrakeEnabled) {
+        mutableStateOf(cfCfg?.hardBrakeEnabled ?: true)
+    }
+    val cfHardBrakePct = cfCfg?.hardBrakePct ?: 90
+    val cfBillableEnabled = cfCfg?.billableEnabled ?: false
+    var showCfConfigForm by remember(cfCfg?.hasApiToken) {
+        mutableStateOf(cfCfg?.hasApiToken != true)
+    }
+
+    LaunchedEffect(cfCfg?.accountId, cfCfg?.hasApiToken) {
+        if (cfCfg?.hasApiToken == true && cfCfg.accountId.isNotBlank()) {
+            onRefreshCloudflareUsage(false)
+        }
+    }
 
     val sasToShow = state.pendingJoinSasCode ?: sync?.pendingJoinSas
 
@@ -322,6 +346,24 @@ fun SecurityAndSyncScreen(
                             fontSize = 12.sp,
                             color = cap.dangerRed,
                             fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+
+                if (sync?.quotaPausedReason != null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(cap.confidentialAmberSoft)
+                            .border(1.dp, cap.confidentialAmber, RoundedCornerShape(10.dp))
+                            .padding(10.dp),
+                    ) {
+                        Text(
+                            text = "⏸️ ${sync.quotaPausedReason}",
+                            fontSize = 12.sp,
+                            color = cap.confidentialAmber,
+                            fontWeight = FontWeight.SemiBold,
                         )
                     }
                 }
@@ -715,6 +757,196 @@ fun SecurityAndSyncScreen(
             }
         }
 
+        // 4b. Cloudflare R2 & Workers Free Tier Monitor Card
+        item {
+            SectionCard(title = "📊 Cloudflare 無料枠モニター & 課金防止ガード") {
+                val overallTone = when (cfRep?.overallStatus) {
+                    "critical" -> cap.dangerRed
+                    "warning", "notice" -> cap.confidentialAmber
+                    "ok" -> cap.successGreen
+                    else -> cap.textMuted
+                }
+                val overallLabel = when (cfRep?.overallStatus) {
+                    "critical" -> "緊急 (95%超)"
+                    "warning" -> "警告 (85%超)"
+                    "notice" -> "注意 (70%超)"
+                    "ok" -> "正常 (無料枠内)"
+                    else -> "推定台帳 / 未設定"
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = overallLabel,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = overallTone,
+                    )
+                    if (cfCfg?.hasApiToken == true && cfCfg.accountId.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = { onRefreshCloudflareUsage(true) },
+                            enabled = !state.isRefreshingCfUsage,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = if (state.isRefreshingCfUsage) "更新中..." else "今すぐ更新",
+                                fontSize = 11.5.sp,
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = cfRep?.overview?.message
+                        ?: "同期済みの添付・履歴台帳から R2 容量を自動推定します。正確な操作回数は Analytics トークン設定で確認できます。",
+                    fontSize = 11.5.sp,
+                    color = cap.textSecondary,
+                )
+
+                cfRep?.metrics?.forEach { metric ->
+                    MobileQuotaMetricBar(metric)
+                }
+
+                cfRep?.cpuSummaryText?.let { cpuText ->
+                    KeyValueRow("Workers CPU (24h)", cpuText)
+                }
+                cfRep?.billableUsd?.let { usd ->
+                    KeyValueRow(
+                        "当月累積請求額",
+                        String.format(Locale.US, "$%.3f USD", usd),
+                        accent = if (usd > 0.0) cap.confidentialAmber else cap.successGreen,
+                    )
+                }
+                if ((cfRep?.estimatedVaultR2Bytes ?: 0L) > 0L) {
+                    KeyValueRow(
+                        "Vault R2 内訳",
+                        "添付 ${formatCloudflareBytesJa(cfRep?.vaultBlobsBytes ?: 0L)} (${cfRep?.vaultBlobCount ?: 0L}件) · ${cfRep?.vaultCommitCount ?: 0L} commits",
+                    )
+                }
+                cfRep?.warnings?.forEach { w ->
+                    Text("※ $w", fontSize = 11.sp, color = cap.textMuted)
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .toggleable(
+                            value = cfHardBrakeEnabled,
+                            role = Role.Switch,
+                            onValueChange = { enabled ->
+                                cfHardBrakeEnabled = enabled
+                                onSaveCloudflareMonitorConfig(
+                                    cfAccountId,
+                                    null,
+                                    enabled,
+                                    cfHardBrakePct,
+                                    cfBillableEnabled,
+                                )
+                            },
+                        ),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "R2 無料枠 ${cfHardBrakePct}% 自動アップロード保護",
+                            color = cap.textPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "容量 9.0 GB または月間 Class A 90万回に達する前にアップロードを自動保留します。",
+                            color = cap.textSecondary,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Switch(checked = cfHardBrakeEnabled, onCheckedChange = null)
+                }
+
+                TextButton(
+                    onClick = { showCfConfigForm = !showCfConfigForm },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = if (showCfConfigForm) {
+                            "▲ Cloudflare Analytics API 設定を閉じる"
+                        } else if (cfCfg?.hasApiToken == true) {
+                            "▼ Cloudflare Analytics API 設定 (VMK 暗号化保存済)"
+                        } else {
+                            "▼ Cloudflare Analytics API 設定 (任意・全端末の操作回数を確認)"
+                        },
+                        fontSize = 11.5.sp,
+                        color = if (cfCfg?.hasApiToken == true) cap.successGreen else cap.textMuted,
+                    )
+                }
+
+                if (showCfConfigForm) {
+                    Text(
+                        text = "Account Analytics: Read 権限のみの読み取り専用トークンを登録すると、R2 / Workers の無料枠を消費せずに全端末合算の使用量を確認できます（トークンはこの端末外へ送信されません）。",
+                        fontSize = 11.sp,
+                        color = cap.textSecondary,
+                    )
+                    HardenedFieldBox(
+                        value = cfAccountId,
+                        onValueChange = { cfAccountId = it },
+                        hint = "Cloudflare Account ID (32文字 16進数)",
+                    )
+                    HardenedFieldBox(
+                        value = cfApiToken,
+                        onValueChange = { cfApiToken = it },
+                        hint = if (cfCfg?.hasApiToken == true) {
+                            "Analytics Read Token (保存済・変更時のみ入力)"
+                        } else {
+                            "Analytics Read API Token"
+                        },
+                        isPassword = true,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                val tok = cfApiToken.ifBlank { null }
+                                cfApiToken = ""
+                                onSaveCloudflareMonitorConfig(
+                                    cfAccountId,
+                                    tok,
+                                    cfHardBrakeEnabled,
+                                    cfHardBrakePct,
+                                    cfBillableEnabled,
+                                )
+                            },
+                            enabled = !state.isRefreshingCfUsage,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("保存して更新", fontSize = 12.sp)
+                        }
+                        if (cfCfg?.hasApiToken == true) {
+                            OutlinedButton(
+                                onClick = {
+                                    cfApiToken = ""
+                                    onSaveCloudflareMonitorConfig(
+                                        cfAccountId,
+                                        "__CLEAR__",
+                                        cfHardBrakeEnabled,
+                                        cfHardBrakePct,
+                                        cfBillableEnabled,
+                                    )
+                                },
+                                enabled = !state.isRefreshingCfUsage,
+                            ) {
+                                Text("トークン削除", fontSize = 12.sp, color = cap.dangerRed)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 5. True Hardware 2FA (`StrongBox × Argon2id`) Upgrade Card
         item {
             SectionCard(title = "🔐 真のハードウェア2要素保護 (StrongBox × Argon2id)") {
@@ -928,6 +1160,66 @@ private fun KeyValueRow(
             fontWeight = FontWeight.SemiBold,
             color = accent ?: cap.textPrimary,
         )
+    }
+}
+
+@Composable
+private fun MobileQuotaMetricBar(metric: CloudflareQuotaMetricUi) {
+    val cap = LocalStudioColors.current
+    val barColor = when (metric.status) {
+        "critical" -> cap.dangerRed
+        "warning", "notice" -> cap.confidentialAmber
+        else -> cap.accentPrimary
+    }
+    val usedLabel = if (metric.unit == "bytes") {
+        "${formatCloudflareBytesJa(metric.used)} / ${formatCloudflareBytesJa(metric.freeLimit)}"
+    } else {
+        String.format(Locale.JAPAN, "%,d / %,d", metric.used, metric.freeLimit)
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(cap.bgElevated)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = metric.label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = cap.textPrimary,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = String.format(Locale.US, "%s (%.1f%%)", usedLabel, metric.usagePct),
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                color = if (metric.status == "ok") cap.textSecondary else barColor,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(cap.bgSurface),
+        ) {
+            val ratio = (metric.usagePct.toFloat() / 100f).coerceIn(0f, 1f)
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(ratio)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(barColor),
+            )
+        }
     }
 }
 

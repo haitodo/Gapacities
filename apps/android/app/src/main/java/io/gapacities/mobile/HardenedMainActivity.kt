@@ -338,6 +338,7 @@ private fun StudioDestination(
                     onRequestBiometricStepUp = onLaunchBiometricStepUp,
                     onLockConfidential = viewModel::lockConfidentialSessionNow,
                     onRunQuickSync = viewModel::runSyncNow,
+                    onRefreshCloudflareUsage = { viewModel.refreshCloudflareUsage(false) },
                     onToggleTheme = viewModel::toggleTheme,
                 )
             }
@@ -413,6 +414,8 @@ private fun StudioDestination(
             onCancelPendingJoin = viewModel::cancelPendingJoin,
             onRevokeMember = viewModel::revokeDeviceMember,
             onRecoverFromShamir = viewModel::recoverVaultFromShamirShares,
+            onRefreshCloudflareUsage = viewModel::refreshCloudflareUsage,
+            onSaveCloudflareMonitorConfig = viewModel::saveCloudflareMonitorConfig,
         )
     }
 }

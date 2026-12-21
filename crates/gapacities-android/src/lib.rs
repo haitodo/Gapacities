@@ -592,6 +592,17 @@ fn dispatch_nonblocking_android_rpc(method: &str, params: &Value) -> Option<AppR
             let list: Vec<String> = shares.into_iter().map(|z| (*z).clone()).collect();
             Ok(json!({ "shares": list }))
         })()),
+        "getCloudflareUsageReport" => Some((|| {
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let rep = gapacities_core::cf_analytics::refresh_cloudflare_usage_report_shared(
+                &ANDROID_RUNTIME,
+                force,
+            )?;
+            Ok(serde_json::to_value(rep)?)
+        })()),
         _ => None,
     }
 }
@@ -1140,6 +1151,20 @@ pub fn dispatch_rpc_on_runtime(
             Ok(json!({ "ready": true, "blobId": blob_id }))
         }
 
+        // ---------- Cloudflare R2 & Workers Free Tier Monitor ----------
+        "getCloudflareMonitorConfig" => Ok(serde_json::to_value(
+            gapacities_core::cf_analytics::get_cloudflare_monitor_config(rt)?,
+        )?),
+        "saveCloudflareMonitorConfig" => {
+            let inp: gapacities_core::cf_analytics::SaveCloudflareMonitorConfigInput =
+                serde_json::from_value(params)?;
+            let saved = gapacities_core::cf_analytics::save_cloudflare_monitor_config(rt, inp)?;
+            Ok(serde_json::to_value(saved)?)
+        }
+        "getCachedCloudflareUsageReport" | "getCloudflareUsageReport" => Ok(serde_json::to_value(
+            gapacities_core::cf_analytics::get_cached_cloudflare_usage_report(rt)?,
+        )?),
+
         // ---------- Health & Snapshots ----------
         "getVaultHealth" => {
             let vmk = rt.crypto.vmk().cloned();
@@ -1339,5 +1364,35 @@ mod tests {
         assert!(!st2.initialized);
         assert!(!st2.has_pending_join);
         assert!(st2.pending_join_sas.is_none());
+
+        // Cloudflare Free Tier Monitor RPCs work over Android JNI dispatcher & expose synced Vault R2 ledger!
+        let cf_cfg =
+            dispatch_rpc_on_runtime(&mut rt_and, "getCloudflareMonitorConfig", json!({})).unwrap();
+        assert_eq!(cf_cfg["hasApiToken"], false);
+        assert_eq!(cf_cfg["hardBrakeEnabled"], true);
+        assert_eq!(cf_cfg["hardBrakePct"], 90);
+
+        let saved_cf = dispatch_rpc_on_runtime(
+            &mut rt_and,
+            "saveCloudflareMonitorConfig",
+            json!({
+                "accountId": "0123456789abcdef0123456789abcdef",
+                "apiToken": "cf_android_readonly_test_token",
+                "billableEnabled": false,
+                "hardBrakeEnabled": true,
+                "hardBrakePct": 90
+            }),
+        )
+        .unwrap();
+        assert_eq!(saved_cf["hasApiToken"], true);
+
+        let cached_rep = dispatch_rpc_on_runtime(
+            &mut rt_and,
+            "getCachedCloudflareUsageReport",
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(cached_rep["vaultLedger"]["syncInitialized"], true);
+        assert!(cached_rep["vaultLedger"]["estimatedTotalR2Bytes"].as_u64().unwrap() > 0);
     }
 }

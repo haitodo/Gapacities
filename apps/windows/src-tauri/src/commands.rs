@@ -3343,6 +3343,7 @@ pub async fn run_sync_now(
                         "pendingOps": pending_after,
                         "pulledCommits": rep.pulled_commits,
                         "conflictBackupsCreated": rep.conflict_backups_created,
+                        "quotaPausedReason": rep.quota_paused_reason,
                     }),
                 );
                 Ok(rep)
@@ -3361,4 +3362,57 @@ pub async fn run_sync_now(
     })
     .await
     .map_err(|e| AppError::Io(format!("Sync task join error: {e}")))?
+}
+
+// ============================================================================
+// Cloudflare R2 & Workers Free Tier Monitor (Zero-Cost GraphQL + Local Vault Ledger)
+// ============================================================================
+
+#[tauri::command]
+pub async fn get_cloudflare_monitor_config(
+    state: State<'_, AppState>,
+) -> AppResult<crate::cf_analytics::CloudflareMonitorConfig> {
+    run_blocking(&state, |rt| {
+        rt.crypto.touch();
+        crate::cf_analytics::get_cloudflare_monitor_config(rt)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_cloudflare_monitor_config(
+    state: State<'_, AppState>,
+    input: crate::cf_analytics::SaveCloudflareMonitorConfigInput,
+) -> AppResult<crate::cf_analytics::CloudflareMonitorConfig> {
+    run_blocking(&state, move |rt| {
+        rt.crypto.touch();
+        crate::cf_analytics::save_cloudflare_monitor_config(rt, input)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_cached_cloudflare_usage_report(
+    state: State<'_, AppState>,
+) -> AppResult<crate::cf_analytics::CloudflareUsageReport> {
+    run_blocking(&state, |rt| {
+        rt.crypto.touch();
+        crate::cf_analytics::get_cached_cloudflare_usage_report(rt)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_cloudflare_usage_report(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> AppResult<crate::cf_analytics::CloudflareUsageReport> {
+    wait_for_runtime_init(&state.init_gate)?;
+    let shared = Arc::clone(&state.inner);
+    let force_flag = force.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::cf_analytics::refresh_cloudflare_usage_report_shared(&shared, force_flag)
+    })
+    .await
+    .map_err(|e| AppError::Io(format!("Cloudflare analytics task join error: {e}")))?
 }
