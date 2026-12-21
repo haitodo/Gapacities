@@ -3739,6 +3739,52 @@ impl Drop for TempVaultGuard {
 }
 
 #[test]
+fn batch_import_preserves_new_and_existing_tags_in_json_and_markdown() {
+    let vault = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let mut rt = VaultRuntime::open(vault.path()).unwrap();
+    let db = rt.db_mut().unwrap();
+    let space = db
+        .create_space(CreateSpaceInput {
+            name: "Import".into(),
+            icon: "sparkles".into(),
+            color: "#6366F1".into(),
+            description: String::new(),
+        })
+        .unwrap();
+    let manifest = source.path().join("space_export.json");
+    std::fs::write(
+        &manifest,
+        json!({
+            "objects": [
+                {"object": {"title": "A"}, "tagNames": ["読書", "Rust"]},
+                {"object": {"title": "B"}, "tagNames": ["#rust", "Rust"]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let report = backup::import_markdown_or_json(db, &space.id, &manifest, None).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(report.imported_objects, 2);
+    assert_eq!(report.created_tags, 2);
+
+    let md = source.path().join("markdown");
+    std::fs::create_dir(&md).unwrap();
+    std::fs::write(md.join("C.md"), "---\ntags: [\"作業\", \"Rust\"]\n---\nC").unwrap();
+    let report = backup::import_markdown_or_json(db, &space.id, &md, None).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_eq!(report.imported_objects, 1);
+    assert_eq!(report.created_tags, 1);
+    let tags = db.list_tags(&space.id).unwrap();
+    assert_eq!(tags.len(), 3);
+    for (name, count) in [("読書", 1), ("Rust", 3), ("作業", 1)] {
+        let tag = tags.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(tag.object_count, count, "{name}");
+    }
+}
+
+#[test]
 fn capacities_zip_streaming_import_preserves_types_embeds_tables_tags_and_timestamps() {
     use std::io::Write;
     use zip::write::SimpleFileOptions;
@@ -3807,7 +3853,7 @@ fn capacities_zip_streaming_import_preserves_types_embeds_tables_tags_and_timest
         // 7. Book with YAML `>-` folded title & `2.5` half-star rating
         zw.start_file("Notes/Books/Sample Book.md", opt).unwrap();
         zw.write_all(
-            "---\ntype: Book\ntitle: >-\n  Sample Book:\n  Focused Reading\nauthor: Example Author\nratingScore: 2.5\nmedium: Audiobook\ntags:\n  - 読書\n---\n\n# Sample Book: Focused Reading\n\nKey takeaways.\n"
+            "---\ntype: Book\ntitle: >-\n  Sample Book:\n  Focused Reading\nauthor: Example Author\nratingScore: 2.5\nmedium: Audiobook\ntags:\n  - 読書\n  - 'Book Club'\n  - '2026'\n---\n\n# Sample Book: Focused Reading\n\nKey takeaways.\n"
                 .as_bytes(),
         )
         .unwrap();
@@ -3877,13 +3923,11 @@ fn capacities_zip_streaming_import_preserves_types_embeds_tables_tags_and_timest
     assert!(custom_ot.properties_schema.iter().any(|p| p.key == "status" && p.prop_type == "select"));
     assert!(custom_ot.properties_schema.iter().any(|p| p.key == "url" && p.prop_type == "url"));
 
-    // Tags: `読書`, `todo`, `映画` MUST exist; SNS trend `#トピックA` / `#トピックB` MUST NOT exist!
-    let tag_names: HashSet<String> = boot.tags.iter().map(|t| t.name.clone()).collect();
-    assert!(tag_names.contains("読書"));
-    assert!(tag_names.contains("todo"));
-    assert!(tag_names.contains("映画"));
-    assert!(!tag_names.contains("トピックA"));
-    assert!(!tag_names.contains("トピックB"));
+    // Explicit YAML names and genuine inline tags survive, headings and trends stay plain text.
+    let tag_names: HashSet<_> = boot.tags.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(tag_names, HashSet::from(["読書", "Book Club", "2026", "todo", "映画"]));
+    assert_eq!(report.created_tags, tag_names.len());
+    assert!(boot.tags.iter().all(|tag| tag.object_count == 1));
 
     // Check Weblink timestamp + merged OGP `coverMediaId`
     let weblink_ot = boot.object_types.iter().find(|t| t.slug == "weblink").unwrap();

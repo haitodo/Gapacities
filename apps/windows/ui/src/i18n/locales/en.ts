@@ -596,7 +596,7 @@ export const en = {
   "settings.backup.toast.gcapPassRequired": "Please enter the decryption passphrase.",
   "settings.backup.toast.gcapRestored": "Restored from encrypted backup",
   "settings.backup.toast.mdExported": "Exported {count} objects as Markdown + JSON + images",
-  "settings.backup.toast.imported": "Imported {objects} objects and {media} images",
+  "settings.backup.toast.imported": "Imported {objects} objects and {media} media files. Created {tags} tags.",
   "settings.backup.toast.importedSkipped": " (skipped: {skipped})",
 
   // ==================== BLOCK EDITOR ====================
@@ -1392,7 +1392,7 @@ export const en = {
   "settings.capacities.importZipBtn": "Import .zip File",
   "settings.capacities.importFolderBtn": "Import Extracted Folder",
   "settings.capacities.importingBtn": "Importing data...",
-  "settings.capacities.toast.imported": "Imported {objects} objects, {media} media files, {types} new types, and {links} links",
+  "settings.capacities.toast.imported": "Imported {objects} objects, {media} media files and {links} links. Created {types} types and {tags} tags.",
   "settings.capacities.toast.weblinkEnrichSuffix": " (auto-fetching metadata for {count} Weblinks in background)",
   "weblink.enrich.progress": "Auto-fetching Weblink cards ({completed} / {total})",
   "weblink.enrich.cancelling": "Stopping Weblink metadata fetch...",

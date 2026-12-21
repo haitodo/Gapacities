@@ -58,8 +58,10 @@ impl Database {
         security::validate_text_len(&input.description, 300, "description")?;
         let pinned = input.pinned.unwrap_or(false);
 
-        let dup: Option<String> = self
-            .conn
+        // JSON and Markdown batches already own a transaction. A savepoint keeps
+        // the tag and its sync log entry atomic both inside and outside a batch.
+        let tx = self.conn.savepoint()?;
+        let dup: Option<String> = tx
             .prepare_cached(
                 "SELECT id FROM tags WHERE space_id = ?1 AND LOWER(name) = LOWER(?2) LIMIT 1",
             )?
@@ -70,14 +72,12 @@ impl Database {
         }
 
         let det_id = crate::sync_primitives::deterministic_tag_id(&input.space_id, &name);
-        let pk_taken: bool = self
-            .conn
+        let pk_taken: bool = tx
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM tags WHERE id = ?1)")?
             .query_row(params![&det_id], |r| Ok(r.get::<_, i64>(0)? != 0))?;
         let id = if pk_taken { new_id() } else { det_id };
         let created_at = now_iso();
         let hlc = self.hlc.tick();
-        let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO tags (id, space_id, name, color, description, pinned, hlc, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",

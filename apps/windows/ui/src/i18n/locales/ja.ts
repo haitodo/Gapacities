@@ -598,7 +598,7 @@ export const ja: TranslationDict = {
   "settings.backup.toast.gcapPassRequired": "復号用パスフレーズを入力してください。",
   "settings.backup.toast.gcapRestored": "暗号化バックアップから復元しました",
   "settings.backup.toast.mdExported": "{count} 件のオブジェクトを Markdown + JSON + 画像形式で書き出しました",
-  "settings.backup.toast.imported": "{objects} 件のオブジェクトと {media} 件の画像をインポートしました",
+  "settings.backup.toast.imported": "オブジェクト {objects} 件とメディア {media} 件を取り込み、タグを {tags} 種類作成しました",
   "settings.backup.toast.importedSkipped": "（スキップ: {skipped} 件）",
 
   // ==================== BLOCK EDITOR ====================
@@ -1394,7 +1394,7 @@ export const ja: TranslationDict = {
   "settings.capacities.importZipBtn": ".zip ファイルを取り込む",
   "settings.capacities.importFolderBtn": "展開フォルダを取り込む",
   "settings.capacities.importingBtn": "データを取り込み中...",
-  "settings.capacities.toast.imported": "{objects} 件のオブジェクト・{media} 件のメディア・{types} 種の新規タイプ・{links} 本のリンクを取り込みました",
+  "settings.capacities.toast.imported": "オブジェクト {objects} 件・メディア {media} 件・リンク {links} 件を取り込み、タイプ {types} 種類とタグ {tags} 種類を作成しました",
   "settings.capacities.toast.weblinkEnrichSuffix": "（{count} 件の Webリンク情報をバックグラウンドで自動取得中）",
   "weblink.enrich.progress": "Webリンク情報を自動取得中 ({completed} / {total})",
   "weblink.enrich.cancelling": "Webリンク情報の自動取得を停止中...",

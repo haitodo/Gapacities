@@ -628,6 +628,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           t("settings.backup.toast.imported", {
             objects: report.importedObjects,
             media: report.importedMedia,
+            tags: report.createdTags ?? 0,
           }) +
             (report.skipped > 0
               ? t("settings.backup.toast.importedSkipped", { skipped: report.skipped })
@@ -684,6 +685,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           objects: report.importedObjects,
           media: report.importedMedia,
           types: report.createdTypes ?? 0,
+          tags: report.createdTags ?? 0,
           links: report.resolvedLinks ?? 0,
         }) +
           skippedSuffix +

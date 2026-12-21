@@ -1971,6 +1971,43 @@ fn ingest_bundle_file_asset(
     Ok(summary.id)
 }
 
+fn resolve_import_tags<'a>(
+    db: &mut Database,
+    space_id: &str,
+    names: impl Iterator<Item = &'a str>,
+    tag_map: &mut HashMap<String, String>,
+    report: &mut ImportBundleReport,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for name in names {
+        let name = name.trim().trim_start_matches('#').trim();
+        if name.is_empty() {
+            continue;
+        }
+        let key = name.to_lowercase();
+        if let Some(tid) = tag_map.get(&key) {
+            ids.push(tid.clone());
+            continue;
+        }
+        match db.create_tag(CreateTagInput {
+            space_id: space_id.to_string(),
+            name: name.to_string(),
+            color: "#6366F1".into(),
+            description: String::new(),
+            pinned: None,
+        }) {
+            Ok(tag) => {
+                tag_map.insert(key, tag.id.clone());
+                ids.push(tag.id);
+                report.created_tags += 1;
+            }
+            Err(e) if report.warnings.len() < 20 => report.warnings.push(e.to_string()),
+            Err(_) => {}
+        }
+    }
+    ids
+}
+
 fn import_json_export(
     db: &mut Database,
     space_id: &str,
@@ -2049,26 +2086,17 @@ fn import_json_export(
 
             let mut properties = obj_val.get("properties").cloned().unwrap_or_else(|| json!({}));
 
-            let mut tag_ids = Vec::new();
-            if let Some(tnames) = entry.get("tagNames").and_then(|v| v.as_array()) {
-                for tv in tnames {
-                    if let Some(tname) = tv.as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                        let key = tname.to_lowercase();
-                        if let Some(tid) = tag_by_name.get(&key) {
-                            tag_ids.push(tid.clone());
-                        } else if let Ok(created) = db.create_tag(CreateTagInput {
-                            space_id: space_id.to_string(),
-                            name: tname.to_string(),
-                            color: "#6366F1".into(),
-                            description: String::new(),
-                            pinned: None,
-                        }) {
-                            tag_by_name.insert(key, created.id.clone());
-                            tag_ids.push(created.id);
-                        }
-                    }
-                }
-            }
+            let tag_ids = resolve_import_tags(
+                db,
+                space_id,
+                entry["tagNames"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+                &mut tag_by_name,
+                &mut report,
+            );
 
             let media_map_json = entry.get("mediaRelPaths").and_then(|v| v.as_object());
             let mut old_media_id_to_new: HashMap<String, String> = HashMap::new();
@@ -2548,28 +2576,16 @@ fn import_single_markdown_file(
         .and_then(|rt| ctx.type_by_key.get(&rt).cloned())
         .unwrap_or_else(|| ctx.page_type_id.clone());
 
-    let mut tag_ids = Vec::new();
-    if let Some(raw_tags) = fm.get("tags") {
-        for piece in raw_tags.trim_matches(['[', ']']).split(',') {
-            let clean = piece.trim().trim_matches(['"', '\'', '#']);
-            if clean.is_empty() {
-                continue;
-            }
-            let key = clean.to_lowercase();
-            if let Some(tid) = ctx.tag_map.get(&key) {
-                tag_ids.push(tid.clone());
-            } else if let Ok(created) = db.create_tag(CreateTagInput {
-                space_id: space_id.to_string(),
-                name: clean.to_string(),
-                color: "#6366F1".into(),
-                description: String::new(),
-                pinned: None,
-            }) {
-                ctx.tag_map.insert(key, created.id.clone());
-                tag_ids.push(created.id);
-            }
-        }
-    }
+    let tag_ids = resolve_import_tags(
+        db,
+        space_id,
+        fm.get("tags")
+            .into_iter()
+            .flat_map(|raw| raw.trim_matches(['[', ']']).split(','))
+            .map(|s| s.trim().trim_matches(['"', '\''])),
+        &mut ctx.tag_map,
+        report,
+    );
 
     db.create_object_id_with_confidential(
         CreateObjectInput {

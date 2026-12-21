@@ -3181,12 +3181,11 @@ fn execute_two_pass_import<R: Read + Seek>(
         ));
     }
 
-    let vault_dir = db.vault_dir.clone();
     let mut candidate_notes: Vec<ParsedCapNote> = Vec::with_capacity(md_paths.len());
     let mut total_md_bytes: u64 = 0;
 
     for md_path in &md_paths {
-        match source.read_markdown_utf8(md_path, &vault_dir) {
+        match source.read_markdown_utf8(md_path, &db.vault_dir) {
             Ok(raw_utf8) => {
                 total_md_bytes = total_md_bytes.saturating_add(raw_utf8.len() as u64);
                 if total_md_bytes > MAX_TOTAL_MD_BYTES {
@@ -3550,9 +3549,7 @@ fn execute_two_pass_import<R: Read + Seek>(
         .collect();
     let mut all_discovered_tags: Vec<String> = Vec::new();
     for n in &notes {
-        for yt in &n.yaml_tags {
-            all_discovered_tags.push(yt.clone());
-        }
+        all_discovered_tags.extend(n.yaml_tags.iter().cloned());
         let mut in_fence = false;
         for line in &n.body_lines {
             let lt = line.trim_start();
@@ -3567,7 +3564,9 @@ fn execute_two_pass_import<R: Read + Seek>(
     }
     for raw_tname in all_discovered_tags {
         let clean = raw_tname.trim().trim_start_matches('#').trim();
-        if !is_genuine_tag_name(clean) {
+        // Inline tokens were already validated during extraction. An explicit
+        // YAML tag can contain spaces or punctuation, or consist of digits.
+        if clean.is_empty() {
             continue;
         }
         let key = clean.to_lowercase();
@@ -3575,15 +3574,19 @@ fn execute_two_pass_import<R: Read + Seek>(
             continue;
         }
         let color = TAG_PALETTE[(existing_tags.len() + report.created_tags) % TAG_PALETTE.len()];
-        if let Ok(created) = db.create_tag(CreateTagInput {
+        match db.create_tag(CreateTagInput {
             space_id: target_space_id.clone(),
             name: clean.to_string(),
             color: color.to_string(),
             description: String::new(),
             pinned: None,
         }) {
-            tag_id_by_lower.insert(key, created.id);
-            report.created_tags += 1;
+            Ok(created) => {
+                tag_id_by_lower.insert(key, created.id);
+                report.created_tags += 1;
+            }
+            Err(e) if report.warnings.len() < 20 => report.warnings.push(e.to_string()),
+            Err(_) => {}
         }
     }
     let allowed_tags_lower: HashSet<String> = tag_id_by_lower.keys().cloned().collect();
@@ -3651,7 +3654,7 @@ fn execute_two_pass_import<R: Read + Seek>(
                 let mut tag_ids: Vec<String> = Vec::new();
                 let mut seen_tids: HashSet<String> = HashSet::new();
                 for tname in n.yaml_tags.iter().chain(inline_tag_names.iter()) {
-                    let clean = tname.trim().trim_start_matches('#').to_lowercase();
+                    let clean = tname.trim().trim_start_matches('#').trim().to_lowercase();
                     if let Some(tid) = tag_id_by_lower.get(&clean)
                         && seen_tids.insert(tid.clone())
                     {
