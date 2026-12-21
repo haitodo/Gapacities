@@ -3,16 +3,25 @@ package io.gapacities.mobile.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CloudQueue
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -24,6 +33,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.gapacities.mobile.data.QuotaOverviewUi
@@ -36,6 +46,15 @@ internal fun formatCloudflareBytesJa(bytes: Long): String = when {
     bytes < 1_000_000L -> String.format(Locale.JAPAN, "%.1f KB", bytes / 1e3)
     bytes < 1_000_000_000L -> String.format(Locale.JAPAN, "%.1f MB", bytes / 1e6)
     else -> String.format(Locale.JAPAN, "%.2f GB", bytes / 1e9)
+}
+
+internal fun formatQuotaPillLabel(compact: String?, isAlert: Boolean): String? {
+    val trimmed = compact?.trim().orEmpty()
+    if (trimmed.isEmpty() || trimmed == "—" || trimmed == "R2 —") return null
+    if (!isAlert && trimmed.startsWith("R2 ")) {
+        return trimmed.removePrefix("R2 ").trim().takeIf { it.isNotEmpty() && it != "—" }
+    }
+    return trimmed
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -71,33 +90,64 @@ internal fun QuotaIndicatorBadge(
         "ok" -> cap.successGreen
         else -> cap.textMuted
     }
-    val compact = overview?.compact ?: "R2 —"
+    val compact = overview?.compact?.ifBlank { "R2 —" } ?: "R2 —"
     val message = overview?.message?.ifBlank { "使用量を確認できます" } ?: "使用量を確認できます"
+    val pillLabel = formatQuotaPillLabel(overview?.compact, isAlert)
+    val pillBackground = if (isAlert) tone.copy(alpha = 0.14f) else cap.bgSurface
+    val pillBorderColor = if (isAlert) tone else cap.borderSubtle
+    val pillBorderWidth = if (isAlert) 1.dp else 0.8.dp
+    val pillContentColor = when {
+        isAlert -> tone
+        level == "unknown" -> cap.textMuted
+        else -> cap.textSecondary
+    }
+    val interactionSource = remember { MutableInteractionSource() }
 
     Box(
         modifier = Modifier
-            .heightIn(min = 48.dp)
-            .studioChrome()
-            .then(
-                if (isAlert) {
-                    Modifier.border(1.dp, tone, StudioControlShape)
-                } else {
-                    Modifier
-                }
-            )
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .semantics { contentDescription = "Cloudflare 無料枠 $compact。$message" }
-            .clickable(role = Role.Button, onClickLabel = "無料枠の詳細を表示") { open = true }
-            .padding(horizontal = 10.dp),
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                role = Role.Button,
+                onClickLabel = "無料枠の詳細を表示",
+            ) { open = true },
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = if (isAlert) "$compact !" else compact,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = if (isAlert) tone else cap.textPrimary,
-            maxLines = 1,
-        )
+        Row(
+            modifier = Modifier
+                .heightIn(min = 28.dp)
+                .clip(CircleShape)
+                .background(pillBackground)
+                .border(pillBorderWidth, pillBorderColor, CircleShape)
+                .indication(interactionSource, ripple())
+                .padding(horizontal = if (pillLabel != null) 9.dp else 7.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = if (isAlert) Icons.Outlined.WarningAmber else Icons.Outlined.CloudQueue,
+                contentDescription = null,
+                tint = pillContentColor,
+                modifier = Modifier.size(14.dp),
+            )
+            if (pillLabel != null) {
+                Text(
+                    text = pillLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 11.5.sp,
+                        lineHeight = 14.sp,
+                        fontWeight = if (isAlert) FontWeight.SemiBold else FontWeight.Medium,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = pillContentColor,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 
     if (!open) return
