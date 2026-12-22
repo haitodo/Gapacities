@@ -108,6 +108,7 @@ export interface WorkspaceSessionPersister {
   seedPersisted: (raw: unknown) => void;
   schedule: (payload: PersistedWorkspaceSession) => void;
   flush: () => Promise<void>;
+  hasPending: () => boolean;
   reset: () => void;
 }
 
@@ -125,7 +126,8 @@ export function createWorkspaceSessionPersister(
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pending: { payload: PersistedWorkspaceSession; serialized: string } | null = null;
-  let lastPersistedSerialized: string | null = null;
+  let lastScheduled: { serialized: string } | null = null;
+  let generation = 0;
 
   const clearTimer = () => {
     if (timer !== null) {
@@ -140,15 +142,18 @@ export function createWorkspaceSessionPersister(
     if (!item) return;
     pending = null;
     if (!options.canPersist()) return;
-    if (lastPersistedSerialized === item.serialized) return;
+    if (lastScheduled?.serialized === item.serialized) return;
 
-    lastPersistedSerialized = item.serialized;
+    lastScheduled = item;
+    const session = generation;
     await enqueueObjectSave(queueKey, async () => {
+      if (session !== generation || !options.canPersist()) return;
       try {
         await options.save(item.payload);
       } catch {
-        if (lastPersistedSerialized === item.serialized) {
-          lastPersistedSerialized = null;
+        if (lastScheduled === item) {
+          lastScheduled = null;
+          if (!pending && options.canPersist()) pending = item;
         }
       }
     });
@@ -157,7 +162,7 @@ export function createWorkspaceSessionPersister(
   const schedule = (payload: PersistedWorkspaceSession): void => {
     if (!options.canPersist()) return;
     const serialized = JSON.stringify(payload);
-    if (lastPersistedSerialized === serialized) {
+    if (lastScheduled?.serialized === serialized) {
       pending = null;
       clearTimer();
       return;
@@ -172,19 +177,21 @@ export function createWorkspaceSessionPersister(
 
   const seedPersisted = (raw: unknown): void => {
     const normalized = normalizePersistedWorkspaceSession(raw);
-    lastPersistedSerialized = normalized ? JSON.stringify(normalized) : null;
+    lastScheduled = normalized ? { serialized: JSON.stringify(normalized) } : null;
   };
 
   const reset = (): void => {
     clearTimer();
+    generation++;
     pending = null;
-    lastPersistedSerialized = null;
+    lastScheduled = null;
   };
 
   return {
     seedPersisted,
     schedule,
     flush,
+    hasPending: () => pending !== null,
     reset,
   };
 }

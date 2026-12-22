@@ -41,6 +41,9 @@ export const en = {
 
   // ==================== APP SHELL & ROUTES ====================
   "app.route.home": "Home",
+  "app.boot.loadFailed": "Couldn’t load the workspace",
+  "app.boot.retry": "Retry",
+  "app.toast.closeUnsaved": "Some changes are still unsaved. The window will stay open. Close it again to retry saving.",
   "app.route.calendar": "Calendar",
   "app.route.tasks": "Tasks",
   "app.route.graph": "Graph",
@@ -941,6 +944,7 @@ export const en = {
   "calendar.mode.week": "Week",
   "calendar.mode.month": "Month",
   "calendar.dailyNoteBadge": "Daily Note",
+  "calendar.dailyNoteConflict": "A note already exists for this date. It was reloaded without overwriting it.",
   "calendar.openFullPage": "Open full page",
   "calendar.tab.dailyNote": "Daily Note",
   "calendar.tab.dateReferences": "Date References ({count})",
@@ -1483,6 +1487,7 @@ export const en = {
   "settings.sync.quarantineTitle": "Security Quarantine Triggered (Rollback / Split-View Detected)",
   "settings.sync.toast.initialized": "Initialized R2 E2EE Sync Vault — save your 2-of-3 Shamir Recovery Shares!",
   "settings.sync.toast.synced": "R2 E2EE sync complete (HEAD #{seq})",
+  "settings.sync.missingAttachment": "Upload stopped because the attachment {file} is missing on this device and in R2. Changes are still queued. Restore the file and sync again.",
   "settings.sync.toast.inviteCreated": "Created 10-minute pairing invite",
   "settings.sync.toast.joinPrepared": "Sent join request — confirm SAS {sas} on your existing device and click Approve",
   "settings.sync.toast.approved": "Approved device and sealed X-Wing keys (Commit #{seq})",

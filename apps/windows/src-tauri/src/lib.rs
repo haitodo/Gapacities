@@ -394,7 +394,7 @@ pub fn run() {
                                     .unwrap_or(true);
                                 if !auto_enabled {
                                     None
-                                } else if let Ok(st) = sync_engine::get_sync_status(rt) {
+                                } else if let Ok(st) = sync_engine::get_sync_activity(rt) {
                                     if st.initialized && !st.worker_endpoint.trim().is_empty() {
                                         if let Some(q) = st.quarantined_reason {
                                             let _ = sync_app.emit(
@@ -477,33 +477,7 @@ pub fn run() {
                         Ok(rep) => {
                             consecutive_failures = 0;
                             last_pull_instant = std::time::Instant::now();
-                            if rep.pulled_commits > 0
-                                || rep.applied_normal_ops > 0
-                                || rep.applied_confidential_ops > 0
-                            {
-                                if let Ok(mut rp) = sync_pool.lock() {
-                                    rp.clear();
-                                }
-                            }
-                            let rem_pending = sync_shared
-                                .lock()
-                                .ok()
-                                .and_then(|mut g| {
-                                    g.as_mut().and_then(|rt| sync_engine::get_sync_status(rt).ok())
-                                })
-                                .map(|s| s.pending_outbox_ops)
-                                .unwrap_or(0);
-                            let _ = sync_app.emit(
-                                "vault:sync-state",
-                                json!({
-                                    "phase": "synced",
-                                    "headSeq": rep.head_seq,
-                                    "pendingOps": rem_pending,
-                                    "pulledCommits": rep.pulled_commits,
-                                    "conflictBackupsCreated": rep.conflict_backups_created,
-                                    "quotaPausedReason": rep.quota_paused_reason,
-                                }),
-                            );
+                            commands::emit_sync_success(&sync_app, &sync_shared, &sync_pool, &rep);
                         }
                         Err(AppError::VaultLocked) => {
                             was_unlocked = false;
@@ -517,6 +491,7 @@ pub fn run() {
                                     "phase": "offline",
                                     "pendingOps": pending_ops,
                                     "error": err.to_string(),
+                                    "missingAttachment": err.missing_attachment(),
                                 }),
                             );
                         }

@@ -110,9 +110,7 @@ where
     let mut guard = ANDROID_RUNTIME
         .lock()
         .map_err(|_| AppError::Database("Android runtime mutex poisoned".into()))?;
-    let rt = guard
-        .as_mut()
-        .ok_or_else(|| AppError::VaultLocked)?;
+    let rt = guard.as_mut().ok_or(AppError::VaultLocked)?;
     f(rt)
 }
 
@@ -535,7 +533,7 @@ fn dispatch_nonblocking_android_rpc(method: &str, params: &Value) -> Option<AppR
             Ok(serde_json::to_value(ping)?)
         })()),
         "syncNow" => Some((|| {
-            let endpoint = with_runtime(|rt| Ok(sync_engine::get_sync_status(rt)?.worker_endpoint))?;
+            let endpoint = with_runtime(sync_engine::get_worker_endpoint)?;
             let transport = WorkerHttpTransport::new(&endpoint)?;
             let rep = sync_engine::sync_now_shared(
                 &ANDROID_RUNTIME,
@@ -561,7 +559,7 @@ fn dispatch_nonblocking_android_rpc(method: &str, params: &Value) -> Option<AppR
                             AppError::NotFound("指定された添付アセットが見つかりません。".into())
                         })?
                 };
-                let ep = sync_engine::get_sync_status(rt)?.worker_endpoint;
+                let ep = sync_engine::get_worker_endpoint(rt)?;
                 Ok((bid, ep))
             })?;
             let transport = WorkerHttpTransport::new(&endpoint)?;
@@ -803,8 +801,8 @@ pub fn dispatch_rpc_on_runtime(
         }
         "dismissConflictRevisions" => {
             let oid = req_str("objectId")?;
-            let removed = rt.db_mut()?.dismiss_conflict_revisions(&oid)?;
-            Ok(json!({ "removed": removed }))
+            rt.db_mut()?.dismiss_conflict_revisions(&oid)?;
+            Ok(json!({ "removed": null }))
         }
 
         // ---------- Daily Notes, Calendar & Tasks Hub ----------
@@ -1005,7 +1003,7 @@ pub fn dispatch_rpc_on_runtime(
             Ok(json!({ "shares": list }))
         }
         "createPairingInvite" => {
-            let endpoint = sync_engine::get_sync_status(rt)?.worker_endpoint;
+            let endpoint = sync_engine::get_worker_endpoint(rt)?;
             if endpoint.trim().is_empty() {
                 let (invite, _psk) = sync_engine::create_pairing_invite(rt)?;
                 let compact = sync_engine::encode_compact_invite_code(&invite)?;
@@ -1030,7 +1028,7 @@ pub fn dispatch_rpc_on_runtime(
             }
         }
         "pollPairingJoin" => {
-            let endpoint = sync_engine::get_sync_status(rt)?.worker_endpoint;
+            let endpoint = sync_engine::get_worker_endpoint(rt)?;
             let transport = WorkerHttpTransport::new(&endpoint)?;
             let cand = sync_engine::poll_pending_pairing_join(rt, &transport)?;
             Ok(serde_json::to_value(cand)?)
@@ -1072,7 +1070,7 @@ pub fn dispatch_rpc_on_runtime(
                     .cloned()
                     .ok_or_else(|| AppError::Validation("Missing 'request'".into()))?,
             )?;
-            let endpoint = sync_engine::get_sync_status(rt)?.worker_endpoint;
+            let endpoint = sync_engine::get_worker_endpoint(rt)?;
             let transport = WorkerHttpTransport::new(&endpoint)?;
             let seq =
                 sync_engine::approve_pending_pairing_join(rt, &transport, &req, psk_b64.as_deref())?;
@@ -1096,7 +1094,7 @@ pub fn dispatch_rpc_on_runtime(
         }
         "revokeSyncMember" => {
             let target_id = req_str("targetDeviceId")?;
-            let endpoint = sync_engine::get_sync_status(rt)?.worker_endpoint;
+            let endpoint = sync_engine::get_worker_endpoint(rt)?;
             let transport = WorkerHttpTransport::new(&endpoint)?;
             let ep = sync_engine::revoke_member_and_rotate_epoch(rt, &transport, &target_id)?;
             Ok(json!({ "keyEpoch": ep }))
@@ -1122,7 +1120,7 @@ pub fn dispatch_rpc_on_runtime(
             Ok(serde_json::to_value(rep)?)
         }
         "syncNow" => {
-            let endpoint = sync_engine::get_sync_status(rt)?.worker_endpoint;
+            let endpoint = sync_engine::get_worker_endpoint(rt)?;
             let transport = WorkerHttpTransport::new(&endpoint)?;
             let rep = sync_engine::sync_now(
                 rt,
@@ -1145,7 +1143,7 @@ pub fn dispatch_rpc_on_runtime(
                     )
                     .map_err(|_| AppError::NotFound("指定された添付アセットが見つかりません。".into()))?
             };
-            let endpoint = sync_engine::get_sync_status(rt)?.worker_endpoint;
+            let endpoint = sync_engine::get_worker_endpoint(rt)?;
             let transport = WorkerHttpTransport::new(&endpoint)?;
             sync_engine::hydrate_remote_blob(rt, &transport, &blob_id)?;
             Ok(json!({ "ready": true, "blobId": blob_id }))

@@ -9,7 +9,6 @@ use crate::security;
 
 use super::helpers::{
     decrypt_field_if_encrypted, encrypt_field_if_conf, map_saved_query_row, new_id, now_iso,
-    strip_mention_markup, truncate_snippet,
 };
 use super::search::rebuild_object_fts_conn;
 use super::templates::sync_template_tag_mutation_conn;
@@ -738,23 +737,8 @@ fn rewrite_inline_tag_mentions_conn(
         .execute(params![&now, object_id])?;
     }
 
-    // Refresh excerpt and full FTS indexes (including toggle details & image captions via rebuild_object_fts_conn)
+    // The index rebuild also refreshes the excerpt and word count from visible text.
     for object_id in dirty_non_conf_objects {
-        let mut bstmt = conn.prepare_cached(
-            "SELECT content FROM blocks WHERE object_id = ?1 ORDER BY position ASC",
-        )?;
-        let contents: Vec<String> = bstmt
-            .query_map(params![&object_id], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let body_plain: String = contents
-            .iter()
-            .map(|c| strip_mention_markup(c))
-            .filter(|s| !s.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let excerpt = truncate_snippet(&body_plain, 220);
-        conn.prepare_cached("UPDATE objects SET excerpt = ?1 WHERE id = ?2")?
-            .execute(params![&excerpt, &object_id])?;
         rebuild_object_fts_conn(conn, &object_id, dek)?;
     }
 

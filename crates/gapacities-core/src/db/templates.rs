@@ -19,7 +19,7 @@ use super::media::{
     sync_template_asset_refs_conn, PreparedBlockRef,
 };
 use super::objects::{collect_props_asset_ids, remap_props_assets};
-use super::search::{rebuild_object_fts_conn, write_object_fts_conn};
+use super::search::write_object_fts_conn;
 use super::taxonomy::replace_inline_tag_tokens;
 use super::Database;
 
@@ -1975,7 +1975,6 @@ impl Database {
         )?;
         tx.commit()?;
 
-        let _ = rebuild_object_fts_conn(&self.conn, &existing.id, dek);
         self.get_object_detail(&existing.id, dek)
     }
 

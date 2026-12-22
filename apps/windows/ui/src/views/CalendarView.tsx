@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Calendar as CalendarIcon,
   CheckSquare,
@@ -101,23 +101,27 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   });
 
   const [rangeSummaries, setRangeSummaries] = useState<Map<string, CalendarDaySummary>>(new Map());
-  const [dayDetail, setDayDetail] = useState<CalendarDayDetail | null>(null);
-  const [dailyDraftPreview, setDailyDraftPreview] = useState<ObjectDraftPreview | null>(null);
-  const [loadingDay, setLoadingDay] = useState(false);
-  const [dailyRemountKey, setDailyRemountKey] = useState(0);
-  const selectedDateRef = useRef(selectedDate);
-  selectedDateRef.current = selectedDate;
-  const dayDetailRef = useRef<CalendarDayDetail | null>(dayDetail);
-  dayDetailRef.current = dayDetail;
-  const dailyDraftPreviewRef = useRef<ObjectDraftPreview | null>(dailyDraftPreview);
-  dailyDraftPreviewRef.current = dailyDraftPreview;
-  const dailyMaterializeRef = useRef<{
-    date: string;
-    promise: Promise<ObjectDetail | null>;
+  const spaceId = bootstrap.activeSpace.id;
+  const dayKey = `${spaceId}:${selectedDate}`;
+  const [day, setDay] = useState<{
+    key: string;
+    detail: CalendarDayDetail | null;
+    preview: ObjectDraftPreview | null;
   } | null>(null);
+  const loadingDay = day?.key !== dayKey;
+  const dayDetail = loadingDay ? null : day.detail;
+  const dailyDraftPreview = loadingDay ? null : day.preview;
+  const [dailyRemountKey, setDailyRemountKey] = useState(0);
+  const activeDayRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    activeDayRef.current = mode === "day" ? dayKey : null;
+    return () => {
+      activeDayRef.current = null;
+    };
+  }, [dayKey, mode]);
+  const [dailyCreations] = useState(() => new Map<string, Promise<ObjectDetail>>());
   const dailyEditorRef = useRef<BlockEditorHandle | null>(null);
   const rangeSeqRef = useRef(0);
-  const daySeqRef = useRef(0);
 
   // Keep mini-calendar synced when selectedDate jumps to a different month
   useEffect(() => {
@@ -170,151 +174,101 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       .catch(() => {});
   }, [bootstrap.activeSpace.id, rangeBounds.start, rangeBounds.end]);
 
-  // Load detailed day view — never writes to DB until the user actually edits (Draft-First for Today & all dates!)
+  // A date switch unmounts the old editor before the next day's data arrives.
   useEffect(() => {
-    if (mode !== "day") return;
-    const seq = ++daySeqRef.current;
-    const targetDate = selectedDate;
-    const spaceId = bootstrap.activeSpace.id;
-    setLoadingDay(true);
-    setDailyDraftPreview(null);
-    api
-      .getCalendarDay(spaceId, targetDate)
-      .then(async (d) => {
-        if (daySeqRef.current !== seq) return;
-        if (d.dailyNote) {
-          setDayDetail(d);
-          setDailyDraftPreview(null);
-          onDailyDetailLoaded(d.dailyNote);
-          return;
-        }
-        try {
-          const preview = await api.previewObjectDraft({
-            spaceId,
-            dailyDate: targetDate,
-          });
-          if (daySeqRef.current !== seq) return;
-          setDayDetail(d);
-          setDailyDraftPreview(preview);
-          onDailyDetailLoaded(null);
-        } catch {
-          if (daySeqRef.current !== seq) return;
-          setDayDetail(d);
-          setDailyDraftPreview(null);
-          onDailyDetailLoaded(null);
-        }
-      })
-      .catch((e) => {
-        if (daySeqRef.current === seq) onToast(extractErrorMessage(e), "error");
-      })
-      .finally(() => {
-        if (daySeqRef.current === seq) setLoadingDay(false);
-      });
-  }, [bootstrap.activeSpace.id, selectedDate, mode]);
-
+    if (mode !== "day") {
+      setDay(null);
+      return;
+    }
+    let cancelled = false;
+    const loadDay = async () => {
+      try {
+        // Returning to a day while its draft is being created must not open a second draft.
+        const creating = dailyCreations.get(dayKey);
+        if (creating) await creating.catch(() => {});
+        if (cancelled) return;
+        const detail = await api.getCalendarDay(spaceId, selectedDate);
+        if (cancelled) return;
+        const preview = detail.dailyNote
+          ? null
+          : await api.previewObjectDraft({ spaceId, dailyDate: selectedDate }).catch(() => null);
+        if (cancelled) return;
+        setDay({ key: dayKey, detail, preview });
+        onDailyDetailLoaded(detail.dailyNote ?? null);
+      } catch (error) {
+        if (cancelled) return;
+        setDay({ key: dayKey, detail: null, preview: null });
+        onDailyDetailLoaded(null);
+        onToast(extractErrorMessage(error), "error");
+      }
+    };
+    void loadDay();
+    return () => {
+      cancelled = true;
+    };
+  }, [dailyCreations, dayKey, mode, selectedDate, spaceId, onDailyDetailLoaded, onToast]);
   const dailyType = useMemo(
     () => bootstrap.objectTypes.find((ot) => ot.slug === "daily_note") ?? null,
     [bootstrap.objectTypes],
   );
-  const dailyTypeRef = useRef(dailyType);
-  dailyTypeRef.current = dailyType;
-
-  // Single-flight lazy persistence: creates the Daily Note in SQLite on first real edit inside BlockEditor
-  const ensureDailyNotePersisted = useCallback(
-    async (blocks: BlockInput[]): Promise<ObjectDetail | null> => {
-      const targetDate = selectedDateRef.current;
-      const spaceId = bootstrap.activeSpace.id;
-
-      if (dayDetailRef.current?.date === targetDate && dayDetailRef.current.dailyNote) {
-        return dayDetailRef.current.dailyNote;
+  // Never resolve a failed creation with the competing note. The editor would then
+  // treat it as its own draft and could save a pending edit over someone else's work.
+  const handleDailyCreationError = useCallback(
+    async (error: unknown): Promise<never> => {
+      const existing = await api.getCalendarDay(spaceId, selectedDate).catch(() => null);
+      if (!existing?.dailyNote) throw error;
+      if (activeDayRef.current === dayKey) {
+        setDay({ key: dayKey, detail: existing, preview: null });
+        setDailyRemountKey((key) => key + 1);
+        onDailyDetailLoaded(existing.dailyNote);
       }
-      if (dailyMaterializeRef.current?.date === targetDate) {
-        return dailyMaterializeRef.current.promise;
-      }
-
-      const preview = dailyDraftPreviewRef.current;
-      const previewObj =
-        preview && preview.detail.object.dailyDate === targetDate ? preview.detail.object : null;
-      const typeId = previewObj?.typeId || dailyTypeRef.current?.id;
-      if (!typeId) return null;
-
-      const work = (async (): Promise<ObjectDetail | null> => {
-        const applyPersisted = (persisted: ObjectDetail) => {
-          if (selectedDateRef.current === targetDate) {
-            setDayDetail((prev) =>
-              prev
-                ? { ...prev, dailyNote: persisted }
-                : { date: targetDate, dailyNote: persisted, createdToday: [], dateReferences: [] },
-            );
-            setDailyDraftPreview(null);
-            onDailyDetailLoaded(persisted);
-          }
-          setRangeSummaries((prev) => {
-            const next = new Map(prev);
-            const existing = next.get(targetDate);
-            next.set(targetDate, {
-              date: targetDate,
-              dailyNoteId: persisted.object.id,
-              hasDailyContent: persisted.object.wordCount > 0,
-              createdCount: existing?.createdCount ?? 0,
-              referenceCount: existing?.referenceCount ?? 0,
-              openTaskCount: existing?.openTaskCount ?? 0,
-            });
-            return next;
-          });
-          onBootstrapRefresh();
-        };
-
-        try {
-          const created = await api.createObject(
-            {
-              spaceId,
-              typeId,
-              title: previewObj?.title || formatPaddedDailyHeading(parseYmd(targetDate), lang),
-              subtitle: previewObj?.subtitle || undefined,
-              icon: previewObj?.icon || "calendar",
-              coverColor: previewObj?.coverColor || "#D97706",
-              coverMediaId: previewObj?.coverMediaId || undefined,
-              dailyDate: targetDate,
-              properties: previewObj?.properties || {},
-              tagIds: previewObj?.tagIds || [],
-              collectionIds: previewObj?.collectionIds || [],
-              initialBlocks: blocks,
-            },
-            {
-              skipDefaultTemplate: true,
-              wideMode: previewObj?.wideMode ?? false,
-            },
-          );
-          applyPersisted(created);
-          return created;
-        } catch (err) {
-          // Graceful fallback if another tab/panel concurrently created this day's Daily Note
-          try {
-            const existing = await api.getOrCreateDailyNote(spaceId, targetDate);
-            const updated = await api.saveObjectBlocks(
-              existing.object.id,
-              blocks,
-              existing.object.revision,
-            );
-            applyPersisted(updated);
-            return updated;
-          } catch {
-            throw err;
-          }
-        } finally {
-          if (dailyMaterializeRef.current?.date === targetDate) {
-            dailyMaterializeRef.current = null;
-          }
-        }
-      })();
-
-      dailyMaterializeRef.current = { date: targetDate, promise: work };
-      return work;
+      onBootstrapRefresh();
+      throw { code: "CONFLICT", message: t("calendar.dailyNoteConflict") };
     },
-    [bootstrap.activeSpace.id, lang, onDailyDetailLoaded, onBootstrapRefresh],
+    [dayKey, onBootstrapRefresh, onDailyDetailLoaded, selectedDate, spaceId, t],
   );
 
+  // Capture the editor's own date and preview. Its unmount flush may run after navigation.
+  const ensureDailyNotePersisted = useCallback(
+    async (blocks: BlockInput[]): Promise<ObjectDetail | null> => {
+      if (dayDetail?.dailyNote) return dayDetail.dailyNote;
+      const current = dailyCreations.get(dayKey);
+      if (current) return current;
+      const preview = dailyDraftPreview?.detail.object;
+      const typeId = preview?.typeId || dailyType?.id;
+      if (!typeId) return null;
+
+      const work = api.createObject(
+        {
+          spaceId,
+          typeId,
+          title: preview?.title || formatPaddedDailyHeading(parseYmd(selectedDate), lang),
+          subtitle: preview?.subtitle || undefined,
+          icon: preview?.icon || "calendar",
+          coverColor: preview?.coverColor || "#D97706",
+          coverMediaId: preview?.coverMediaId || undefined,
+          dailyDate: selectedDate,
+          properties: preview?.properties || {},
+          tagIds: preview?.tagIds || [],
+          collectionIds: preview?.collectionIds || [],
+          initialBlocks: blocks,
+        },
+        { skipDefaultTemplate: true, wideMode: preview?.wideMode ?? false },
+      ).catch(handleDailyCreationError);
+      dailyCreations.set(dayKey, work);
+      try {
+        const created = await work;
+        onBootstrapRefresh();
+        return created;
+      } finally {
+        dailyCreations.delete(dayKey);
+      }
+    },
+    [
+      dailyCreations, dailyDraftPreview, dailyType, dayDetail, dayKey, lang,
+      handleDailyCreationError, onBootstrapRefresh, selectedDate, spaceId,
+    ],
+  );
   const stepPeriod = (dir: -1 | 1) => {
     if (mode === "month") {
       const d = parseYmd(selectedDate);
@@ -382,14 +336,16 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
   const handleDailySaved = useCallback(
     (updated: ObjectDetail) => {
-      const targetDate = updated.object.dailyDate ?? selectedDateRef.current;
-      setDayDetail((prev) =>
-        prev &&
-        (prev.dailyNote?.object.id === updated.object.id || prev.date === targetDate)
-          ? { ...prev, dailyNote: updated }
-          : prev,
-      );
-      setDailyDraftPreview(null);
+      const targetDate = updated.object.dailyDate ?? selectedDate;
+      const key = `${updated.object.spaceId}:${targetDate}`;
+      if (activeDayRef.current === key) {
+        setDay((prev) => {
+          if (prev?.key !== key) return prev;
+          const detail = prev.detail ?? { date: targetDate, createdToday: [], dateReferences: [] };
+          return { key, detail: { ...detail, dailyNote: updated }, preview: null };
+        });
+        onDailyDetailLoaded(updated);
+      }
       setRangeSummaries((prev) => {
         const next = new Map(prev);
         const existing = next.get(targetDate);
@@ -403,9 +359,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         });
         return next;
       });
-      onDailyDetailLoaded(updated);
     },
-    [onDailyDetailLoaded],
+    [onDailyDetailLoaded, selectedDate],
   );
 
   const dailyTemplates = useMemo(
@@ -450,31 +405,12 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           mode: "replace",
         });
       } else {
-        updated = await api.createObjectFromTemplate(tpl.id, null, targetDate);
+        if (dailyCreations.has(dayKey)) return;
+        updated = await api.createObjectFromTemplate(tpl.id, null, targetDate)
+          .catch(handleDailyCreationError);
       }
-      if (selectedDateRef.current === targetDate) {
-        setDayDetail((prev) =>
-          prev
-            ? { ...prev, dailyNote: updated }
-            : { date: targetDate, dailyNote: updated, createdToday: [], dateReferences: [] },
-        );
-        setDailyDraftPreview(null);
-        setDailyRemountKey((k) => k + 1);
-        onDailyDetailLoaded(updated);
-      }
-      setRangeSummaries((prev) => {
-        const next = new Map(prev);
-        const existing = next.get(targetDate);
-        next.set(targetDate, {
-          date: targetDate,
-          dailyNoteId: updated.object.id,
-          hasDailyContent: updated.object.wordCount > 0,
-          createdCount: existing?.createdCount ?? 0,
-          referenceCount: existing?.referenceCount ?? 0,
-          openTaskCount: existing?.openTaskCount ?? 0,
-        });
-        return next;
-      });
+      handleDailySaved(updated);
+      if (activeDayRef.current === dayKey) setDailyRemountKey((k) => k + 1);
       onBootstrapRefresh();
       onToast(t("object.toast.templateApplied", { name: tpl.name }), "success");
     } catch (e) {
@@ -621,7 +557,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                         : null;
                       return (
                         <BlockEditor
-                          key={`${selectedDate}:${dailyRemountKey}`}
+                          key={`${dayKey}:${dailyRemountKey}`}
                           ref={dailyEditorRef}
                           objectId={editorObjectId}
                           spaceId={bootstrap.activeSpace.id}

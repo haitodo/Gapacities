@@ -863,6 +863,21 @@ pub fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Decode fixed-size identifiers without slicing user-provided strings at byte offsets.
+pub(crate) fn decode_fixed_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    if pairs.len() != N || !remainder.is_empty() {
+        return None;
+    }
+    let mut bytes = [0; N];
+    for (byte, &[hi, lo]) in bytes.iter_mut().zip(pairs) {
+        let hi = char::from(hi).to_digit(16)?;
+        let lo = char::from(lo).to_digit(16)?;
+        *byte = ((hi << 4) | lo) as u8;
+    }
+    Some(bytes)
+}
+
 pub fn sha256_hex(data: &[u8]) -> String {
     bytes_to_hex(&Sha256::digest(data))
 }
@@ -1072,6 +1087,15 @@ pub fn sniff_safe_image_mime(bytes: &[u8]) -> AppResult<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_hex_handles_case_length_and_non_ascii_input() {
+        assert_eq!(decode_fixed_hex("0FA0"), Some([15, 160]));
+        assert_eq!(decode_fixed_hex(&bytes_to_hex(&[1, 255])), Some([1, 255]));
+        for invalid in ["123", "12345", "雪a", "aaé", "+0aa", "xyzz"] {
+            assert_eq!(decode_fixed_hex::<2>(invalid), None, "{invalid}");
+        }
+    }
 
     #[test]
     fn roundtrip_aes_gcm_text() {

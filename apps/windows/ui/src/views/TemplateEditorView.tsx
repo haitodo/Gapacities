@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Calendar,
@@ -40,6 +40,7 @@ import type {
 } from "../types/models";
 import { getLocalTodayYmd } from "../utils/dates";
 import { enqueueObjectSave, registerFlushHandler } from "../utils/flushRegistry";
+import { PendingEdits } from "../utils/pendingEdits";
 import { COLOR_PALETTE, getTagBadgeStyle, getTypeBadgeStyle } from "../utils/palette";
 import { resolveObjectTypeUiConfig, type EditorPreferences } from "../utils/preferences";
 import {
@@ -49,6 +50,8 @@ import {
   resolveTemplateBlocksPreview,
   resolveTemplateVariables,
 } from "../utils/templateVars";
+
+type TemplateMetaPatch = Omit<Parameters<typeof api.updateTemplateMeta>[0], "id">;
 
 interface TemplateEditorViewProps {
   templateId: string;
@@ -164,14 +167,11 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
   const lastFocusTargetRef = useRef<FocusTarget>({ kind: "editor" });
 
   const metaTimerRef = useRef<number | null>(null);
-  const dirtyMetaRef = useRef<boolean>(false);
+  const [metadataEdits] = useState(() => new PendingEdits<TemplateMetaPatch>());
   const viewKeyRef = useRef<string>(`tpl_view_${Math.random().toString(36).slice(2, 8)}`);
 
   tplRef.current = tpl;
   templateIdRef.current = templateId;
-
-  const draftTextRef = useRef({ name: "", description: "", defaultTitle: "", subtitle: "" });
-  draftTextRef.current = { name, description, defaultTitle, subtitle };
 
   const objType = useMemo(
     () => (tpl ? bootstrap.objectTypes.find((ot) => ot.id === tpl.typeId) ?? null : null),
@@ -180,6 +180,10 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
   const typeCfg = useMemo(() => resolveObjectTypeUiConfig(objType), [objType]);
   const isDefault = Boolean(tpl && objType?.defaultTemplateId === tpl.id);
   const saving = metaSaving || blocksSaving;
+
+  const showLoadError = useEffectEvent((err: unknown) => {
+    onToast(extractErrorMessage(err, lang), "error");
+  });
 
   // Load template on mount / templateId change
   useEffect(() => {
@@ -200,7 +204,6 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
         setDescription(loaded.description);
         setDefaultTitle(loaded.defaultTitle);
         setSubtitle(loaded.subtitle);
-        dirtyMetaRef.current = false;
 
         // Auto-focus & select Template Name when opening a freshly created blank template
         const createdAgeMs = Date.now() - Date.parse(loaded.createdAt);
@@ -223,7 +226,7 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
       .catch((err) => {
         if (alive) {
           setTpl(null);
-          onToast(extractErrorMessage(err, lang), "error");
+          showLoadError(err);
         }
       })
       .finally(() => {
@@ -232,7 +235,7 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
     return () => {
       alive = false;
     };
-  }, [templateId, lang, onToast]);
+  }, [templateId]);
 
   // Close popovers on Escape
   useEffect(() => {
@@ -251,108 +254,68 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
    * Partial metadata patch — NEVER touches `blocks_json`, eliminating any race with `BlockEditor`.
    */
   const persistMetaPatch = useCallback(
-    async (
-      patch: {
-        name?: string;
-        description?: string;
-        icon?: string;
-        defaultTitle?: string;
-        subtitle?: string;
-        coverColor?: string | null;
-        coverMediaId?: string | null;
-        wideMode?: boolean;
-        properties?: Record<string, unknown>;
-        tagIds?: string[];
-        collectionIds?: string[];
-      },
-      refreshBootstrap = false,
-    ): Promise<void> => {
-      const base = tplRef.current;
-      if (!base) return;
-      const targetId = base.id;
-      setMetaSaving(true);
-
-      try {
-        await enqueueObjectSave(`tpl:${targetId}`, async () => {
-          const live = tplRef.current?.id === targetId ? tplRef.current : base;
-          const rawName = patch.name ?? draftTextRef.current.name;
-          const cleanName = rawName.trim() || live.name;
-
-          const saved = await api.updateTemplateMeta({
-            id: live.id,
-            name: cleanName,
-            description: patch.description ?? draftTextRef.current.description,
-            defaultTitle: patch.defaultTitle ?? draftTextRef.current.defaultTitle,
-            subtitle: patch.subtitle ?? draftTextRef.current.subtitle,
-            ...(patch.icon !== undefined ? { icon: patch.icon } : {}),
-            ...(patch.coverColor !== undefined ? { coverColor: patch.coverColor } : {}),
-            ...(patch.coverMediaId !== undefined ? { coverMediaId: patch.coverMediaId } : {}),
-            ...(patch.wideMode !== undefined ? { wideMode: patch.wideMode } : {}),
-            ...(patch.properties !== undefined ? { properties: patch.properties } : {}),
-            ...(patch.tagIds !== undefined ? { tagIds: patch.tagIds } : {}),
-            ...(patch.collectionIds !== undefined ? { collectionIds: patch.collectionIds } : {}),
-          });
-
-          if (templateIdRef.current === saved.id) {
-            tplRef.current = saved;
-            setTpl(saved);
-          }
-          if (refreshBootstrap) {
-            onBootstrapRefresh();
-          }
-        });
-      } finally {
-        setMetaSaving(false);
+    async (patch: TemplateMetaPatch, refreshSummary: boolean): Promise<boolean> => {
+      metadataEdits.update(patch);
+      if (metaTimerRef.current !== null) {
+        window.clearTimeout(metaTimerRef.current);
+        metaTimerRef.current = null;
       }
+      return metadataEdits.save(async () => {
+        const targetId = templateIdRef.current;
+        setMetaSaving(true);
+        try {
+          await enqueueObjectSave(`tpl:${targetId}`, async () => {
+            if (!metadataEdits.hasPending()) return;
+            const edits = metadataEdits.current;
+            const saved = await api.updateTemplateMeta({ id: targetId, ...edits });
+            metadataEdits.acknowledge(edits);
+            if (templateIdRef.current === saved.id) {
+              tplRef.current = saved;
+              setTpl(saved);
+            }
+            if (refreshSummary || edits.name !== undefined || edits.description !== undefined) {
+              onBootstrapRefresh();
+            }
+          });
+          return true;
+        } catch (error) {
+          onToast(extractErrorMessage(error, lang), "error");
+          return false;
+        } finally {
+          setMetaSaving(false);
+        }
+      });
     },
-    [onBootstrapRefresh],
+    [lang, metadataEdits, onBootstrapRefresh, onToast],
   );
 
   const flushMetaOnly = useCallback(async () => {
-    if (metaTimerRef.current !== null) {
-      window.clearTimeout(metaTimerRef.current);
-      metaTimerRef.current = null;
-    }
-    if (dirtyMetaRef.current && tplRef.current) {
-      dirtyMetaRef.current = false;
-      try {
-        await persistMetaPatch({}, true);
-      } catch (e) {
-        onToast(extractErrorMessage(e, lang), "error");
-      }
-    }
-  }, [persistMetaPatch, lang, onToast]);
+    await persistMetaPatch({}, true);
+  }, [persistMetaPatch]);
 
   const flushAllTemplateEdits = useCallback(async () => {
     await flushMetaOnly();
     await editorRef.current?.flush();
   }, [flushMetaOnly]);
 
+  // A re-render (including an error toast) must not flush a failed edit again.
+  const flushForLifecycle = useEffectEvent(flushMetaOnly);
   useEffect(() => {
-    const unregister = registerFlushHandler(viewKeyRef.current, flushMetaOnly);
+    const unregister = registerFlushHandler(viewKeyRef.current, flushForLifecycle, metadataEdits.hasPending);
     return () => {
       unregister();
-      void flushMetaOnly();
+      void flushForLifecycle();
     };
-  }, [flushMetaOnly]);
+  }, [metadataEdits]);
 
   const scheduleMetaSave = useCallback(
-    (refreshSummary = false) => {
-      dirtyMetaRef.current = true;
-      if (metaTimerRef.current !== null) {
-        window.clearTimeout(metaTimerRef.current);
-      }
-      metaTimerRef.current = window.setTimeout(() => {
-        metaTimerRef.current = null;
-        dirtyMetaRef.current = false;
-        void persistMetaPatch({}, refreshSummary).catch((e) =>
-          onToast(extractErrorMessage(e, lang), "error"),
-        );
-      }, 360);
+    (patch: TemplateMetaPatch) => {
+      metadataEdits.update(patch);
+      if (metaTimerRef.current !== null) window.clearTimeout(metaTimerRef.current);
+      metaTimerRef.current = window.setTimeout(() => void flushMetaOnly(), 360);
     },
-    [persistMetaPatch, lang, onToast],
+    [flushMetaOnly, metadataEdits],
   );
-
   const handleTemplateBlocksSaved = useCallback(
     (saved: ObjectTemplate) => {
       if (templateIdRef.current === saved.id) {
@@ -524,13 +487,10 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
   };
 
   const handlePropChange = (key: string, val: unknown) => {
-    const nextProps = { ...(tplRef.current?.properties || tpl.properties || {}), [key]: val };
+    const nextProps = { ...(metadataEdits.current.properties ?? tplRef.current?.properties ?? tpl.properties), [key]: val };
     setTpl((prev) => (prev ? { ...prev, properties: nextProps } : prev));
-    void persistMetaPatch({ properties: nextProps }, false).catch((e) =>
-      onToast(extractErrorMessage(e, lang), "error"),
-    );
+    void persistMetaPatch({ properties: nextProps }, false);
   };
-
   const handleInsertVariable = (token: string) => {
     if (previewMode) return;
     navigator.clipboard?.writeText(token).catch(() => {});
@@ -540,8 +500,7 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
       const el = titleInputRef.current;
       const { nextValue, nextCaret } = spliceAtInputSelection(el, defaultTitle, token);
       setDefaultTitle(nextValue);
-      draftTextRef.current.defaultTitle = nextValue;
-      scheduleMetaSave(true);
+      scheduleMetaSave({ defaultTitle: nextValue });
       requestAnimationFrame(() => {
         el.focus();
         el.setSelectionRange(nextCaret, nextCaret);
@@ -554,8 +513,7 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
       const el = subtitleInputRef.current;
       const { nextValue, nextCaret } = spliceAtInputSelection(el, subtitle, token);
       setSubtitle(nextValue);
-      draftTextRef.current.subtitle = nextValue;
-      scheduleMetaSave(true);
+      scheduleMetaSave({ subtitle: nextValue });
       requestAnimationFrame(() => {
         el.focus();
         el.setSelectionRange(nextCaret, nextCaret);
@@ -593,7 +551,7 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
         onToast(first.previewReason || t("common.unexpectedError"), "error");
         return;
       }
-      await persistMetaPatch({ coverMediaId: first.id }, true);
+      if (!(await persistMetaPatch({ coverMediaId: first.id }, true))) return;
       onToast(t("object.toast.coverSet"), "success");
     } catch (e) {
       onToast(extractErrorMessage(e, lang), "error");
@@ -629,7 +587,7 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
       });
       const next = [...tpl.tagIds, created.id];
       setTpl((prev) => (prev ? { ...prev, tagIds: next } : prev));
-      await persistMetaPatch({ tagIds: next }, true);
+      if (!(await persistMetaPatch({ tagIds: next }, true))) return;
       setTagSearch("");
       onToast(t("object.toast.tagCreatedAttached", { name: created.name }), "success");
     } catch (e) {
@@ -760,7 +718,7 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
             }}
             onChange={(e) => {
               setDefaultTitle(e.target.value);
-              scheduleMetaSave(true);
+              scheduleMetaSave({ defaultTitle: e.target.value });
             }}
           />
         )}
@@ -791,7 +749,7 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
           }}
           onChange={(e) => {
             setSubtitle(e.target.value);
-            scheduleMetaSave(true);
+            scheduleMetaSave({ subtitle: e.target.value });
           }}
         />
       )}
@@ -1473,7 +1431,7 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
               placeholder={t("template.studio.namePlaceholder")}
               onChange={(e) => {
                 setName(e.target.value);
-                scheduleMetaSave(true);
+                scheduleMetaSave({ name: e.target.value });
               }}
             />
           </div>
@@ -1486,7 +1444,7 @@ export const TemplateEditorView: React.FC<TemplateEditorViewProps> = ({
               placeholder={t("template.studio.descPlaceholder")}
               onChange={(e) => {
                 setDescription(e.target.value);
-                scheduleMetaSave(true);
+                scheduleMetaSave({ description: e.target.value });
               }}
             />
           </div>

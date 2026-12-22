@@ -310,6 +310,13 @@ describe("dates & url & error utilities", () => {
     expect(extractErrorMessage("raw error")).toBe("raw error");
   });
 
+  it("identifies the attachment to restore in a localized sync error", () => {
+    const error = { code: "MISSING_SYNC_ATTACHMENT", message: "fallback", missingAttachment: "1234.gblob" };
+    expect(extractErrorMessage(error, "ja")).toContain("変更は送信待ちです");
+    expect(extractErrorMessage(error, "en")).toContain("1234.gblob");
+    expect(extractErrorMessage(error, "en")).toContain("still queued");
+  });
+
   it("defaults Weblink auto-fetch to OFF (privacy opt-in) and respects explicit toggle", () => {
     const store = new Map<string, string>();
     vi.stubGlobal("localStorage", {

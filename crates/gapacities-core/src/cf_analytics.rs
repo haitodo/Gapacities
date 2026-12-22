@@ -1922,9 +1922,7 @@ fn make_overview(
 
     let r2_pct = r2_bytes.map(|b| (b as f64 * 100.0) / R2_FREE_STORAGE_BYTES as f64);
 
-    let mut level = if r2_bytes.is_some() && class_a.is_some() {
-        "ok".to_string()
-    } else if r2_bytes.is_some() {
+    let mut level = if r2_bytes.is_some() {
         "ok".to_string()
     } else {
         "unknown".to_string()
@@ -2047,8 +2045,8 @@ fn make_overview(
         }
     }
 
-    if let Some(ref cpu) = report.workers_cpu.as_ref().filter(|_| fresh_gql.is_some())
-        && let Some(ref http) = cpu.profile.as_ref().and_then(|p| p.http.as_ref())
+    if let Some(cpu) = report.workers_cpu.as_ref().filter(|_| fresh_gql.is_some())
+        && let Some(http) = cpu.profile.as_ref().and_then(|p| p.http.as_ref())
     {
         details.push((
             "Workers CPU (24h)".into(),

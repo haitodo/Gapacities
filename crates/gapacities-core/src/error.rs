@@ -18,6 +18,11 @@ pub enum AppError {
     #[error("Resource not found: {0}")]
     NotFound(String),
 
+    #[error(
+        "添付ファイル（{0}.gblob）が端末にも同期先にもないため、送信を中止しました。変更は送信待ちです。ファイルを復元してから再度同期してください。"
+    )]
+    MissingSyncAttachment(String),
+
     #[error("Conflict: {0}")]
     Conflict(String),
 
@@ -41,9 +46,18 @@ pub enum AppError {
 pub struct SerializableError {
     pub code: &'static str,
     pub message: String,
+    #[serde(rename = "missingAttachment", skip_serializing_if = "Option::is_none")]
+    pub missing_attachment: Option<String>,
 }
 
 impl AppError {
+    pub fn missing_attachment(&self) -> Option<String> {
+        match self {
+            Self::MissingSyncAttachment(id) => Some(format!("{id}.gblob")),
+            _ => None,
+        }
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             AppError::VaultLocked => "VAULT_LOCKED",
@@ -51,6 +65,7 @@ impl AppError {
             AppError::RateLimited(_) => "RATE_LIMITED",
             AppError::Validation(_) => "VALIDATION_ERROR",
             AppError::NotFound(_) => "NOT_FOUND",
+            AppError::MissingSyncAttachment(_) => "MISSING_SYNC_ATTACHMENT",
             AppError::Conflict(_) => "CONFLICT",
             AppError::Database(_) => "DATABASE_ERROR",
             AppError::Crypto(_) => "CRYPTO_ERROR",
@@ -69,6 +84,7 @@ impl Serialize for AppError {
         let payload = SerializableError {
             code: self.code(),
             message: self.to_string(),
+            missing_attachment: self.missing_attachment(),
         };
         payload.serialize(serializer)
     }

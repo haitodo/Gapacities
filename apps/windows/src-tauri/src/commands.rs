@@ -1985,12 +1985,13 @@ pub async fn export_file_asset_dialog(
             return Err(e.into());
         }
 
-        if origin_zone.requires_motw() && supports_ads {
-            if let Err(e) = win_fs::write_and_verify_motw(&stg_path, origin_zone) {
-                drop(stg_file);
-                let _ = fs::remove_file(&stg_path);
-                return Err(e);
-            }
+        if origin_zone.requires_motw()
+            && supports_ads
+            && let Err(e) = win_fs::write_and_verify_motw(&stg_path, origin_zone)
+        {
+            drop(stg_file);
+            let _ = fs::remove_file(&stg_path);
+            return Err(e);
         }
 
         // Publish atomically (allowing replacement ONLY because the path came directly from OS Save-As dialog)
@@ -3060,7 +3061,7 @@ pub async fn ping_sync_worker(
 pub async fn get_sync_status(
     state: State<'_, AppState>,
 ) -> AppResult<crate::sync_engine::SyncStatusSummary> {
-    run_blocking(&state, |rt| crate::sync_engine::get_sync_status(rt)).await
+    run_blocking(&state, crate::sync_engine::get_sync_status).await
 }
 
 #[tauri::command]
@@ -3124,7 +3125,7 @@ pub async fn create_sync_pairing_invite(
     state: State<'_, AppState>,
 ) -> AppResult<crate::sync_engine::PairingInviteBundle> {
     run_blocking(&state, |rt| {
-        let ep = crate::sync_engine::get_sync_status(rt)?.worker_endpoint;
+        let ep = crate::sync_engine::get_worker_endpoint(rt)?;
         let tr_opt = crate::sync_engine::WorkerHttpTransport::new(&ep).ok();
         crate::sync_engine::create_and_publish_pairing_invite(
             rt,
@@ -3141,7 +3142,7 @@ pub async fn poll_sync_pairing_join(
     state: State<'_, AppState>,
 ) -> AppResult<Option<crate::sync_engine::PendingJoinCandidate>> {
     run_blocking(&state, |rt| {
-        let ep = crate::sync_engine::get_sync_status(rt)?.worker_endpoint;
+        let ep = crate::sync_engine::get_worker_endpoint(rt)?;
         if ep.trim().is_empty() {
             return Ok(None);
         }
@@ -3159,7 +3160,7 @@ pub async fn approve_sync_pairing_join(
     pairing_psk_b64: Option<String>,
 ) -> AppResult<u64> {
     let seq = run_blocking_sync_flight(&state, move |rt| {
-        let endpoint = crate::sync_engine::get_sync_status(rt)?.worker_endpoint;
+        let endpoint = crate::sync_engine::get_worker_endpoint(rt)?;
         let transport = crate::sync_engine::WorkerHttpTransport::new(&endpoint)?;
         crate::sync_engine::approve_pending_pairing_join(
             rt,
@@ -3240,7 +3241,7 @@ pub async fn revoke_sync_member(
     target_device_id: String,
 ) -> AppResult<u64> {
     let ep = run_blocking_sync_flight(&state, move |rt| {
-        let endpoint = crate::sync_engine::get_sync_status(rt)?.worker_endpoint;
+        let endpoint = crate::sync_engine::get_worker_endpoint(rt)?;
         let transport = crate::sync_engine::WorkerHttpTransport::new(&endpoint)?;
         crate::sync_engine::revoke_member_and_rotate_epoch(rt, &transport, &target_device_id)
     })
@@ -3294,6 +3295,38 @@ pub async fn recover_sync_from_shamir(
     Ok(rep)
 }
 
+pub(crate) fn emit_sync_success(
+    app: &AppHandle,
+    shared: &Mutex<Option<VaultRuntime>>,
+    pool: &Mutex<ReadPool>,
+    report: &crate::sync_engine::SyncCycleReport,
+) {
+    let content_changed = report.pulled_commits > 0
+        || report.applied_normal_ops > 0
+        || report.applied_confidential_ops > 0;
+    if content_changed && let Ok(mut readers) = pool.lock() {
+        readers.clear();
+    }
+    let pending = shared.lock().ok().and_then(|mut guard| {
+        let rt = guard.as_mut()?;
+        crate::sync_engine::get_sync_activity(rt)
+            .ok()
+            .map(|s| s.pending_outbox_ops)
+    });
+    let _ = app.emit(
+        "vault:sync-state",
+        serde_json::json!({
+            "phase": "synced",
+            "headSeq": report.head_seq,
+            "pendingOps": pending,
+            "pulledCommits": report.pulled_commits,
+            "contentChanged": content_changed,
+            "conflictBackupsCreated": report.conflict_backups_created,
+            "quotaPausedReason": report.quota_paused_reason,
+        }),
+    );
+}
+
 #[tauri::command]
 pub async fn run_sync_now(
     app: AppHandle,
@@ -3302,66 +3335,38 @@ pub async fn run_sync_now(
     wait_for_runtime_init(&state.init_gate)?;
     let shared = Arc::clone(&state.inner);
     let pool = Arc::clone(&state.read_pool);
-
     let _ = app.emit("vault:sync-state", serde_json::json!({ "phase": "syncing" }));
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let sender = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let endpoint = {
             let mut guard = shared
                 .lock()
                 .map_err(|_| AppError::Database("Vault state lock poisoned".into()))?;
             let rt = guard.as_mut().ok_or(AppError::VaultLocked)?;
             rt.crypto.touch();
-            crate::sync_engine::get_sync_status(rt)?.worker_endpoint
+            crate::sync_engine::get_worker_endpoint(rt)?
         };
         let transport = crate::sync_engine::WorkerHttpTransport::new(&endpoint)?;
-        match crate::sync_engine::sync_now_shared(
+        let report = crate::sync_engine::sync_now_shared(
             &shared,
             &transport,
             crate::sync_engine::BlobSyncPolicy::EagerAll,
-        ) {
-            Ok(rep) => {
-                if rep.pulled_commits > 0
-                    || rep.applied_normal_ops > 0
-                    || rep.applied_confidential_ops > 0
-                {
-                    if let Ok(mut rp) = pool.lock() {
-                        rp.clear();
-                    }
-                }
-                let pending_after = shared
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.as_mut().and_then(|rt| crate::sync_engine::get_sync_status(rt).ok()))
-                    .map(|s| s.pending_outbox_ops)
-                    .unwrap_or(0);
-                let _ = app.emit(
-                    "vault:sync-state",
-                    serde_json::json!({
-                        "phase": "synced",
-                        "headSeq": rep.head_seq,
-                        "pendingOps": pending_after,
-                        "pulledCommits": rep.pulled_commits,
-                        "conflictBackupsCreated": rep.conflict_backups_created,
-                        "quotaPausedReason": rep.quota_paused_reason,
-                    }),
-                );
-                Ok(rep)
-            }
-            Err(err) => {
-                let _ = app.emit(
-                    "vault:sync-state",
-                    serde_json::json!({
-                        "phase": "offline",
-                        "error": err.to_string(),
-                    }),
-                );
-                Err(err)
-            }
-        }
+        )?;
+        emit_sync_success(&sender, &shared, &pool, &report);
+        Ok(report)
     })
     .await
-    .map_err(|e| AppError::Io(format!("Sync task join error: {e}")))?
+    .map_err(|e| AppError::Io(format!("Sync task join error: {e}")))
+    .and_then(|result| result);
+
+    if let Err(err) = &result {
+        let _ = app.emit(
+            "vault:sync-state",
+            serde_json::json!({ "phase": "offline", "error": err.to_string() }),
+        );
+    }
+    result
 }
 
 // ============================================================================

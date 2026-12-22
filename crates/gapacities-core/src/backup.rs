@@ -98,16 +98,13 @@ fn read_retained_blobs_manifest(
     })?;
     let aad = format!("gapacities:retained_blobs:v2:{gen_name}");
     let raw = security::decrypt_token_to_bytes(vmk.as_bytes(), token.trim(), aad.as_bytes())?;
-    if !raw.len().is_multiple_of(16) {
+    let (ids, remainder) = raw.as_chunks::<16>();
+    if !remainder.is_empty() {
         return Err(AppError::Integrity(
             "Corrupted retained_blobs.gbin byte length".into(),
         ));
     }
-    let mut out = Vec::with_capacity(raw.len() / 16);
-    for chunk in raw.chunks_exact(16) {
-        out.push(security::bytes_to_hex(chunk));
-    }
-    Ok(out)
+    Ok(ids.iter().map(|id| security::bytes_to_hex(id)).collect())
 }
 
 /// Collect the union of all `blob_id`s pinned by non-active snapshot generations in `vault-v2/vaults/`.

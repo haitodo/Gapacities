@@ -1,5 +1,5 @@
 import { api } from "../api/client";
-import type { AssetOwnerScope, CachedMediaAsset, MediaAssetPayload } from "../types/models";
+import type { AssetOwnerScope, CachedMediaAsset } from "../types/models";
 
 const MAX_CACHE_ENTRIES = 120;
 const MAX_CACHE_BYTES = 64 * 1024 * 1024; // 64 MiB strict byte budget
@@ -8,7 +8,6 @@ const textDecoder = new TextDecoder("utf-8");
 const assetCache = new Map<string, CachedMediaAsset>();
 const inflight = new Map<string, Promise<CachedMediaAsset>>();
 let totalCachedBytes = 0;
-let cacheGeneration = 0;
 
 function revokeAssetUrl(url: string): void {
   if (url.startsWith("blob:") && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
@@ -38,7 +37,7 @@ export function buildScopedImageCacheKey(
   scope: AssetOwnerScope,
   sizeClass: "thumb384" | "view2048" = "thumb384",
 ): string {
-  return `scoped:${scope.spaceId}:${scope.ownerKind}:${scope.ownerId ?? ""}:${scope.assetId}:${sizeClass}`;
+  return JSON.stringify([scope.spaceId, scope.ownerKind, scope.ownerId, scope.assetId, sizeClass]);
 }
 
 function getByCacheKey(cacheKey: string): CachedMediaAsset | undefined {
@@ -66,7 +65,7 @@ function putByCacheKey(cacheKey: string, asset: CachedMediaAsset): void {
 }
 
 export function getCachedImageAsset(mediaId: string): CachedMediaAsset | undefined {
-  return getByCacheKey(mediaId);
+  return getByCacheKey(`asset:${mediaId}`);
 }
 
 export function getCachedScopedImage(
@@ -76,20 +75,8 @@ export function getCachedScopedImage(
   return getByCacheKey(buildScopedImageCacheKey(scope, sizeClass));
 }
 
-export function primeImageAssetCache(asset: CachedMediaAsset, cacheKey?: string): void {
-  putByCacheKey(cacheKey ?? asset.id, asset);
-}
-
-export function primeImageAssetFromBlob(asset: MediaAssetPayload, blob: Blob, cacheKey?: string): CachedMediaAsset {
-  const objectUrl = URL.createObjectURL(blob);
-  const entry: CachedMediaAsset = { ...asset, sizeBytes: blob.size || asset.sizeBytes, objectUrl };
-  primeImageAssetCache(entry, cacheKey);
-  return entry;
-}
-
 /** Wipe all cached image Blob URLs immediately on vault lock, space switch, or backup restore (zero decrypted image residue). */
 export function clearImageAssetCache(): void {
-  cacheGeneration += 1;
   for (const entry of assetCache.values()) {
     revokeAssetUrl(entry.objectUrl);
   }
@@ -103,14 +90,13 @@ interface RawPacketHeader {
   filename?: string;
   displayName?: string;
   mimeType?: string;
-  sizeBytes?: number;
   sha256?: string;
   width?: number;
   height?: number;
   isAnimatedSource?: boolean;
 }
 
-function decodeBinaryPacket(buffer: ArrayBuffer): CachedMediaAsset {
+function decodeBinaryPacket(buffer: ArrayBuffer, expectedId: string): CachedMediaAsset {
   if (buffer.byteLength < 4) {
     throw new Error("Truncated binary media packet");
   }
@@ -121,7 +107,11 @@ function decodeBinaryPacket(buffer: ArrayBuffer): CachedMediaAsset {
   }
   const metaSlice = new Uint8Array(buffer, 4, metaLen);
   const meta = JSON.parse(textDecoder.decode(metaSlice)) as RawPacketHeader;
+  if (meta.id !== expectedId) throw new Error("Unexpected media asset ID");
   const rawBytes = new Uint8Array(buffer, 4 + metaLen);
+  if (rawBytes.length === 0 || rawBytes.length > MAX_CACHE_BYTES) {
+    throw new Error("Invalid image size");
+  }
   const mimeType = meta.mimeType || "image/png";
   const blob = new Blob([rawBytes], { type: mimeType });
   const objectUrl = URL.createObjectURL(blob);
@@ -129,7 +119,7 @@ function decodeBinaryPacket(buffer: ArrayBuffer): CachedMediaAsset {
     id: meta.id,
     filename: meta.displayName || meta.filename || "image.png",
     mimeType,
-    sizeBytes: rawBytes.byteLength || meta.sizeBytes || 0,
+    sizeBytes: rawBytes.byteLength,
     sha256: meta.sha256 || meta.id,
     objectUrl,
     width: meta.width,
@@ -138,65 +128,41 @@ function decodeBinaryPacket(buffer: ArrayBuffer): CachedMediaAsset {
   };
 }
 
-export async function loadScopedImageCached(
-  scope: AssetOwnerScope,
-  sizeClass: "thumb384" | "view2048" = "thumb384",
+async function loadCached(
+  cacheKey: string,
+  assetId: string,
+  fetchPacket: () => Promise<ArrayBuffer>,
 ): Promise<CachedMediaAsset> {
-  const cacheKey = buildScopedImageCacheKey(scope, sizeClass);
   const cached = getByCacheKey(cacheKey);
   if (cached) return cached;
 
   const existing = inflight.get(cacheKey);
   if (existing) return existing;
 
-  const genAtStart = cacheGeneration;
-  const promise = api
-    .getScopedImageBinary(scope, sizeClass)
-    .then((buffer) => {
-      const asset = decodeBinaryPacket(buffer);
-      inflight.delete(cacheKey);
-      if (genAtStart !== cacheGeneration) {
-        revokeAssetUrl(asset.objectUrl);
-        throw new Error("Media cache invalidated");
-      }
-      putByCacheKey(cacheKey, asset);
-      return asset;
-    })
-    .catch((err) => {
-      inflight.delete(cacheKey);
-      throw err;
-    });
-
-  inflight.set(cacheKey, promise);
-  return promise;
+  const request = fetchPacket().then((buffer) => {
+    // A lock or space switch can invalidate this request and start another for the same key.
+    if (inflight.get(cacheKey) !== request) throw new Error("Media cache invalidated");
+    const asset = decodeBinaryPacket(buffer, assetId);
+    putByCacheKey(cacheKey, asset);
+    return asset;
+  });
+  inflight.set(cacheKey, request);
+  try {
+    return await request;
+  } finally {
+    if (inflight.get(cacheKey) === request) inflight.delete(cacheKey);
+  }
 }
 
-export async function loadImageAssetCached(mediaId: string): Promise<CachedMediaAsset> {
-  const cached = getCachedImageAsset(mediaId);
-  if (cached) return cached;
+export function loadScopedImageCached(
+  scope: AssetOwnerScope,
+  sizeClass: "thumb384" | "view2048" = "thumb384",
+): Promise<CachedMediaAsset> {
+  return loadCached(buildScopedImageCacheKey(scope, sizeClass), scope.assetId, () =>
+    api.getScopedImageBinary(scope, sizeClass),
+  );
+}
 
-  const existing = inflight.get(mediaId);
-  if (existing) return existing;
-
-  const genAtStart = cacheGeneration;
-  const promise = api
-    .getImageBinary(mediaId)
-    .then((buffer) => {
-      const asset = decodeBinaryPacket(buffer);
-      inflight.delete(mediaId);
-      // If vault locked/restored while fetch was in flight, revoke immediately and do not cache!
-      if (genAtStart !== cacheGeneration) {
-        revokeAssetUrl(asset.objectUrl);
-        throw new Error("Media cache invalidated");
-      }
-      primeImageAssetCache(asset, mediaId);
-      return asset;
-    })
-    .catch((err) => {
-      inflight.delete(mediaId);
-      throw err;
-    });
-
-  inflight.set(mediaId, promise);
-  return promise;
+export function loadImageAssetCached(mediaId: string): Promise<CachedMediaAsset> {
+  return loadCached(`asset:${mediaId}`, mediaId, () => api.getImageBinary(mediaId));
 }

@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -282,74 +284,47 @@ pub fn build_literal_text_rich_ast(raw_text: &str) -> Value {
     Value::Array(nodes)
 }
 
+/// Walk complete inline chips, advancing only at UTF-8 boundaries.
+pub(crate) fn inline_chips<'a>(
+    mut content: &'a str,
+    marker: &'static str,
+) -> impl Iterator<Item = &'a str> {
+    std::iter::from_fn(move || {
+        let (_, after) = content.split_once(marker)?;
+        let (inner, tail) = after.split_once("]]")?;
+        content = tail;
+        Some(inner)
+    })
+}
+
+fn labeled_ids<'a>(content: &'a str, marker: &'static str) -> impl Iterator<Item = &'a str> {
+    inline_chips(content, marker).filter_map(|chip| chip.split_once('|').map(|(id, _)| id))
+}
+
+fn unique_ids<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    ids.map(str::trim)
+        .filter(|id| !id.is_empty() && seen.insert(*id))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Extract `@[[objectId|label]]` target object IDs from canonical Markdown content.
 pub fn extract_inline_mention_ids(content: &str) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
-    let bytes = content.as_bytes();
-    let mut i = 0usize;
-    while i + 4 < bytes.len() {
-        if bytes[i] == b'@' && bytes.get(i + 1) == Some(&b'[') && bytes.get(i + 2) == Some(&b'[') {
-            if let Some(end_rel) = content[i + 3..].find("]]") {
-                let inner = &content[i + 3..i + 3 + end_rel];
-                if let Some((oid, _label)) = inner.split_once('|') {
-                    let clean = oid.trim();
-                    if !clean.is_empty() && !ids.iter().any(|x| x == clean) {
-                        ids.push(clean.to_string());
-                    }
-                }
-                i += 3 + end_rel + 2;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    ids
+    unique_ids(labeled_ids(content, "@[["))
 }
 
-/// Extract stable `tag_id`s from `#[[tagId|label]]` tokens in Markdown content AND `props.rich` AST.
+/// Extract stable tag IDs from the text first, then from any additional rich nodes.
 pub fn extract_inline_tag_ids(content: &str, props: &Value) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
-    // 1. Check `#[[tag_id|label]]` in content
-    let bytes = content.as_bytes();
-    let mut i = 0usize;
-    while i + 4 < bytes.len() {
-        if &bytes[i..i + 3] == b"#[" && bytes.get(i + 2) == Some(&b'[') {
-            // unreachable branch guard; check `#[[` directly below
-        }
-        if bytes[i] == b'#' && bytes.get(i + 1) == Some(&b'[') && bytes.get(i + 2) == Some(&b'[') {
-            if let Some(end_rel) = content[i + 3..].find("]]") {
-                let inner = &content[i + 3..i + 3 + end_rel];
-                if let Some((tid, _label)) = inner.split_once('|') {
-                    let clean = tid.trim();
-                    if !clean.is_empty() && !ids.iter().any(|x| x == clean) {
-                        ids.push(clean.to_string());
-                    }
-                }
-                i += 3 + end_rel + 2;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    // 2. Check `props.rich` tag nodes
-    if let Some(arr) = props.get("rich").and_then(|v| v.as_array()) {
-        for item in arr {
-            if item.get("type").and_then(|v| v.as_str()) == Some("tag")
-                && let Some(tid) = item
-                    .get("attrs")
-                    .and_then(|a| a.get("tagId"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                && !ids.iter().any(|x| x == tid)
-            {
-                ids.push(tid.to_string());
-            }
-        }
-    }
-    ids
+    let rich = props
+        .get("rich")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("tag"))
+        .filter_map(|item| item.get("attrs")?.get("tagId")?.as_str());
+    unique_ids(labeled_ids(content, "#[[").chain(rich))
 }
-
 /// Strip `#[[tagId|label]]` and `@[[objId|label]]` into clean human-readable `#label` and `@label`
 /// for plain-text export, excerpts, and FTS5 indexing.
 pub fn expand_structured_chips_to_display(input: &str, tag_names: Option<&std::collections::HashMap<String, String>>) -> String {
@@ -395,6 +370,18 @@ pub fn expand_structured_chips_to_display(input: &str, tag_names: Option<&std::c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chips_keep_first_seen_order_and_ignore_duplicates_or_incomplete_labels() {
+        let text = "雪@[[a|先]] #[[ t |タグ]] @[[a|再]] #[[x|次]] @[[b|後]] #[[未完";
+        let props = json!({"rich":[
+            {"type":"tag","attrs":{"tagId":" t "}},
+            {"type":"tag","attrs":{"tagId":"y"}}
+        ]});
+        assert_eq!(extract_inline_mention_ids(text), ["a", "b"]);
+        assert_eq!(extract_inline_tag_ids(text, &props), ["t", "x", "y"]);
+        assert!(extract_inline_mention_ids("@[[missing-label]]").is_empty());
+    }
 
     #[test]
     fn canonical_inline_ast_serializes_mentions_id_tags_and_nested_marks_identically() {

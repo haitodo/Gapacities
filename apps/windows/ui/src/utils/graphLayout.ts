@@ -1,6 +1,7 @@
 import type { GraphEdge, GraphNode, GraphPayload } from "../types/models";
 
 export interface SimNode extends GraphNode {
+  readonly radius: number;
   x: number;
   y: number;
   vx: number;
@@ -241,7 +242,6 @@ class BarnesHutTree {
 
   applyRepulsion(
     nodes: SimNode[],
-    radii: Float64Array,
     alpha: number,
     repulsion: number,
     softeningSq: number,
@@ -255,7 +255,7 @@ class BarnesHutTree {
       const node = nodes[i];
       const nx = node.x;
       const ny = node.y;
-      const nr = radii[i];
+      const nr = node.radius;
       let fx = 0;
       let fy = 0;
 
@@ -285,7 +285,7 @@ class BarnesHutTree {
             fx += dx * inv;
             fy += dy * inv;
 
-            const minSep = nr + radii[b] + 10;
+            const minSep = nr + nodes[b].radius + 10;
             if (distSq < minSep * minSep) {
               const dist = Math.sqrt(distSq);
               const push = ((minSep - dist) / dist) * collideFactor;
@@ -568,6 +568,7 @@ export function initializeSimNodes(
 
     simNodes[i] = {
       ...rawNodes[i],
+      radius: getGraphNodeRadius(rawNodes[i]),
       x,
       y,
       vx: 0,
@@ -605,10 +606,6 @@ export function stepGraphSimulation(
 
   const cfg = opts.config ?? DEFAULT_GRAPH_PHYSICS;
   const softeningSq = cfg.softening * cfg.softening;
-  const radii = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
-    radii[i] = getGraphNodeRadius(nodes[i]);
-  }
 
   // 1. Center gravity (balances 2D 1/r repulsion uniformly)
   const gravAlpha = cfg.gravity * alpha;
@@ -624,7 +621,7 @@ export function stepGraphSimulation(
     const collideFactor = 0.28 * alpha;
     for (let i = 0; i < n; i++) {
       const a = nodes[i];
-      const ar = radii[i];
+      const ar = a.radius;
       for (let j = i + 1; j < n; j++) {
         const b = nodes[j];
         const dx = a.x - b.x;
@@ -647,7 +644,7 @@ export function stepGraphSimulation(
         let fx = dx * inv;
         let fy = dy * inv;
 
-        const minSep = ar + radii[j] + 10;
+        const minSep = ar + b.radius + 10;
         if (distSq < minSep * minSep) {
           const dist = Math.sqrt(distSq);
           const push = ((minSep - dist) / dist) * collideFactor;
@@ -663,7 +660,7 @@ export function stepGraphSimulation(
     }
   } else {
     sharedTree.build(nodes);
-    sharedTree.applyRepulsion(nodes, radii, alpha, cfg.repulsion, softeningSq);
+    sharedTree.applyRepulsion(nodes, alpha, cfg.repulsion, softeningSq);
   }
 
   // 3. Degree-normalized link spring forces (stable even for 100+ degree hubs)

@@ -8,6 +8,28 @@ import {
 } from "../templateVars";
 
 describe("flushRegistry enqueueObjectSave", () => {
+  it("keeps a later edit behind an already running save, even if that save fails", async () => {
+    const order: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => { started = resolve; });
+    const first = enqueueObjectSave("in-flight", async () => {
+      started();
+      await gate;
+      order.push("first");
+      throw new Error("failed");
+    });
+    await running;
+    const second = enqueueObjectSave("in-flight", async () => {
+      order.push("second");
+    });
+    release();
+    await expect(first).rejects.toThrow("failed");
+    await second;
+    expect(order).toEqual(["first", "second"]);
+  });
+
   it("serializes saves for the same key in FIFO order", async () => {
     const order: number[] = [];
     const p1 = enqueueObjectSave("tpl:fifo_test", async () => {

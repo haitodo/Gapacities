@@ -70,6 +70,7 @@ import {
   registerFlushHandler,
   subscribeObjectUpdated,
 } from "../utils/flushRegistry";
+import { PendingEdits } from "../utils/pendingEdits";
 import { getTagBadgeStyle, getTypeBadgeStyle } from "../utils/palette";
 import {
   resolveObjectTypeUiConfig,
@@ -349,8 +350,11 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
   const titleSaveTimer = useRef<number | null>(null);
   const subtitleSaveTimer = useRef<number | null>(null);
   const propSaveTimersRef = useRef<Record<string, number>>({});
-  const pendingMetaRef = useRef<{ id: string; title?: string; subtitle?: string } | null>(null);
-  const pendingPropsRef = useRef<{ id: string; values: Record<string, unknown> } | null>(null);
+  const [metadataEdits] = useState(() => new PendingEdits<{
+    title: string;
+    subtitle: string;
+    properties: Record<string, unknown>;
+  }>());
   const [propDrafts, setPropDrafts] = useState<Record<string, string>>({});
   const detailRef = useRef<ObjectDetail | null>(detail);
   const objectIdRef = useRef<string>(effectiveObjectId);
@@ -410,29 +414,14 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
       }
 
       const curObj = curDetail.object;
-      const pendingMeta = pendingMetaRef.current?.id === draftId ? pendingMetaRef.current : null;
-      const pendingProps =
-        pendingPropsRef.current?.id === draftId ? pendingPropsRef.current.values : null;
-
-      const rawTitle =
-        overrides?.title !== undefined
-          ? overrides.title
-          : pendingMeta?.title !== undefined
-            ? pendingMeta.title
-            : titleRef.current;
-      const finalTitle = rawTitle.trim() ? rawTitle.trim() : t("common.untitled");
-      const finalSubtitle =
-        overrides?.subtitle !== undefined
-          ? overrides.subtitle
-          : pendingMeta?.subtitle !== undefined
-            ? pendingMeta.subtitle
-            : subtitleRef.current;
-      const finalProperties =
-        overrides?.properties !== undefined
-          ? overrides.properties
-          : pendingProps && Object.keys(pendingProps).length > 0
-            ? { ...(curObj.properties || {}), ...pendingProps }
-            : curObj.properties || {};
+      const edits = metadataEdits.current;
+      const rawTitle = overrides?.title ?? edits.title ?? titleRef.current;
+      const finalTitle = rawTitle.trim() || t("common.untitled");
+      const finalSubtitle = overrides?.subtitle ?? edits.subtitle ?? subtitleRef.current;
+      const finalProperties = overrides?.properties ?? {
+        ...curObj.properties,
+        ...edits.properties,
+      };
       const finalBlocks: BlockInput[] =
         overrides?.blocks ??
         editorRef.current?.getCurrentBlocks() ??
@@ -486,38 +475,12 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
           setPersistedId(created.object.id);
           setSourceTemplateId(null);
           setDetail(created);
+          metadataEdits.acknowledge(edits);
           if (!silentSync) {
-            setTitle(created.object.title);
-            setSubtitle(created.object.subtitle);
+            if (metadataEdits.current.title === undefined) setTitle(created.object.title);
+            if (metadataEdits.current.subtitle === undefined) setSubtitle(created.object.subtitle);
           }
           setTypeCfg(resolveObjectTypeUiConfig(findObjType(created.object.typeId)));
-
-          // Preserve any newer keystrokes typed while createObject was in flight, rebinding their target ID
-          if (pendingMetaRef.current?.id === draftId) {
-            const nextPending: { id: string; title?: string; subtitle?: string } = {
-              id: created.object.id,
-            };
-            if (
-              pendingMetaRef.current.title !== undefined &&
-              pendingMetaRef.current.title !== rawTitle
-            ) {
-              nextPending.title = pendingMetaRef.current.title;
-            }
-            if (
-              pendingMetaRef.current.subtitle !== undefined &&
-              pendingMetaRef.current.subtitle !== finalSubtitle
-            ) {
-              nextPending.subtitle = pendingMetaRef.current.subtitle;
-            }
-            pendingMetaRef.current =
-              nextPending.title !== undefined || nextPending.subtitle !== undefined
-                ? nextPending
-                : null;
-          }
-          if (pendingPropsRef.current?.id === draftId) {
-            pendingPropsRef.current = null;
-          }
-
           onMaterializedRef.current?.(draftId, created);
           onDetailLoaded(created);
           notifyObjectUpdated(created);
@@ -536,97 +499,8 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
       materializeRef.current = { draftId, promise: work };
       return work;
     },
-    [findObjType, lang, onBootstrapRefresh, onDetailLoaded, onToast, t],
+    [findObjType, lang, metadataEdits, onBootstrapRefresh, onDetailLoaded, onToast, t],
   );
-
-  const flushPendingMeta = useCallback(async () => {
-    clearPendingMetaTimers();
-
-    const pending = pendingMetaRef.current;
-    const pendingProps = pendingPropsRef.current;
-    pendingMetaRef.current = null;
-    pendingPropsRef.current = null;
-    if (!pending && !pendingProps) return;
-
-    const targetId = pending?.id ?? pendingProps!.id;
-    const isTargetDraft =
-      isDraftRef.current && draftSpecRef.current?.draftId === targetId;
-
-    if (isTargetDraft) {
-      const titleChanged =
-        pending?.title !== undefined &&
-        pending.title.trim() !== draftInitialTitleRef.current.trim();
-      const subtitleChanged =
-        pending?.subtitle !== undefined &&
-        pending.subtitle !== draftInitialSubtitleRef.current;
-      const propsChanged = Boolean(
-        pendingProps && Object.keys(pendingProps.values).length > 0,
-      );
-      if (!titleChanged && !subtitleChanged && !propsChanged) {
-        return;
-      }
-      await ensureMaterialized(
-        {
-          ...(titleChanged ? { title: pending!.title } : {}),
-          ...(subtitleChanged ? { subtitle: pending!.subtitle } : {}),
-          ...(propsChanged
-            ? {
-                properties: {
-                  ...(detailRef.current?.object.properties || {}),
-                  ...pendingProps!.values,
-                },
-              }
-            : {}),
-        },
-        true,
-      );
-      return;
-    }
-
-    await enqueueObjectSave(targetId, async () => {
-      try {
-        const liveDetail = detailRef.current?.object.id === targetId ? detailRef.current : null;
-        const expectedRevision = liveDetail?.object.revision;
-        const mergedProps =
-          pendingProps && pendingProps.id === targetId && Object.keys(pendingProps.values).length > 0
-            ? { ...(liveDetail?.object.properties || {}), ...pendingProps.values }
-            : undefined;
-        const updated = await api.updateObjectMeta({
-          id: targetId,
-          expectedRevision,
-          ...(pending?.title !== undefined ? { title: pending.title || t("common.untitled") } : {}),
-          ...(pending?.subtitle !== undefined ? { subtitle: pending.subtitle } : {}),
-          ...(mergedProps ? { properties: mergedProps } : {}),
-        });
-        if (detailRef.current?.object.id === updated.object.id && objectIdRef.current === updated.object.id) {
-          detailRef.current = updated;
-          setDetail(updated);
-          onDetailLoaded(updated);
-        }
-        notifyObjectUpdated(updated);
-        onBootstrapRefresh();
-      } catch {
-        // ignore on teardown
-      }
-    });
-  }, [clearPendingMetaTimers, ensureMaterialized, onDetailLoaded, onBootstrapRefresh, t]);
-
-  useEffect(() => {
-    return registerFlushHandler(viewKeyRef.current, flushPendingMeta);
-  }, [flushPendingMeta]);
-
-  // Close popovers on Escape
-  useEffect(() => {
-    if (!activePopover) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setActivePopover(null);
-        setChangeTypeOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [activePopover]);
 
   const load = useCallback(async (overrideId?: string) => {
     const targetId = overrideId ?? persistedIdRef.current;
@@ -675,6 +549,71 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
       }
     }
   }, [findObjType, onDetailLoaded, onToast, lang]);
+
+  // Retain each patch until the database acknowledges it. A flush racing with draft
+  // creation waits for the real ID and only sends fields not included in the create.
+  const flushPendingMeta = useCallback(async (syncInputs = false) => {
+    clearPendingMetaTimers();
+    if (materializeRef.current && !(await materializeRef.current.promise)) return;
+    if (!metadataEdits.hasPending()) return;
+    if (isDraftRef.current) {
+      await ensureMaterialized(undefined, !syncInputs);
+      return;
+    }
+
+    const targetId = objectIdRef.current;
+    await metadataEdits.save(() => enqueueObjectSave(targetId, async () => {
+      if (!metadataEdits.hasPending()) return true;
+      const edits = metadataEdits.current;
+      const live = detailRef.current?.object;
+      if (live?.id !== targetId) return false;
+      try {
+        const updated = await api.updateObjectMeta({
+          id: targetId,
+          expectedRevision: live.revision,
+          ...(edits.title !== undefined ? { title: edits.title || t("common.untitled") } : {}),
+          ...(edits.subtitle !== undefined ? { subtitle: edits.subtitle } : {}),
+          ...(edits.properties ? { properties: { ...live.properties, ...edits.properties } } : {}),
+        });
+        metadataEdits.acknowledge(edits);
+        if (objectIdRef.current === updated.object.id) {
+          detailRef.current = updated;
+          setDetail(updated);
+          if (syncInputs) {
+            if (edits.title !== undefined && metadataEdits.current.title === undefined) setTitle(updated.object.title);
+            if (edits.subtitle !== undefined && metadataEdits.current.subtitle === undefined) setSubtitle(updated.object.subtitle);
+          }
+          onDetailLoaded(updated);
+        }
+        notifyObjectUpdated(updated);
+        onBootstrapRefresh();
+        return true;
+      } catch (error) {
+        if (extractErrorCode(error) === "CONFLICT") {
+          metadataEdits.acknowledge(edits);
+          if (objectIdRef.current === targetId) void load(targetId);
+        }
+        onToast(extractErrorMessage(error, lang), "error");
+        return false;
+      }
+    }));
+  }, [clearPendingMetaTimers, ensureMaterialized, lang, load, metadataEdits, onDetailLoaded, onBootstrapRefresh, onToast, t]);
+
+  useEffect(() => {
+    return registerFlushHandler(viewKeyRef.current, flushPendingMeta, metadataEdits.hasPending);
+  }, [flushPendingMeta, metadataEdits]);
+  // Close popovers on Escape
+  useEffect(() => {
+    if (!activePopover) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setActivePopover(null);
+        setChangeTypeOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [activePopover]);
 
   const loadDraft = useCallback(
     async (spec: ObjectDraftSpec) => {
@@ -801,18 +740,14 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
         });
       detailRef.current = updated;
       setDetail(updated);
-      if (!pendingMetaRef.current?.title) {
-        setTitle(updated.object.title);
-      }
-      if (!pendingMetaRef.current?.subtitle) {
-        setSubtitle(updated.object.subtitle);
-      }
+      if (metadataEdits.current.title === undefined) setTitle(updated.object.title);
+      if (metadataEdits.current.subtitle === undefined) setSubtitle(updated.object.subtitle);
       if (blocksChanged && !document.activeElement?.closest(".block-editor")) {
         setEditorRemountKey((k) => k + 1);
       }
       onDetailLoaded(updated);
     });
-  }, [activeObjectId, onDetailLoaded]);
+  }, [activeObjectId, metadataEdits, onDetailLoaded]);
 
   useEffect(() => {
     if (detail) {
@@ -866,8 +801,8 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
             detailRef.current = updated;
             setDetail(updated);
             if (!silentSync) {
-              setTitle(updated.object.title);
-              setSubtitle(updated.object.subtitle);
+              if (metadataEdits.current.title === undefined) setTitle(updated.object.title);
+              if (metadataEdits.current.subtitle === undefined) setSubtitle(updated.object.subtitle);
             }
             setTypeCfg(resolveObjectTypeUiConfig(findObjType(updated.object.typeId)));
             onDetailLoaded(updated);
@@ -886,7 +821,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
         }
       });
     },
-    [ensureMaterialized, findObjType, onDetailLoaded, onBootstrapRefresh, onToast, lang, load],
+    [ensureMaterialized, findObjType, metadataEdits, onDetailLoaded, onBootstrapRefresh, onToast, lang, load],
   );
 
   // Stable callbacks & memoized lists for BlockEditor
@@ -1025,102 +960,22 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     onTypeUiConfigChanged?.();
   };
 
-  const clearPendingMetaField = (field: "title" | "subtitle") => {
-    if (pendingMetaRef.current?.id === obj.id) {
-      delete pendingMetaRef.current[field];
-      if (
-        pendingMetaRef.current.title === undefined &&
-        pendingMetaRef.current.subtitle === undefined
-      ) {
-        pendingMetaRef.current = null;
-      }
-    }
-  };
-
-  const handleTitleChange = (val: string) => {
-    setTitle(val);
-    if (isDraftRef.current && val.trim() === draftInitialTitleRef.current.trim()) {
-      if (titleSaveTimer.current) {
-        window.clearTimeout(titleSaveTimer.current);
-        titleSaveTimer.current = null;
-      }
-      clearPendingMetaField("title");
+  const editTextField = (field: "title" | "subtitle", value: string) => {
+    const isTitle = field === "title";
+    const timer = isTitle ? titleSaveTimer : subtitleSaveTimer;
+    if (isTitle) setTitle(value);
+    else setSubtitle(value);
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    const unchanged = isTitle
+      ? value.trim() === draftInitialTitleRef.current.trim()
+      : value === draftInitialSubtitleRef.current;
+    if (isDraftRef.current && !materializeRef.current && unchanged) {
+      metadataEdits.discard(field);
+      timer.current = null;
       return;
     }
-    pendingMetaRef.current = {
-      ...(pendingMetaRef.current || { id: obj.id }),
-      id: obj.id,
-      title: val,
-    };
-    if (titleSaveTimer.current) window.clearTimeout(titleSaveTimer.current);
-    titleSaveTimer.current = window.setTimeout(() => {
-      titleSaveTimer.current = null;
-      clearPendingMetaField("title");
-      void updateMeta({ id: obj.id, title: val || t("common.untitled") }, true);
-    }, 450);
-  };
-
-  const commitTitleNow = (silentSync: boolean) => {
-    if (titleSaveTimer.current) {
-      window.clearTimeout(titleSaveTimer.current);
-      titleSaveTimer.current = null;
-    }
-    const hadPending = pendingMetaRef.current?.id === obj.id && pendingMetaRef.current.title !== undefined;
-    const targetVal = hadPending ? pendingMetaRef.current!.title! : title;
-    clearPendingMetaField("title");
-    if (isDraftRef.current) {
-      if (hadPending && targetVal.trim() !== draftInitialTitleRef.current.trim()) {
-        void updateMeta({ id: obj.id, title: targetVal.trim() || t("common.untitled") }, silentSync);
-      }
-      return;
-    }
-    const finalTitle = targetVal || t("common.untitled");
-    if (hadPending || finalTitle !== obj.title) {
-      void updateMeta({ id: obj.id, title: finalTitle }, silentSync);
-    }
-  };
-
-  const handleSubtitleChange = (val: string) => {
-    setSubtitle(val);
-    if (isDraftRef.current && val === draftInitialSubtitleRef.current) {
-      if (subtitleSaveTimer.current) {
-        window.clearTimeout(subtitleSaveTimer.current);
-        subtitleSaveTimer.current = null;
-      }
-      clearPendingMetaField("subtitle");
-      return;
-    }
-    pendingMetaRef.current = {
-      ...(pendingMetaRef.current || { id: obj.id }),
-      id: obj.id,
-      subtitle: val,
-    };
-    if (subtitleSaveTimer.current) window.clearTimeout(subtitleSaveTimer.current);
-    subtitleSaveTimer.current = window.setTimeout(() => {
-      subtitleSaveTimer.current = null;
-      clearPendingMetaField("subtitle");
-      void updateMeta({ id: obj.id, subtitle: val }, true);
-    }, 450);
-  };
-
-  const commitSubtitleNow = (silentSync: boolean) => {
-    if (subtitleSaveTimer.current) {
-      window.clearTimeout(subtitleSaveTimer.current);
-      subtitleSaveTimer.current = null;
-    }
-    const hadPending =
-      pendingMetaRef.current?.id === obj.id && pendingMetaRef.current.subtitle !== undefined;
-    const targetVal = hadPending ? pendingMetaRef.current!.subtitle! : subtitle;
-    clearPendingMetaField("subtitle");
-    if (isDraftRef.current) {
-      if (hadPending && targetVal !== draftInitialSubtitleRef.current) {
-        void updateMeta({ id: obj.id, subtitle: targetVal }, silentSync);
-      }
-      return;
-    }
-    if (hadPending || targetVal !== obj.subtitle) {
-      void updateMeta({ id: obj.id, subtitle: targetVal }, silentSync);
-    }
+    metadataEdits.update({ [field]: value });
+    timer.current = window.setTimeout(() => void flushPendingMeta(), 450);
   };
 
   const handleOpenHistory = async () => {
@@ -1217,14 +1072,14 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
       if (isDraftRef.current && draftSpecRef.current) {
         const draftId = draftSpecRef.current.draftId;
         clearPendingMetaTimers();
-        pendingMetaRef.current = null;
-        pendingPropsRef.current = null;
+        const appliedEdits = metadataEdits.current;
         const titleOverride = titleRef.current.trim() || null;
         const created = await api.createObjectFromTemplate(
           tpl.id,
           titleOverride,
           detailRef.current?.object.dailyDate ?? null,
         );
+        metadataEdits.acknowledge(appliedEdits);
         persistedIdRef.current = created.object.id;
         isDraftRef.current = false;
         objectIdRef.current = created.object.id;
@@ -1280,24 +1135,15 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     }
   };
 
-  const handlePropChange = (key: string, value: unknown) => {
-    if (propSaveTimersRef.current[key]) {
-      window.clearTimeout(propSaveTimersRef.current[key]);
-      delete propSaveTimersRef.current[key];
-    }
-    if (pendingPropsRef.current?.id === obj.id) {
-      delete pendingPropsRef.current.values[key];
-      if (Object.keys(pendingPropsRef.current.values).length === 0) {
-        pendingPropsRef.current = null;
-      }
-    }
-    const baseProps = detailRef.current?.object.id === obj.id
-      ? detailRef.current.object.properties || {}
-      : obj.properties || {};
-    const nextProps = { ...baseProps, [key]: value };
-    updateMeta({ id: obj.id, properties: nextProps });
+  const setPendingPropValue = (key: string, value: unknown) => {
+    if (Object.is(metadataEdits.current.properties?.[key], value)) return;
+    metadataEdits.update({ properties: { ...metadataEdits.current.properties, [key]: value } });
   };
 
+  const handlePropChange = (key: string, value: unknown) => {
+    setPendingPropValue(key, value);
+    void flushPendingMeta();
+  };
   const clearPropDraft = (key: string) => {
     setPropDrafts((prev) => {
       if (!(key in prev)) return prev;
@@ -1307,38 +1153,18 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     });
   };
 
-  const setPendingPropValue = (key: string, parsedVal: unknown) => {
-    if (!pendingPropsRef.current || pendingPropsRef.current.id !== obj.id) {
-      pendingPropsRef.current = { id: obj.id, values: {} };
-    }
-    pendingPropsRef.current.values[key] = parsedVal;
+  const commitPropDraft = (key: string) => {
+    clearPropDraft(key);
+    if (metadataEdits.current.properties?.[key] !== undefined) void flushPendingMeta();
   };
 
   const handleNumberPropDraft = (key: string, raw: string) => {
     setPropDrafts((prev) => ({ ...prev, [key]: raw }));
     const parsed = raw === "" ? null : Number(raw);
-    if (raw !== "" && Number.isNaN(parsed)) return;
+    if (parsed !== null && !Number.isFinite(parsed)) return;
     setPendingPropValue(key, parsed);
     if (propSaveTimersRef.current[key]) window.clearTimeout(propSaveTimersRef.current[key]);
-    propSaveTimersRef.current[key] = window.setTimeout(() => {
-      delete propSaveTimersRef.current[key];
-      handlePropChange(key, parsed);
-      clearPropDraft(key);
-    }, 300);
-  };
-
-  const commitTextPropDraft = (key: string, raw: string, trim: boolean, currentStr: string) => {
-    const finalVal = trim ? raw.trim() : raw;
-    if (pendingPropsRef.current?.id === obj.id) {
-      delete pendingPropsRef.current.values[key];
-      if (Object.keys(pendingPropsRef.current.values).length === 0) {
-        pendingPropsRef.current = null;
-      }
-    }
-    clearPropDraft(key);
-    if (finalVal !== currentStr) {
-      handlePropChange(key, finalVal);
-    }
+    propSaveTimersRef.current[key] = window.setTimeout(() => commitPropDraft(key), 300);
   };
 
   const handleToggleTag = (tagId: string) => {
@@ -1634,16 +1460,14 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     setActivePopover(null);
     if (isDraftRef.current && draftSpecRef.current) {
       clearPendingMetaTimers();
-      pendingMetaRef.current = null;
-      pendingPropsRef.current = null;
+      metadataEdits.clear();
       onDiscardDraftRef.current?.(draftSpecRef.current.draftId);
       return;
     }
     try {
       await api.softDeleteObject(obj.id);
       clearPendingMetaTimers();
-      pendingMetaRef.current = null;
-      pendingPropsRef.current = null;
+      metadataEdits.clear();
       onToast(t("object.toast.movedToTrash", { title: obj.title }), "info");
       onBootstrapRefresh();
       onDeleted(obj.id);
@@ -1812,7 +1636,10 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
         style={vertical ? { marginTop: 10, marginBottom: 8 } : undefined}
       >
         {schema.map((prop) => {
-          const val = obj.properties?.[prop.key];
+          const pending = metadataEdits.current.properties;
+          const val = pending && Object.hasOwn(pending, prop.key)
+            ? pending[prop.key]
+            : obj.properties?.[prop.key];
           const strVal = val !== undefined && val !== null ? String(val) : "";
           const propMenuKey = `prop:${prop.key}` as const;
 
@@ -2070,18 +1897,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
                     value={prop.key in propDrafts ? propDrafts[prop.key] : strVal}
                     placeholder={t("common.empty")}
                     onChange={(e) => handleNumberPropDraft(prop.key, e.target.value)}
-                    onBlur={(e) => {
-                      if (propSaveTimersRef.current[prop.key]) {
-                        window.clearTimeout(propSaveTimersRef.current[prop.key]);
-                        delete propSaveTimersRef.current[prop.key];
-                      }
-                      const raw = e.target.value;
-                      clearPropDraft(prop.key);
-                      const parsed = raw === "" ? null : Number(raw);
-                      if ((raw === "" || !Number.isNaN(parsed)) && raw !== strVal) {
-                        handlePropChange(prop.key, parsed);
-                      }
-                    }}
+                    onBlur={() => commitPropDraft(prop.key)}
                   />
                 ) : prop.propType === "rating" ? (
                   (() => {
@@ -2193,7 +2009,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
                               e.currentTarget.blur();
                             }
                           }}
-                          onBlur={(e) => commitTextPropDraft(prop.key, e.target.value, true, strVal)}
+                          onBlur={() => commitPropDraft(prop.key)}
                         />
                         {parsedUrl.url && looksLikeUrl(parsedUrl.url) && (
                           <button
@@ -2226,7 +2042,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
                         e.currentTarget.blur();
                       }
                     }}
-                    onBlur={(e) => commitTextPropDraft(prop.key, e.target.value, false, strVal)}
+                    onBlur={() => commitPropDraft(prop.key)}
                   />
                 )}
               </div>
@@ -2628,19 +2444,19 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
         className="object-title-input"
         value={title}
         placeholder={t("common.untitled")}
-        onChange={(e) => handleTitleChange(e.target.value)}
+        onChange={(e) => editTextField("title", e.target.value)}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing) return;
           if (e.key === "Enter") {
             e.preventDefault();
-            commitTitleNow(true);
+            void flushPendingMeta();
             editorRef.current?.focusFirstBlock();
           } else if (e.key === "ArrowDown") {
             e.preventDefault();
             subtitleInputRef.current?.focus();
           }
         }}
-        onBlur={() => commitTitleNow(false)}
+        onBlur={() => void flushPendingMeta(true)}
       />
 
       <input
@@ -2653,19 +2469,19 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
             ? t("object.subtitlePlaceholder.weblink")
             : t("object.subtitlePlaceholder.default")
         }
-        onChange={(e) => handleSubtitleChange(e.target.value)}
+        onChange={(e) => editTextField("subtitle", e.target.value)}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing) return;
           if (e.key === "Enter" || e.key === "ArrowDown") {
             e.preventDefault();
-            commitSubtitleNow(true);
+            void flushPendingMeta();
             editorRef.current?.focusFirstBlock();
           } else if (e.key === "ArrowUp") {
             e.preventDefault();
             titleInputRef.current?.focus();
           }
         }}
-        onBlur={() => commitSubtitleNow(false)}
+        onBlur={() => void flushPendingMeta(true)}
       />
     </>
   );
@@ -2722,6 +2538,7 @@ export const ObjectView: React.FC<ObjectViewProps> = ({
     return (
       <div style={{ marginBottom: 14 }}>
         <FileAttachmentCard
+          key={primaryFileAsset.id}
           spaceId={obj.spaceId}
           ownerKind="object"
           ownerId={obj.id}

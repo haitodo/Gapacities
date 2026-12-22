@@ -3,89 +3,116 @@ import type { ObjectDetail } from "../types/models";
 type FlushFn = () => Promise<void>;
 type ObjectUpdateListener = (detail: ObjectDetail) => void;
 
-const flushers = new Map<string, FlushFn>();
+const flushers = new Map<string, { flush: FlushFn; hasPending?: () => boolean }>();
 const objectUpdateListeners = new Set<ObjectUpdateListener>();
 const objectSaveQueues = new Map<string, Promise<unknown>>();
-const activeSaveKeys = new Set<string>();
+let invokingKey: string | undefined;
 
 /**
  * Serialize all mutating saves (block writes & meta updates) for the same objectId
  * so rapid consecutive edits never collide on optimistic-concurrency revision checks.
  *
- * Includes a re-entrancy guard (`activeSaveKeys`) so if an active save callback
- * invokes `enqueueObjectSave` for the same key, it runs inline rather than
- * self-deadlocking behind its own unsettled queue tail.
+ * Only a direct, synchronous call from fn is re-entrant. While fn awaits IPC,
+ * an edit from another event must join the queue and wait for the new revision.
+ * After an await, perform any follow-up work within fn without re-enqueueing it.
  */
 export function enqueueObjectSave<T>(objectId: string, fn: () => Promise<T>): Promise<T> {
-  if (activeSaveKeys.has(objectId)) {
-    return Promise.resolve().then(fn);
-  }
-  const prev = objectSaveQueues.get(objectId) ?? Promise.resolve();
-  const next = prev.catch(() => {}).then(async () => {
-    activeSaveKeys.add(objectId);
+  const invoke = () => {
+    invokingKey = objectId;
     try {
-      return await fn();
+      return fn();
     } finally {
-      activeSaveKeys.delete(objectId);
+      invokingKey = undefined;
     }
-  });
-  const tail = next.catch(() => {});
-  objectSaveQueues.set(objectId, tail);
-  void tail.finally(() => {
-    if (objectSaveQueues.get(objectId) === tail) {
-      objectSaveQueues.delete(objectId);
-    }
-  });
+  };
+  if (invokingKey === objectId) return Promise.resolve().then(invoke);
+
+  const prev = objectSaveQueues.get(objectId) ?? Promise.resolve();
+  const next = prev.then(invoke, invoke);
+  const finish = () => {
+    if (objectSaveQueues.get(objectId) === next) objectSaveQueues.delete(objectId);
+  };
+  objectSaveQueues.set(objectId, next);
+  void next.then(finish, finish);
   return next;
 }
 
 /** Register a pending-save flush handler (e.g., BlockEditor, ObjectView title/subtitle). */
-export function registerFlushHandler(key: string, fn: FlushFn): () => void {
-  flushers.set(key, fn);
+export function registerFlushHandler(key: string, flush: FlushFn, hasPending?: () => boolean): () => void {
+  const handler = { flush, hasPending };
+  flushers.set(key, handler);
   return () => {
-    if (flushers.get(key) === fn) {
+    if (flushers.get(key) === handler) {
       flushers.delete(key);
     }
   };
 }
 
-/**
- * Flush every active editor/form with pending debounced writes AND drain all in-flight
- * `objectSaveQueues` (including saves triggered by recently unmounted editors) before
- * route switch, lock, or window close.
- */
-export async function flushAllPendingSaves(timeoutMs = 3000): Promise<void> {
-  const work = (async () => {
-    const flusherTasks = Array.from(flushers.values()).map((fn) =>
-      Promise.resolve()
-        .then(() => fn())
-        .catch((err) => {
-          console.error("[flushRegistry] flusher failed:", err);
-        }),
-    );
-    if (flusherTasks.length > 0) {
-      await Promise.allSettled(flusherTasks);
+async function drainSaves(timeoutMs: number): Promise<boolean> {
+  let expired = false;
+  const work = async () => {
+    const tasks: Promise<unknown>[] = Array.from(objectSaveQueues.values());
+    for (const { flush } of flushers.values()) {
+      tasks.push(Promise.resolve().then(flush));
     }
-    // Drain any in-flight per-object save queues (including unmounted editors & saves enqueued above)
-    for (let pass = 0; pass < 3 && objectSaveQueues.size > 0; pass++) {
-      const pendingQueues = Array.from(objectSaveQueues.values());
-      await Promise.allSettled(pendingQueues);
+    let batch = tasks;
+    let failed = false;
+    // Flushing a title or draft can enqueue additional writes, even after an editor unmounts.
+    while (batch.length && !expired) {
+      const results = await Promise.allSettled(batch);
+      if (results.some((result) => result.status === "rejected")) failed = true;
+      batch = Array.from(objectSaveQueues.values());
     }
-  })();
+    if (expired || failed) return false;
+    // A caught error can restore a draft. Typing can also have resumed while IPC was pending.
+    for (const { hasPending } of flushers.values()) {
+      if (hasPending?.()) return false;
+    }
+    return true;
+  };
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
-    await Promise.race([
-      work,
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
+    return await Promise.race([
+      work(),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => {
+          expired = true;
+          resolve(false);
+        }, timeoutMs);
       }),
     ]);
   } finally {
-    if (timer !== null) {
-      clearTimeout(timer);
-    }
+    if (timer !== null) clearTimeout(timer);
   }
+}
+
+/** Navigation and vault locking retain their bounded, best-effort flush. */
+export async function flushAllPendingSaves(timeoutMs = 3000): Promise<void> {
+  await drainSaves(timeoutMs);
+}
+
+/** Tauri destroys the window for each close event that isn't explicitly prevented. */
+export function createWindowCloseHandler(
+  destroy: () => Promise<void>,
+  warn: () => void,
+  timeoutMs = 3000,
+) {
+  let closing = false;
+  return async (event: { preventDefault: () => void }) => {
+    event.preventDefault();
+    if (closing) return;
+    closing = true;
+    try {
+      if (await drainSaves(timeoutMs)) {
+        await destroy();
+      } else {
+        warn();
+      }
+    } finally {
+      closing = false;
+    }
+  };
 }
 
 /** Notify all mounted panes (ObjectView, CalendarView, RightSidePanel) when an object is saved/mutated. */

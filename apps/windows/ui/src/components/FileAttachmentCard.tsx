@@ -36,9 +36,7 @@ import type {
   TextPreviewPayload,
 } from "../types/models";
 import {
-  getCachedImageAsset,
   getCachedScopedImage,
-  loadImageAssetCached,
   loadScopedImageCached,
 } from "../utils/mediaCache";
 
@@ -681,6 +679,7 @@ export const FileAttachmentCard: React.FC<FileAttachmentCardProps> = React.memo(
  * Supports confidential notes, animated source badge, Lightbox zoom, Save As, and 1-click File Object promotion.
  */
 export const ScopedImageBlock: React.FC<{
+  pendingReference: boolean;
   spaceId: string;
   ownerKind?: "object" | "template";
   objectId: string;
@@ -694,6 +693,7 @@ export const ScopedImageBlock: React.FC<{
   onBootstrapRefresh?: () => void;
   onToast: (msg: string, kind?: "info" | "success" | "error") => void;
 }> = React.memo(({
+  pendingReference,
   spaceId,
   ownerKind = "object",
   objectId,
@@ -713,22 +713,16 @@ export const ScopedImageBlock: React.FC<{
     [spaceId, ownerKind, objectId, mediaId],
   );
   const [asset, setAsset] = useState<CachedMediaAsset | null>(
-    () => getCachedScopedImage(scope, "view2048") ?? getCachedImageAsset(mediaId) ?? null,
+    () => pendingReference ? null : getCachedScopedImage(scope, "view2048") ?? null,
   );
   const [error, setError] = useState<string | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
 
   useEffect(() => {
-    if (!mediaId) return;
+    if (pendingReference || !mediaId) return;
     let alive = true;
     setError(null);
-    const cached = getCachedScopedImage(scope, "view2048") ?? getCachedImageAsset(mediaId);
-    if (cached) {
-      setAsset(cached);
-      return;
-    }
     loadScopedImageCached(scope, "view2048")
-      .catch(() => loadImageAssetCached(mediaId))
       .then((loaded) => {
         if (alive) setAsset(loaded);
       })
@@ -738,7 +732,7 @@ export const ScopedImageBlock: React.FC<{
     return () => {
       alive = false;
     };
-  }, [scope, mediaId, lang]);
+  }, [scope, mediaId, pendingReference, lang]);
 
   const handleQuickSaveAs = async () => {
     try {
@@ -769,7 +763,7 @@ export const ScopedImageBlock: React.FC<{
     }
   };
 
-  if (error) {
+  if (error && !pendingReference) {
     return (
       <div className="block-callout warning">
         <AlertTriangle size={15} />
@@ -777,7 +771,7 @@ export const ScopedImageBlock: React.FC<{
       </div>
     );
   }
-  if (!asset) {
+  if (pendingReference || !asset) {
     return <div className="skeleton-box" style={{ height: 180, width: "100%", borderRadius: 10 }} />;
   }
 

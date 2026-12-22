@@ -315,20 +315,22 @@ pub(super) fn extract_object_asset_slots(
     }
     for b in blocks {
         if matches!(b.block_type, "image" | "attachment")
-            && let Ok(v) = serde_json::from_str::<Value>(b.plain_props)
+            && let Ok(props) = serde_json::from_str::<Value>(b.plain_props)
+            && let Some(aid) = block_asset_id(&props)
         {
-            let aid_opt = v
-                .get("assetId")
-                .and_then(|x| x.as_str())
-                .or_else(|| v.get("mediaId").and_then(|x| x.as_str()))
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(aid) = aid_opt {
-                slots.push((format!("block:{}", b.id), aid.to_string()));
-            }
+            slots.push((format!("block:{}", b.id), aid.to_string()));
         }
     }
     slots
+}
+
+pub(super) fn block_asset_id(props: &Value) -> Option<&str> {
+    props
+        .get("assetId")
+        .and_then(Value::as_str)
+        .or_else(|| props.get("mediaId").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
 }
 
 pub(super) struct PreparedBlockRef<'a> {
@@ -348,98 +350,90 @@ pub(super) fn sync_object_asset_refs_conn(
     desired_slots: &[(String, String)],
     hlc: &str,
 ) -> AppResult<()> {
-    let expected_prot = i64::from(is_confidential);
-
-    // Validate every target asset belongs to `(space_id, expected_prot)`
-    {
-        let mut check_stmt = conn.prepare_cached(
-            "SELECT EXISTS(
-                SELECT 1 FROM file_assets
-                WHERE id = ?1 AND space_id = ?2 AND protection = ?3
-             )",
-        )?;
-        for (_slot, aid) in desired_slots {
-            let valid: bool = check_stmt
-                .query_row(params![aid, space_id, expected_prot], |r| {
-                    Ok(r.get::<_, i64>(0)? != 0)
-                })?;
-            if !valid {
-                return Err(AppError::Validation(
-                    "指定された添付ファイルは存在しないか、スペース・機密保護区分が一致しません。".into(),
-                ));
-            }
-        }
-    }
-
-    let existing: HashMap<String, String> = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT slot_key, asset_id FROM object_asset_refs WHERE object_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![object_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        let mut m = HashMap::new();
-        for r in rows {
-            let (k, v) = r?;
-            m.insert(k, v);
-        }
-        m
-    };
-
-    let desired_map: HashMap<&str, &str> = desired_slots
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-
-    // 1. Delete detached slots
-    {
-        let mut del = conn.prepare_cached(
-            "DELETE FROM object_asset_refs WHERE object_id = ?1 AND slot_key = ?2",
-        )?;
-        for old_slot in existing.keys() {
-            if !desired_map.contains_key(old_slot.as_str()) {
-                del.execute(params![object_id, old_slot])?;
-                let ref_key = format!("{object_id}:{old_slot}");
-                record_sync_change_conn(
-                    conn,
-                    "object_asset_ref",
-                    &ref_key,
-                    Some(space_id),
-                    ChangeOp::Delete,
-                    hlc,
-                )?;
-            }
-        }
-    }
-
-    // 2. Insert or update changed slots
-    {
-        let mut ups = conn.prepare_cached(
-            "INSERT INTO object_asset_refs (object_id, slot_key, asset_id, hlc)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(object_id, slot_key) DO UPDATE SET
-                 asset_id = excluded.asset_id,
-                 hlc = excluded.hlc",
-        )?;
-        for (slot, aid) in desired_slots {
-            if existing.get(slot.as_str()).map(String::as_str) != Some(aid.as_str()) {
-                ups.execute(params![object_id, slot, aid, hlc])?;
-                let ref_key = format!("{object_id}:{slot}");
-                record_sync_change_conn(
-                    conn,
-                    "object_asset_ref",
-                    &ref_key,
-                    Some(space_id),
-                    ChangeOp::Upsert,
-                    hlc,
-                )?;
-            }
-        }
-    }
-
-    Ok(())
+    apply_object_asset_refs_conn(
+        conn,
+        space_id,
+        object_id,
+        is_confidential,
+        desired_slots,
+        Some(hlc),
+    )
 }
 
+/// Local edits require every file to be present and enqueue sync changes. A remote merge
+/// can reference a file from a later pack, and must not echo the merge into the outbox.
+pub(super) fn apply_object_asset_refs_conn(
+    conn: &Connection,
+    space_id: &str,
+    object_id: &str,
+    is_confidential: bool,
+    desired_slots: &[(String, String)],
+    local_hlc: Option<&str>,
+) -> AppResult<()> {
+    let mut check = conn.prepare_cached(
+        "SELECT 1 FROM file_assets WHERE id = ?1 AND space_id = ?2 AND protection = ?3",
+    )?;
+    let mut desired = HashMap::with_capacity(desired_slots.len());
+    for (slot, asset) in desired_slots {
+        if check.exists(params![asset, space_id, is_confidential])? {
+            desired.insert(slot.as_str(), asset.as_str());
+        } else if local_hlc.is_some() {
+            return Err(AppError::Validation(
+                "指定された添付ファイルは存在しないか、スペース・機密保護区分が一致しません。"
+                    .into(),
+            ));
+        }
+    }
+
+    let mut stmt = conn
+        .prepare_cached("SELECT slot_key, asset_id FROM object_asset_refs WHERE object_id = ?1")?;
+    let existing = stmt
+        .query_map([object_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+    let record = |slot: &str, op: ChangeOp| -> AppResult<()> {
+        if let Some(hlc) = local_hlc {
+            record_sync_change_conn(
+                conn,
+                "object_asset_ref",
+                &format!("{object_id}:{slot}"),
+                Some(space_id),
+                op,
+                hlc,
+            )?;
+        }
+        Ok(())
+    };
+    let mut delete = conn
+        .prepare_cached("DELETE FROM object_asset_refs WHERE object_id = ?1 AND slot_key = ?2")?;
+    for slot in existing.keys() {
+        if !desired.contains_key(slot.as_str()) {
+            delete.execute(params![object_id, slot])?;
+            record(slot, ChangeOp::Delete)?;
+        }
+    }
+    let mut upsert = conn.prepare_cached(
+        "INSERT INTO object_asset_refs (object_id, slot_key, asset_id, hlc)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(object_id, slot_key) DO UPDATE SET
+             asset_id = excluded.asset_id, hlc = excluded.hlc",
+    )?;
+    for (slot, asset) in desired_slots {
+        if desired.get(slot.as_str()) != Some(&asset.as_str()) || existing.get(slot) == Some(asset)
+        {
+            continue;
+        }
+        upsert.execute(params![
+            object_id,
+            slot,
+            asset,
+            local_hlc.unwrap_or_default()
+        ])?;
+        record(slot, ChangeOp::Upsert)?;
+    }
+    Ok(())
+}
 /// Record structured `revision_asset_refs` for a newly created `object_revisions` row.
 pub(super) fn sync_revision_asset_refs_conn(
     conn: &Connection,
@@ -1599,35 +1593,38 @@ impl Database {
             .max(0) as u64
     }
 
-    /// Background / maintenance GC sweep:
-    /// 1. Removes unreferenced `file_assets` queued in `gc_candidates`.
-    /// 2. Transitions unreferenced `blobs` NOT pinned by `snapshot_retained_blobs` or `active_lease_blobs`
-    ///    into `'deleting'`, removes `.gblob` from disk, and finalizes deletion idempotently.
+    // A queued operation can outlive the file asset, its last reference, or the entire space.
+    // Its encrypted payload still needs the original file until publication succeeds.
+    pub(super) fn pending_sync_blobs(&self) -> AppResult<HashSet<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT dep.value FROM sync_outbox o, json_each(o.blob_deps_json) dep
+             WHERE o.published_commit_seq IS NULL AND o.blob_deps_json <> '[]'",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Remove unused assets, then reclaim files not retained by snapshots, leases or pending sync.
     pub fn run_gc_sweep(
         &mut self,
         snapshot_retained_blobs: &HashSet<String>,
         active_lease_blobs: &HashSet<String>,
     ) -> AppResult<usize> {
-        // Resume any prior interrupted `'deleting'` blobs first
-        let pending_deleting: Vec<String> = {
+        let pending_uploads = self.pending_sync_blobs()?;
+        let retained = |id: &str| {
+            snapshot_retained_blobs.contains(id)
+                || active_lease_blobs.contains(id)
+                || pending_uploads.contains(id)
+        };
+
+        // Include interrupted deletions in the same idempotent cleanup as new orphans.
+        let mut to_unlink: Vec<String> = {
             let mut stmt = self
                 .conn
                 .prepare_cached("SELECT blob_id FROM blobs WHERE state = 'deleting'")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
+            rows.collect::<rusqlite::Result<_>>()?
         };
-        let mut reclaimed = 0usize;
-        for bid in pending_deleting {
-            if !snapshot_retained_blobs.contains(&bid) && !active_lease_blobs.contains(&bid) {
-                let _ = blob_store::remove_gblob_file(&self.vault_dir, &bid);
-                let hlc = self.hlc.tick();
-                let tx = self.conn.transaction()?;
-                tx.execute("DELETE FROM blobs WHERE blob_id = ?1 AND state = 'deleting'", params![&bid])?;
-                record_sync_change_conn(&tx, "blob", &bid, None, ChangeOp::Delete, &hlc)?;
-                tx.commit()?;
-                reclaimed += 1;
-            }
-        }
 
         let candidates: Vec<String> = {
             let mut stmt = self
@@ -1640,40 +1637,31 @@ impl Database {
             let hlc = self.hlc.tick();
             let tx = self.conn.transaction()?;
             {
-                let mut in_use_stmt = tx.prepare_cached(
-                    "SELECT
-                        EXISTS(SELECT 1 FROM object_asset_refs WHERE asset_id = ?1)
-                        OR EXISTS(SELECT 1 FROM revision_asset_refs WHERE asset_id = ?1)
-                        OR EXISTS(SELECT 1 FROM template_asset_refs WHERE asset_id = ?1)
-                        OR EXISTS(SELECT 1 FROM objects WHERE cover_media_id = ?1)
-                        OR EXISTS(SELECT 1 FROM object_templates WHERE cover_media_id = ?1)",
+                let mut delete_unused = tx.prepare_cached(
+                    "DELETE FROM file_assets WHERE id = ?1
+                       AND NOT EXISTS(SELECT 1 FROM object_asset_refs WHERE asset_id = ?1)
+                       AND NOT EXISTS(SELECT 1 FROM revision_asset_refs WHERE asset_id = ?1)
+                       AND NOT EXISTS(SELECT 1 FROM template_asset_refs WHERE asset_id = ?1)
+                       AND NOT EXISTS(SELECT 1 FROM objects WHERE cover_media_id = ?1)
+                       AND NOT EXISTS(SELECT 1 FROM object_templates WHERE cover_media_id = ?1)
+                     RETURNING space_id",
                 )?;
-                let mut get_blob_stmt = tx.prepare_cached(
-                    "SELECT space_id FROM file_assets WHERE id = ?1",
-                )?;
-                let mut del_asset_stmt =
-                    tx.prepare_cached("DELETE FROM file_assets WHERE id = ?1")?;
                 let mut dequeue_stmt =
                     tx.prepare_cached("DELETE FROM gc_candidates WHERE asset_id = ?1")?;
 
                 for aid in &candidates {
-                    let still_referenced: bool =
-                        in_use_stmt.query_row(params![aid], |r| Ok(r.get::<_, i64>(0)? != 0))?;
-                    if !still_referenced {
-                        if let Some(sid) = get_blob_stmt
-                            .query_row(params![aid], |r| r.get::<_, String>(0))
-                            .optional()?
-                        {
-                            del_asset_stmt.execute(params![aid])?;
-                            record_sync_change_conn(
-                                &tx,
-                                "file_asset",
-                                aid,
-                                Some(&sid),
-                                ChangeOp::Delete,
-                                &hlc,
-                            )?;
-                        }
+                    if let Some(sid) = delete_unused
+                        .query_row([aid], |row| row.get::<_, String>(0))
+                        .optional()?
+                    {
+                        record_sync_change_conn(
+                            &tx,
+                            "file_asset",
+                            aid,
+                            Some(&sid),
+                            ChangeOp::Delete,
+                            &hlc,
+                        )?;
                     }
                     dequeue_stmt.execute(params![aid])?;
                 }
@@ -1687,15 +1675,16 @@ impl Database {
                 "SELECT b.blob_id
                  FROM blobs b
                  WHERE b.state = 'ready'
-                   AND NOT EXISTS (SELECT 1 FROM file_assets a WHERE a.blob_id = b.blob_id)
-                 LIMIT 500",
+                   AND NOT EXISTS (SELECT 1 FROM file_assets a WHERE a.blob_id = b.blob_id)",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
+            // Pinned rows must not occupy every slot in the sweep indefinitely.
+            rows.filter(|row| !row.as_ref().is_ok_and(|id| retained(id)))
+                .take(500)
+                .collect::<rusqlite::Result<_>>()?
         };
 
-        // Exclusively transition unpinned orphan blobs to `'deleting'` before unlinking files
-        let mut to_unlink: Vec<String> = Vec::new();
+        // Exclusively transition unpinned orphan blobs to 'deleting' before unlinking files.
         if !orphan_ready_blobs.is_empty() {
             let tx = self.conn.transaction()?;
             {
@@ -1705,9 +1694,6 @@ impl Database {
                        AND NOT EXISTS(SELECT 1 FROM file_assets WHERE blob_id = ?1)",
                 )?;
                 for bid in orphan_ready_blobs {
-                    if snapshot_retained_blobs.contains(&bid) || active_lease_blobs.contains(&bid) {
-                        continue;
-                    }
                     let changed = mark_deleting.execute(params![&bid])?;
                     if changed > 0 {
                         to_unlink.push(bid);
@@ -1717,8 +1703,12 @@ impl Database {
             tx.commit()?;
         }
 
+        let mut reclaimed = 0;
         for bid in to_unlink {
-            let _ = blob_store::remove_gblob_file(&self.vault_dir, &bid);
+            // A file can still be in use on Windows. Keep 'deleting' so the next sweep retries.
+            if retained(&bid) || blob_store::remove_gblob_file(&self.vault_dir, &bid).is_err() {
+                continue;
+            }
             let hlc = self.hlc.tick();
             let tx = self.conn.transaction()?;
             tx.execute(
@@ -1747,11 +1737,12 @@ impl Database {
         if !blobs_root.is_dir() {
             return Ok(0);
         }
-        let db_blobs: HashSet<String> = {
+        let mut db_blobs: HashSet<String> = {
             let mut stmt = self.conn.prepare_cached("SELECT blob_id FROM blobs")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<HashSet<_>>>()?
         };
+        db_blobs.extend(self.pending_sync_blobs()?);
 
         let mut reclaimed = 0usize;
         for shard in std::fs::read_dir(&blobs_root)?.flatten() {

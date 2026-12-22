@@ -757,9 +757,11 @@ export interface SyncStateEventPayload {
   headSeq?: number;
   pendingOps?: number;
   pulledCommits?: number;
+  contentChanged?: boolean;
   conflictBackupsCreated?: number;
   quotaPausedReason?: string | null;
   error?: string;
+  missingAttachment?: string | null;
 }
 
 // ---------- Cloudflare R2 & Workers Free Tier Monitor ----------

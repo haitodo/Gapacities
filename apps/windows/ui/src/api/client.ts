@@ -54,6 +54,7 @@ import type {
 export interface ApiErrorShape {
   code?: string;
   message: string;
+  missingAttachment?: string;
 }
 
 export function extractErrorCode(err: unknown): string | undefined {
@@ -66,7 +67,13 @@ export function extractErrorCode(err: unknown): string | undefined {
 export function extractErrorMessage(err: unknown, lang?: Language): string {
   if (typeof err === "string") return err;
   if (err && typeof err === "object" && "message" in err) {
-    return String((err as ApiErrorShape).message);
+    const error = err as ApiErrorShape;
+    if (error.code === "MISSING_SYNC_ATTACHMENT" && error.missingAttachment) {
+      return translate(lang ?? loadLanguage(), "settings.sync.missingAttachment", {
+        file: error.missingAttachment,
+      });
+    }
+    return String(error.message);
   }
   return translate(lang ?? loadLanguage(), "common.unexpectedError");
 }

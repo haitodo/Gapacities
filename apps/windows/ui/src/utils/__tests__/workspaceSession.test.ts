@@ -121,9 +121,10 @@ describe("workspaceSession persister", () => {
     await persister.flush();
     expect(saved).toHaveLength(0);
 
-    // Same payload can now be retried cleanly because the failed write cleared the dedup cache
-    persister.schedule(p1);
+    // Closing again must retry, even with no intervening user input.
+    expect(persister.hasPending()).toBe(true);
     await persister.flush();
+    expect(persister.hasPending()).toBe(false);
     expect(saved).toEqual([p1]);
 
     // Reset before debounce fires drops stale write cleanly

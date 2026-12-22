@@ -8,7 +8,6 @@ import {
   DEFAULT_GRAPH_PHYSICS,
   buildSimEdges,
   computeFitCamera,
-  getGraphNodeRadius,
   precomputeGraphLayout,
   stepGraphSimulation,
   type GraphCamera,
@@ -480,7 +479,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
         }
 
         const dimmed = hoveredId !== null && !connectedSet.has(n.id);
-        const radius = getGraphNodeRadius(n);
+        const radius = n.radius;
         ctx.globalAlpha = dimmed ? 0.18 : 1;
 
         ctx.beginPath();
@@ -510,7 +509,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
       // Draw hovered node & crisp screen-readable label last so it always sits on top
       if (hoveredNode) {
         const n = hoveredNode;
-        const radius = getGraphNodeRadius(n);
+        const radius = n.radius;
         ctx.globalAlpha = 1;
 
         ctx.beginPath();
@@ -646,7 +645,7 @@ export const GraphView: React.FC<GraphViewProps> = ({
     let bestDistSq = Infinity;
     for (let i = activeNodes.length - 1; i >= 0; i--) {
       const n = activeNodes[i];
-      const r = Math.max(getGraphNodeRadius(n) + 5, minWorldHitR);
+      const r = Math.max(n.radius + 5, minWorldHitR);
       const dx = n.x - wx;
       const dy = n.y - wy;
       const distSq = dx * dx + dy * dy;

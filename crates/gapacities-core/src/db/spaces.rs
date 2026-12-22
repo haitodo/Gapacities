@@ -215,7 +215,7 @@ impl Database {
     /// - Removes all FTS5 index entries belonging to the space and updates persisted `activeSpaceId`
     ///   / `workspaceSession` settings when they pointed at the deleted space.
     /// - Unlinks physical `.gblob` files ONLY when `snapshot_retained_blobs` was verified cleanly
-    ///   (`Some(...)`) and the blob is neither snapshot-pinned nor actively leased.
+    ///   (`Some(...)`) and no snapshot, active lease or pending upload needs the file.
     pub fn delete_space(
         &mut self,
         input: DeleteSpaceInput,
@@ -321,6 +321,7 @@ impl Database {
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
 
+        let pending_uploads = self.pending_sync_blobs()?;
         let removed_objects = object_rows.len() as i64;
         let removed_file_assets = asset_ids.len() as i64;
         let hlc = self.hlc.tick();
@@ -502,12 +503,13 @@ impl Database {
         compact_unpaired_tombstones_conn(&tx, 5000)?;
         tx.commit()?;
 
-        // 7. Reclaim physical `.gblob` files ONLY when snapshot retention was cleanly verified
-        //    and the blob is neither snapshot-pinned nor actively leased.
+        // 7. Reclaim only files that no longer need to be retained.
         let mut reclaimed_blobs = 0usize;
         if let Some(retained) = snapshot_retained_blobs {
             for bid in &blob_ids {
-                if !retained.contains(bid) && !active_lease_blobs.contains(bid)
+                if !retained.contains(bid)
+                    && !active_lease_blobs.contains(bid)
+                    && !pending_uploads.contains(bid)
                     && blob_store::remove_gblob_file(&self.vault_dir, bid).is_ok()
                 {
                     reclaimed_blobs += 1;

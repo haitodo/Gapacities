@@ -12,10 +12,10 @@ use crate::sync_primitives::{
 };
 
 use super::helpers::{
-    count_words_bilingual, decrypt_field_if_encrypted, decrypt_field_or_placeholder,
+    BlockText, ObjectText, decrypt_field_if_encrypted, decrypt_field_or_placeholder,
     encrypt_field_if_conf, extract_property_links, finalize_object_summary, iso_to_local_ymd,
     load_blocks_conn, local_today_ymd, map_raw_object_summary, new_id, normalize_iso_timestamp,
-    now_iso, prepare_blocks_payload, strip_inline_markdown, sync_object_links_conn,
+    insert_object_links_conn, now_iso, prepare_blocks_payload, strip_inline_markdown, sync_object_links_conn,
     truncate_snippet,
 };
 use super::media::{
@@ -23,8 +23,8 @@ use super::media::{
     PreparedBlockRef,
 };
 use super::search::{
-    delete_object_fts_conn, normalize_search_text, rebuild_object_fts_conn, to_unigram_hex,
-    write_object_fts_conn,
+    confidential_match, delete_object_fts_conn, load_object_text_conn, normalize_search_text, rebuild_object_fts_conn,
+    search_tokens, unigram_query, write_object_fts_conn,
 };
 use super::Database;
 
@@ -65,6 +65,43 @@ fn mask_confidential_file_in_list(summary: &mut ObjectSummary) {
         summary.title = "機密ファイル".to_string();
         summary.subtitle.clear();
     }
+}
+
+/// Metadata updates do not change block references. Avoid loading and reserializing
+/// the whole document, including confidential blocks, for a pin or cover change.
+fn update_metadata_assets(
+    conn: &rusqlite::Connection,
+    existing: &ObjectSummary,
+    cover_id: Option<&str>,
+    properties: &Value,
+    hlc: &str,
+) -> AppResult<()> {
+    let mut desired = extract_object_asset_slots(cover_id, properties, &[]);
+    if desired
+        == extract_object_asset_slots(
+            existing.cover_media_id.as_deref(),
+            &existing.properties,
+            &[],
+        )
+    {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT slot_key, asset_id FROM object_asset_refs
+         WHERE object_id = ?1 AND slot_key GLOB 'block:*'",
+    )?;
+    let blocks = stmt.query_map([&existing.id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    for slot in blocks {
+        desired.push(slot?);
+    }
+    sync_object_asset_refs_conn(
+        conn,
+        &existing.space_id,
+        &existing.id,
+        existing.is_confidential,
+        &desired,
+        hlc,
+    )
 }
 
 fn compute_object_canonical_url(
@@ -609,7 +646,6 @@ impl Database {
         let wide_mode = input.wide_mode.unwrap_or(existing.wide_mode);
         let pinned = input.pinned.unwrap_or(existing.pinned);
 
-        let props_updated = input.properties.is_some();
         let next_props_val = match input.properties {
             Some(v) => {
                 // Update per-key HLC ONLY for keys whose value changed or were deleted!
@@ -667,65 +703,14 @@ impl Database {
             &properties_plain,
         )?;
 
-        // Load current blocks so `sync_object_asset_refs_conn` preserves block slots while updating cover/props slots
-        let current_blocks = self.load_blocks(&input.id, dek)?;
-        let block_props_strs: Vec<String> = current_blocks
-            .iter()
-            .map(|b| serde_json::to_string(&b.props).unwrap_or_default())
-            .collect();
-        let block_refs: Vec<PreparedBlockRef<'_>> = current_blocks
-            .iter()
-            .zip(block_props_strs.iter())
-            .map(|(b, ps)| PreparedBlockRef {
-                id: b.id.as_str(),
-                block_type: b.block_type.as_str(),
-                plain_props: ps.as_str(),
-            })
-            .collect();
-        let desired_slots =
-            extract_object_asset_slots(cover_media_id.as_deref(), &next_props_val, &block_refs);
-
-        let updated_links_opt = if props_updated {
-            let block_inputs: Vec<BlockInput> = current_blocks
-                .iter()
-                .map(|b| BlockInput {
-                    id: Some(b.id.clone()),
-                    sort_key: Some(b.sort_key.clone()),
-                    block_type: b.block_type.clone(),
-                    content: b.content.clone(),
-                    props: b.props.clone(),
-                })
-                .collect();
-            let prep = prepare_blocks_payload(&input.id, existing.is_confidential, dek, block_inputs)?;
-            let mut merged = prep.extracted_links;
-            let link_ctx = if !prep.fts_body.trim().is_empty() {
-                prep.fts_body.as_str()
-            } else {
-                title.as_str()
-            };
-            merged.extend(extract_property_links(
-                &input.id,
-                existing.is_confidential,
-                dek,
-                &next_props_val,
-                link_ctx,
-            )?);
-            Some(merged)
-        } else {
-            None
-        };
-
         let tx = self.conn.transaction()?;
-        // Validate asset refs BEFORE mutating `objects.cover_media_id` FK
-        sync_object_asset_refs_conn(
+        update_metadata_assets(
             &tx,
-            &existing.space_id,
-            &input.id,
-            existing.is_confidential,
-            &desired_slots,
+            &existing,
+            cover_media_id.as_deref(),
+            &next_props_val,
             &hlc,
         )?;
-
         tx.prepare_cached(
             "UPDATE objects
              SET type_id = ?1, title = ?2, subtitle = ?3, icon = ?4, cover_color = ?5, cover_media_id = ?6,
@@ -750,10 +735,30 @@ impl Database {
             input.id
         ])?;
 
-        if let Some(merged_links) = updated_links_opt {
-            sync_object_links_conn(&tx, &existing.space_id, &input.id, merged_links, &now)?;
+        if ["sourceObjectId", "relatedObjectIds"]
+            .iter()
+            .any(|&key| existing.properties.get(key) != next_props_val.get(key))
+        {
+            // Preserve block links and their IDs when only a property link changes.
+            let text = load_object_text_conn(&tx, &input.id, dek)?;
+            let context = if text.fts_body.is_empty() {
+                &title
+            } else {
+                &text.fts_body
+            };
+            let links = extract_property_links(
+                &input.id,
+                existing.is_confidential,
+                dek,
+                &next_props_val,
+                context,
+            )?;
+            tx.prepare_cached(
+                "DELETE FROM object_links WHERE source_object_id = ?1 AND source_block_id IS NULL",
+            )?
+            .execute([&input.id])?;
+            insert_object_links_conn(&tx, &existing.space_id, &input.id, &links, &now)?;
         }
-
         // Pair-level differential update for `object_tags` (no full delete-and-reinsert churn!)
         if let Some(tag_ids) = input.tag_ids {
             let old_set: HashSet<&str> = existing.tag_ids.iter().map(String::as_str).collect();
@@ -1059,33 +1064,12 @@ impl Database {
             &properties_plain,
         )?;
 
-        let current_blocks = self.load_blocks(object_id, dek)?;
-        let block_props_strs: Vec<String> = current_blocks
-            .iter()
-            .map(|b| serde_json::to_string(&b.props).unwrap_or_default())
-            .collect();
-        let block_refs: Vec<PreparedBlockRef<'_>> = current_blocks
-            .iter()
-            .zip(block_props_strs.iter())
-            .map(|(b, ps)| PreparedBlockRef {
-                id: b.id.as_str(),
-                block_type: b.block_type.as_str(),
-                plain_props: ps.as_str(),
-            })
-            .collect();
-        let desired_slots = extract_object_asset_slots(
+        let tx = self.conn.transaction()?;
+        update_metadata_assets(
+            &tx,
+            &existing,
             next_cover_media_id.as_deref(),
             &next_props_val,
-            &block_refs,
-        );
-
-        let tx = self.conn.transaction()?;
-        sync_object_asset_refs_conn(
-            &tx,
-            &existing.space_id,
-            object_id,
-            existing.is_confidential,
-            &desired_slots,
             &hlc,
         )?;
         tx.prepare_cached(
@@ -1290,46 +1274,17 @@ impl Database {
             &props_plain,
         )?;
 
-        let mut plain_texts: Vec<String> = Vec::with_capacity(current_blocks.len());
-        let mut fts_parts: Vec<String> = Vec::with_capacity(current_blocks.len());
-        for b in &current_blocks {
-            let is_media = matches!(b.block_type.as_str(), "image" | "attachment");
-            let eff = if is_media { "" } else { b.content.as_str() };
-            let stripped = strip_inline_markdown(eff);
-            if !eff.trim().is_empty() {
-                plain_texts.push(stripped.clone());
-            }
-            let mut fts_line = stripped;
-            if !is_media
-                && let Some(d) = b.props.get("details").and_then(|v| v.as_str())
-            {
-                let sd = strip_inline_markdown(d);
-                if !d.trim().is_empty() {
-                    plain_texts.push(sd.clone());
-                }
-                fts_line.push(' ');
-                fts_line.push_str(&sd);
-            }
-            if let Some(cap) = b.props.get("caption").and_then(|v| v.as_str()) {
-                let sc = strip_inline_markdown(cap);
-                if !sc.trim().is_empty() {
-                    fts_line.push(' ');
-                    fts_line.push_str(&sc);
-                }
-            }
-            if !fts_line.trim().is_empty() {
-                fts_parts.push(fts_line);
-            }
+        let mut text = ObjectText::default();
+        for block in &current_blocks {
+            text.push(&BlockText::new(
+                &block.block_type,
+                &block.content,
+                &block.props,
+            ));
         }
-        let joined_plain = plain_texts.join(" ");
-        let word_count = count_words_bilingual(&joined_plain);
-        let excerpt = if confidential {
-            "[Encrypted — AES-256-GCM]".to_string()
-        } else {
-            truncate_snippet(&joined_plain, 220)
-        };
-        let fts_body = fts_parts.join("\n");
-
+        let word_count = text.word_count;
+        let excerpt = text.excerpt(confidential);
+        let fts_body = text.fts_body;
         let mut updated_blocks = Vec::with_capacity(current_blocks.len());
         for b in &current_blocks {
             let stored_content = encrypt_field_if_conf(
@@ -1651,7 +1606,7 @@ impl Database {
             &incoming_ids,
             &existing_key_map,
         );
-        for (inp, preserved_sk) in enriched_inputs.iter_mut().zip(lis_keys.into_iter()) {
+        for (inp, preserved_sk) in enriched_inputs.iter_mut().zip(lis_keys) {
             inp.sort_key = preserved_sk.map(String::from);
         }
 
@@ -2496,18 +2451,15 @@ impl Database {
         filter: ListObjectsFilter,
         dek: Option<&[u8; 32]>,
     ) -> AppResult<Vec<ObjectSummary>> {
+        const SUMMARY_COLUMNS: &str =
+            "o.id, o.space_id, o.type_id, ot.slug, ot.name, ot.icon, ot.color,
+             o.title, o.subtitle, o.icon, o.cover_color, o.cover_media_id,
+             o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
+             o.pinned, o.is_confidential, o.deleted_at, o.word_count,
+             0 AS bl_cnt, o.revision, o.created_day, o.created_at, o.updated_at";
         let mut sql = String::from(
-            "SELECT o.id, o.space_id, o.type_id, ot.slug, ot.name, ot.icon, ot.color,
-                    o.title, o.subtitle, o.icon, o.cover_color, o.cover_media_id,
-                    o.wide_mode, o.daily_date, o.properties_json, o.excerpt,
-                    o.pinned, o.is_confidential, o.deleted_at, o.word_count,
-                    0 AS bl_cnt,
-                    o.revision, o.created_day, o.created_at, o.updated_at
-             FROM objects o
-             JOIN object_types ot ON ot.id = o.type_id
-             WHERE o.space_id = ?1",
+            "FROM objects o JOIN object_types ot ON ot.id = o.type_id WHERE o.space_id = ?1",
         );
-
         let mut boxed_params: Vec<rusqlite::types::Value> =
             vec![rusqlite::types::Value::Text(filter.space_id.clone())];
 
@@ -2543,50 +2495,58 @@ impl Database {
             sql.push_str(" AND o.is_confidential = 1");
         }
 
-        let search_trimmed = filter
+        let search = filter
             .search
             .as_deref()
-            .map(|s| s.trim())
+            .map(str::trim)
             .filter(|s| !s.is_empty());
-
-        if let Some(trimmed) = search_trimmed {
-            let unigram_terms: Vec<String> = trimmed
-                .split_whitespace()
-                .map(|t| t.replace('"', ""))
-                .filter(|t| !t.is_empty())
-                .map(|t| to_unigram_hex(&t))
-                .filter(|h| !h.is_empty())
-                .map(|h| format!("\"{h}\""))
-                .collect();
-            if !include_deleted && !unigram_terms.is_empty() && trimmed.chars().count() <= 160 {
-                let uni_q = unigram_terms.join(" AND ");
-                boxed_params.push(rusqlite::types::Value::Text(uni_q));
-                let p_uni = boxed_params.len();
-                if dek.is_some() {
-                    sql.push_str(&format!(
-                        " AND (o.is_confidential = 1 OR o.rowid IN (SELECT rowid FROM objects_fts_unigram WHERE space_id = ?1 AND objects_fts_unigram MATCH ?{p_uni}))"
-                    ));
-                } else {
-                    sql.push_str(&format!(
-                        " AND o.rowid IN (SELECT rowid FROM objects_fts_unigram WHERE space_id = ?1 AND objects_fts_unigram MATCH ?{p_uni})"
-                    ));
-                }
+        let by_title = filter.sort_by.as_deref() == Some("title");
+        // Ordinary spaces can still filter, sort and paginate entirely in SQLite.
+        let has_private = (by_title || (dek.is_some() && search.is_some()))
+            && self.conn.prepare_cached(if include_deleted {
+                "SELECT 1 FROM objects WHERE space_id = ?1 AND is_confidential = 1 AND deleted_at IS NOT NULL LIMIT 1"
             } else {
-                let pattern = format!("%{}%", trimmed.replace('%', "\\%").replace('_', "\\_"));
-                boxed_params.push(rusqlite::types::Value::Text(pattern));
-                let p_like = boxed_params.len();
-                if dek.is_some() {
-                    sql.push_str(&format!(
-                        " AND (o.is_confidential = 1 OR o.title LIKE ?{p_like} ESCAPE '\\' OR o.subtitle LIKE ?{p_like} ESCAPE '\\' OR o.excerpt LIKE ?{p_like} ESCAPE '\\')"
-                    ));
+                "SELECT 1 FROM objects WHERE space_id = ?1 AND is_confidential = 1 AND deleted_at IS NULL LIMIT 1"
+            })?.exists([&filter.space_id])?;
+        let mut private_terms = Vec::new();
+        if let Some(query) = search {
+            let tokens = search_tokens(query);
+            let fts = if !include_deleted && query.chars().count() <= 160 {
+                unigram_query(&tokens)
+            } else {
+                None
+            };
+            let param = boxed_params.len() + 1;
+            sql.push_str(" AND (");
+            if has_private && dek.is_some() {
+                private_terms = if fts.is_some() {
+                    tokens
+                        .iter()
+                        .map(|term| normalize_search_text(term))
+                        .collect()
                 } else {
-                    sql.push_str(&format!(
-                        " AND (o.title LIKE ?{p_like} ESCAPE '\\' OR o.subtitle LIKE ?{p_like} ESCAPE '\\' OR o.excerpt LIKE ?{p_like} ESCAPE '\\')"
-                    ));
-                }
+                    vec![normalize_search_text(query)]
+                };
+                sql.push_str("(o.is_confidential = 1 AND ot.slug != 'file') OR ");
             }
+            sql.push_str("(o.is_confidential = 0 AND ");
+            if let Some(fts) = fts {
+                boxed_params.push(fts.into());
+                sql.push_str(&format!(
+                    "o.rowid IN (SELECT rowid FROM objects_fts_unigram WHERE space_id = ?1 AND objects_fts_unigram MATCH ?{param})"
+                ));
+            } else {
+                let literal = query
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                boxed_params.push(format!("%{literal}%").into());
+                sql.push_str(&format!(
+                    "(o.title LIKE ?{param} ESCAPE '\\' OR o.subtitle LIKE ?{param} ESCAPE '\\' OR o.excerpt LIKE ?{param} ESCAPE '\\')"
+                ));
+            }
+            sql.push_str("))");
         }
-
         let order_col = match filter.sort_by.as_deref() {
             Some("created_at") => "o.created_at",
             Some("title") => "o.title COLLATE NOCASE",
@@ -2598,68 +2558,125 @@ impl Database {
             Some("asc") => "ASC",
             _ => "DESC",
         };
-        sql.push_str(&format!(" ORDER BY {order_col} {order_dir}, o.id ASC"));
-
         let limit = filter.limit.unwrap_or(500).clamp(1, 2000) as usize;
         let offset = filter.offset.unwrap_or(0).max(0) as usize;
-        let defer_pagination = search_trimmed.is_some() && dek.is_some();
-        let needs_post_title_sort = filter.sort_by.as_deref() == Some("title");
-        if !defer_pagination {
-            sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
+        let sort_display_titles = by_title && has_private;
+        if !sort_display_titles {
+            sql.push_str(&format!(" ORDER BY {order_col} {order_dir}, o.id ASC"));
         }
 
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(boxed_params), map_raw_object_summary)?;
-
-        let search_norm = search_trimmed.map(normalize_search_text);
-        let mut out = Vec::new();
-        let mut skipped = 0usize;
-        for r in rows {
-            let mut obj = finalize_object_summary(r?, dek)?;
-            if let Some(ref ql) = search_norm
-                && obj.is_confidential
-            {
-                // Spec §3: Confidential `File` objects are excluded from search hits
-                if obj.type_slug == "file" {
-                    continue;
-                }
-                let matches_meta = normalize_search_text(&obj.title).contains(ql)
-                    || normalize_search_text(&obj.subtitle).contains(ql);
-                if !matches_meta {
-                    let blocks = self.load_blocks(&obj.id, dek).unwrap_or_default();
-                    let matches_body = blocks
-                        .iter()
-                        .any(|b| normalize_search_text(&b.content).contains(ql));
-                    if !matches_body {
-                        continue;
+        if sort_display_titles || !private_terms.is_empty() {
+            // Ciphertext order is unrelated to the displayed titles. Choose the page from
+            // lightweight rows first, then load properties and relations for that page only.
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT o.id, o.is_confidential, o.title, o.subtitle, ot.slug {sql}"
+            ))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(&boxed_params))?;
+            let mut candidates = Vec::new();
+            let mut skipped = 0;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let confidential: bool = row.get(1)?;
+                let title = if confidential {
+                    let title = if row.get::<_, String>(4)? == "file" {
+                        "機密ファイル".to_string()
+                    } else {
+                        decrypt_field_or_placeholder(
+                            dek,
+                            &id,
+                            "title",
+                            &row.get::<_, String>(2)?,
+                            "[Encrypted Object]",
+                        )
+                    };
+                    if let Some(key) = dek
+                        && !private_terms.is_empty()
+                    {
+                        let subtitle = decrypt_field_or_placeholder(
+                            dek,
+                            &id,
+                            "subtitle",
+                            &row.get::<_, String>(3)?,
+                            "",
+                        );
+                        if confidential_match(
+                            &self.conn,
+                            &id,
+                            &title,
+                            &subtitle,
+                            &private_terms,
+                            key,
+                        )?
+                        .is_none()
+                        {
+                            continue;
+                        }
                     }
-                }
-            }
-            mask_confidential_file_in_list(&mut obj);
-            if defer_pagination && !needs_post_title_sort {
-                if skipped < offset {
+                    title
+                } else if sort_display_titles {
+                    row.get(2)?
+                } else {
+                    String::new()
+                };
+                if !sort_display_titles && skipped < offset {
                     skipped += 1;
                     continue;
                 }
-                out.push(obj);
-                if out.len() >= limit {
+                candidates.push((
+                    id,
+                    if sort_display_titles {
+                        title.to_lowercase()
+                    } else {
+                        String::new()
+                    },
+                ));
+                if !sort_display_titles && candidates.len() == limit {
                     break;
                 }
-            } else {
-                out.push(obj);
             }
+            if sort_display_titles {
+                candidates.sort_unstable_by(|(aid, a), (bid, b)| {
+                    let cmp = if order_dir == "ASC" {
+                        a.cmp(b)
+                    } else {
+                        b.cmp(a)
+                    };
+                    cmp.then_with(|| aid.cmp(bid))
+                });
+            }
+            let ids: Vec<_> = candidates
+                .into_iter()
+                .skip(offset - skipped)
+                .take(limit)
+                .map(|(id, _)| id)
+                .collect();
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            boxed_params = vec![serde_json::to_string(&ids)?.into()];
+            sql = String::from(
+                "FROM json_each(?1) page
+                 JOIN objects o ON o.id = page.value
+                 JOIN object_types ot ON ot.id = o.type_id
+                 ORDER BY page.key",
+            );
+        } else {
+            sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
         }
 
-        if needs_post_title_sort && out.iter().any(|o| o.is_confidential) {
-            out.sort_by(|a, b| {
-                let cmp = a.title.to_lowercase().cmp(&b.title.to_lowercase());
-                if order_dir == "ASC" { cmp } else { cmp.reverse() }
-            });
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {SUMMARY_COLUMNS} {sql}"))?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(boxed_params),
+            map_raw_object_summary,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let mut obj = finalize_object_summary(row?, dek)?;
+            mask_confidential_file_in_list(&mut obj);
+            out.push(obj);
         }
-        if defer_pagination && needs_post_title_sort {
-            out = out.into_iter().skip(offset).take(limit).collect();
-        }
-
         self.hydrate_object_summaries(&mut out)?;
         Ok(out)
     }

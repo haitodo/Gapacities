@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { AssetOwnerScope } from "../types/models";
 import {
+  buildScopedImageCacheKey,
   getCachedImageAsset,
   getCachedScopedImage,
   loadImageAssetCached,
@@ -17,7 +18,16 @@ interface MediaImageProps {
   fallback?: React.ReactNode;
 }
 
-export const MediaImage: React.FC<MediaImageProps> = React.memo(({
+export const MediaImage: React.FC<MediaImageProps> = React.memo((props) => {
+  const { scope, sizeClass, fallback } = props;
+  const mediaId = scope?.assetId ?? props.mediaId;
+  if (!mediaId) return <>{fallback}</>;
+  // Reset the URL and visibility observer together when reusing a row for another asset.
+  const key = scope ? buildScopedImageCacheKey(scope, sizeClass) : mediaId;
+  return <LazyImage key={key} {...props} mediaId={mediaId} />;
+});
+
+function LazyImage({
   mediaId,
   scope,
   sizeClass = "thumb384",
@@ -25,91 +35,47 @@ export const MediaImage: React.FC<MediaImageProps> = React.memo(({
   className,
   style,
   fallback = null,
-}) => {
-  const effectiveId = scope?.assetId ?? mediaId ?? null;
-  const scopeKey = useMemo(
-    () =>
-      scope
-        ? `${scope.spaceId}:${scope.ownerKind}:${scope.ownerId ?? ""}:${scope.assetId}:${sizeClass}`
-        : effectiveId ?? "",
-    [scope, sizeClass, effectiveId],
+}: MediaImageProps & { mediaId: string }) {
+  const [objectUrl, setObjectUrl] = useState(() => {
+    const cached = scope ? getCachedScopedImage(scope, sizeClass) : getCachedImageAsset(mediaId);
+    return cached?.objectUrl ?? null;
+  });
+  const sentinelRef = useRef<HTMLSpanElement>(null);
+  const load = useEffectEvent(() =>
+    scope ? loadScopedImageCached(scope, sizeClass) : loadImageAssetCached(mediaId),
   );
 
-  const lookupCached = () => {
-    if (!effectiveId) return undefined;
-    return scope ? getCachedScopedImage(scope, sizeClass) : getCachedImageAsset(effectiveId);
-  };
-
-  const [objectUrl, setObjectUrl] = useState<string | null>(() => lookupCached()?.objectUrl ?? null);
-  const [inView, setInView] = useState<boolean>(
-    () => Boolean(lookupCached()) || typeof IntersectionObserver === "undefined",
-  );
-  const sentinelRef = useRef<HTMLSpanElement | null>(null);
-
   useEffect(() => {
-    if (!effectiveId) {
-      setObjectUrl(null);
-      setInView(false);
-      return;
-    }
-    const cached = lookupCached();
-    if (cached) {
-      setObjectUrl(cached.objectUrl);
-      setInView(true);
-      return;
-    }
-    setObjectUrl(null);
-    if (typeof IntersectionObserver === "undefined") {
-      setInView(true);
-      return;
-    }
-    const el = sentinelRef.current;
-    if (!el) {
-      setInView(true);
-      return;
-    }
-    let observed = true;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (observed && entries.some((e) => e.isIntersecting)) {
-          setInView(true);
-          observer.disconnect();
-        }
-      },
-      { rootMargin: "220px" },
-    );
-    observer.observe(el);
-    return () => {
-      observed = false;
-      observer.disconnect();
-    };
-  }, [scopeKey, effectiveId]);
-
-  useEffect(() => {
-    if (!effectiveId || !inView) return;
-    const cached = lookupCached();
-    if (cached) {
-      setObjectUrl(cached.objectUrl);
-      return;
-    }
+    if (objectUrl) return;
     let alive = true;
-    const loader = scope ? loadScopedImageCached(scope, sizeClass) : loadImageAssetCached(effectiveId);
-    loader
-      .then((asset) => {
-        if (alive) setObjectUrl(asset.objectUrl);
-      })
-      .catch(() => {
-        if (alive) setObjectUrl(null);
-      });
+    const show = () => {
+      if (!alive) return;
+      load()
+        .then((asset) => {
+          if (alive) setObjectUrl(asset.objectUrl);
+        })
+        .catch(() => {}); // Keep the fallback on a missing or invalid image.
+    };
+    const el = sentinelRef.current;
+    let observer: IntersectionObserver | undefined;
+    if (el && typeof IntersectionObserver !== "undefined") {
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (!entries.some((entry) => entry.isIntersecting)) return;
+          observer?.disconnect();
+          show();
+        },
+        { rootMargin: "220px" },
+      );
+      observer.observe(el);
+    } else {
+      show();
+    }
     return () => {
       alive = false;
+      observer?.disconnect();
     };
-  }, [scopeKey, effectiveId, inView]);
-
-  if (!effectiveId) {
-    return <>{fallback}</>;
-  }
-
+  }, [objectUrl]);
   if (!objectUrl) {
     return (
       <span
@@ -124,4 +90,4 @@ export const MediaImage: React.FC<MediaImageProps> = React.memo(({
   }
 
   return <img src={objectUrl} alt={alt} className={className} style={style} loading="lazy" decoding="async" />;
-});
+}

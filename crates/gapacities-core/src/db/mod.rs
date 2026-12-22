@@ -2,6 +2,7 @@ mod calendar;
 mod helpers;
 mod media;
 mod objects;
+mod reconcile;
 mod revisions;
 mod search;
 mod seed;
@@ -9,6 +10,7 @@ mod spaces;
 mod taxonomy;
 mod templates;
 
+pub(crate) use helpers::insert_object_links_conn;
 pub use helpers::{
     decrypt_field_if_encrypted, decrypt_field_or_placeholder, encrypt_field_if_conf,
     extract_mention_ids, format_daily_title, local_today_ymd, new_id, normalize_iso_timestamp,
@@ -19,6 +21,8 @@ pub use media::{
     sniff_and_stage_reader, AuthorizedBlobAccess, PreviewClassification,
 };
 pub use search::{normalize_search_text, rebuild_object_fts_conn, to_unigram_hex};
+pub(crate) use reconcile::reconcile_object_derived_indexes;
+pub(crate) use search::delete_object_fts_conn;
 pub use taxonomy::replace_inline_tag_tokens;
 pub use templates::{resolve_relative_date_token, resolve_template_variables, TemplateVarContext};
 

@@ -2188,7 +2188,7 @@ mod win_reg {
                 &mut byte_len,
             )
         };
-        if rc_size != ERROR_SUCCESS || data_type != REG_SZ || byte_len < 2 || byte_len > 8192 {
+        if rc_size != ERROR_SUCCESS || data_type != REG_SZ || !(2..=8192).contains(&byte_len) {
             unsafe {
                 RegCloseKey(hkey);
             }

@@ -547,11 +547,12 @@ pub fn build_merkle_proof(
     let mut idx = target_index;
     let mut level: Vec<[u8; 32]> = op_commitments.iter().map(merkle_leaf_hash).collect();
     while level.len() > 1 {
-        let sibling_idx = if idx % 2 == 0 { idx + 1 } else { idx - 1 };
+        let right_sibling = idx.is_multiple_of(2);
+        let sibling_idx = if right_sibling { idx + 1 } else { idx - 1 };
         if sibling_idx < level.len() {
             proof.push(MerkleProofStep {
                 sibling_hex: crate::security::bytes_to_hex(&level[sibling_idx]),
-                is_right_sibling: idx % 2 == 0,
+                is_right_sibling: right_sibling,
             });
         }
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
@@ -578,11 +579,8 @@ pub fn verify_merkle_proof(
         if step.sibling_hex.len() != 64 {
             return Err(AppError::Integrity("Malformed Merkle sibling hash".into()));
         }
-        let mut sib = [0u8; 32];
-        for i in 0..32 {
-            sib[i] = u8::from_str_radix(&step.sibling_hex[i * 2..i * 2 + 2], 16)
-                .map_err(|_| AppError::Integrity("Invalid Merkle sibling hex".into()))?;
-        }
+        let sib = crate::security::decode_fixed_hex::<32>(&step.sibling_hex)
+            .ok_or_else(|| AppError::Integrity("Invalid Merkle sibling hex".into()))?;
         cur = if step.is_right_sibling {
             merkle_node_hash(&cur, &sib)
         } else {

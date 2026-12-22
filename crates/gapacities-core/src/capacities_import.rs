@@ -22,7 +22,8 @@ use zip::ZipArchive;
 
 use crate::blob_store::MAX_BLOB_BYTES;
 use crate::db::{
-    new_id, normalize_iso_timestamp, now_iso, slugify, sniff_and_stage_reader, Database,
+    extract_mention_ids, insert_object_links_conn, new_id, normalize_iso_timestamp, now_iso, slugify,
+    sniff_and_stage_reader, strip_mention_markup, Database,
 };
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -336,12 +337,12 @@ pub fn import_capacities_bundle(
         let mut file_by_path = HashMap::with_capacity(raw_files.len());
         let mut ordered_paths = Vec::with_capacity(raw_files.len());
         for (norm, p) in raw_files {
-            if !file_by_path.contains_key(&norm) {
-                ordered_paths.push(norm.clone());
-                file_by_path.insert(norm, p);
+            if let std::collections::hash_map::Entry::Vacant(entry) = file_by_path.entry(norm) {
+                ordered_paths.push(entry.key().clone());
+                entry.insert(p);
             }
         }
-        let mut source: CapacitiesSource< std::io::Cursor<&[u8]> > = CapacitiesSource::Directory {
+        let mut source: CapacitiesSource<std::io::Cursor<&[u8]>> = CapacitiesSource::Directory {
             file_by_path,
             ordered_paths,
         };
@@ -378,15 +379,15 @@ pub fn import_capacities_zip_reader<R: Read + Seek>(
         if entry.is_dir() {
             continue;
         }
-        let raw_name = entry.name().to_string();
+        let raw_name = entry.name();
         if raw_name.starts_with("__MACOSX/") {
             continue;
         }
-        if let Some(norm) = normalize_virtual_archive_path(&raw_name)
-            && !index_by_path.contains_key(&norm)
+        if let Some(norm) = normalize_virtual_archive_path(raw_name)
+            && let std::collections::hash_map::Entry::Vacant(slot) = index_by_path.entry(norm)
         {
-            ordered_paths.push(norm.clone());
-            index_by_path.insert(norm, i);
+            ordered_paths.push(slot.key().clone());
+            slot.insert(i);
         }
     }
     ordered_paths.sort();
@@ -578,7 +579,8 @@ pub fn parse_capacities_frontmatter(raw: &str) -> (BTreeMap<String, CapYamlValue
                     break;
                 }
                 let b_ind = *base_indent.get_or_insert(ind);
-                let slice_at = b_ind.min(nl.len());
+                // Less-indented lines may begin with a multi-byte character.
+                let slice_at = b_ind.min(ind);
                 block_lines.push(&nl[slice_at..]);
                 idx += 1;
             }
@@ -621,13 +623,13 @@ pub fn parse_capacities_frontmatter(raw: &str) -> (BTreeMap<String, CapYamlValue
                     break;
                 }
             }
-            if !map.contains_key(&key) {
-                if !items.is_empty() {
-                    map.insert(key, CapYamlValue::List(items));
+            map.entry(key).or_insert_with(|| {
+                if items.is_empty() {
+                    CapYamlValue::Null
                 } else {
-                    map.insert(key, CapYamlValue::Null);
+                    CapYamlValue::List(items)
                 }
-            }
+            });
             continue;
         }
 
@@ -1368,40 +1370,32 @@ fn compute_protected_inline_mask(line: &str) -> Vec<bool> {
     let mut i = 0usize;
     while i < bytes.len() {
         // Inline code
-        if bytes[i] == b'`' {
-            if let Some(rel_end) = line[i + 1..].find('`') {
-                let end = i + 1 + rel_end + 1;
-                for m in &mut masked[i..end] {
-                    *m = true;
-                }
-                i = end;
-                continue;
-            }
+        if bytes[i] == b'`'
+            && let Some(rel_end) = line[i + 1..].find('`')
+        {
+            let end = i + 1 + rel_end + 1;
+            masked[i..end].fill(true);
+            i = end;
+            continue;
         }
         // @[[id|label]]
         if line[i..].starts_with("@[[")
             && let Some(rel_end) = line[i + 3..].find("]]")
         {
             let end = i + 3 + rel_end + 2;
-            for m in &mut masked[i..end] {
-                *m = true;
-            }
+            masked[i..end].fill(true);
             i = end;
             continue;
         }
         // [[WikiLink]]
         if let Some(wl) = scan_wikilink_at(line, i) {
-            for m in &mut masked[i..wl.end_byte] {
-                *m = true;
-            }
+            masked[i..wl.end_byte].fill(true);
             i = wl.end_byte;
             continue;
         }
         // [label](target) or ![alt](target)
         if let Some(ml) = scan_markdown_link_at(line, i) {
-            for m in &mut masked[i..ml.end_byte] {
-                *m = true;
-            }
+            masked[i..ml.end_byte].fill(true);
             i = ml.end_byte;
             continue;
         }
@@ -1411,9 +1405,7 @@ fn compute_protected_inline_mask(line: &str) -> Vec<bool> {
             while end < bytes.len() && !bytes[end].is_ascii_whitespace() && !matches!(bytes[end], b')' | b']' | b'"' | b'\'' | b'<' | b'>') {
                 end += 1;
             }
-            for m in &mut masked[i..end] {
-                *m = true;
-            }
+            masked[i..end].fill(true);
             i = end;
             continue;
         }
@@ -1425,15 +1417,8 @@ fn compute_protected_inline_mask(line: &str) -> Vec<bool> {
 /// Normalizes Capacities spaceless trailing inline tags (e.g. `買い物メモ#todo` -> `買い物メモ #todo`)
 /// on non-noise lines, and extracts genuine `#tag` names.
 fn normalize_and_extract_inline_tags(line: &str, out_tags: &mut Vec<String>) -> String {
-    if is_sns_trend_noise_line(line) || !line.contains('#') {
+    if !line.contains('#') || is_sns_trend_noise_line(line) {
         return line.to_string();
-    }
-    let ltrim = line.trim_start();
-    if ltrim.starts_with('#') && ltrim.chars().take_while(|c| *c == '#').count() <= 6 {
-        let hashes = ltrim.chars().take_while(|c| *c == '#').count();
-        if ltrim[hashes..].starts_with(' ') {
-            // Markdown heading marker `# `, still allow trailing `#tag` later on the line
-        }
     }
 
     let masked = compute_protected_inline_mask(line);
@@ -2190,11 +2175,9 @@ fn infer_property_definition(key: &str, acc: &PropAccumulator, show_in_card: boo
         ("url", Vec::new())
     } else if acc.date_count == total {
         ("date", Vec::new())
-    } else if acc.wikilink_select_count > 0 && acc.wikilink_select_count == total {
-        ("select", acc.distinct_scalars.iter().cloned().collect())
-    } else if (lower_k == "status" || lower_k == "medium" || lower_k == "priority")
-        && !acc.distinct_scalars.is_empty()
-        && acc.distinct_scalars.len() <= 10
+    } else if acc.wikilink_select_count == total
+        || (matches!(lower_k.as_str(), "status" | "medium" | "priority")
+            && (1..=10).contains(&acc.distinct_scalars.len()))
     {
         ("select", acc.distinct_scalars.iter().cloned().collect())
     } else {
@@ -2466,13 +2449,9 @@ fn scan_compound_ext_and_note_link<'a>(
         return None;
     }
     let mut next_idx = first.end_byte;
-    while next_idx < s.len() && s.as_bytes()[next_idx] == b' ' {
-        // Only consume at most 1 space if the second token is an explicit `- Notes` companion link
-        if s[next_idx + 1..].starts_with('[') {
-            next_idx += 1;
-            break;
-        }
-        break;
+    // Only a single space may precede an explicit `- Notes` companion link.
+    if s[next_idx..].starts_with(" [") {
+        next_idx += 1;
     }
     if let Some(wl) = scan_wikilink_at(s, next_idx)
         && (next_idx == first.end_byte || s[next_idx..wl.end_byte].contains(" - Notes"))
@@ -2536,23 +2515,20 @@ fn rewrite_inline_links_and_tags(
         }
 
         // 3. `[Label](rel.md)` or inline `![alt](Media/...)`
-        if let Some(ml) = scan_markdown_link_at(raw_line, i) {
-            if !ml.is_image {
-                if let Some(target) = env.resolve_md_target(current_md_path, &ml.target) {
-                    let clean_lbl = clean_capacities_link_label(&ml.label, &target.title);
-                    rewritten.push_str(&format!("@[[{}|{}]]", target.id, clean_lbl));
-                    i = ml.end_byte;
-                    continue;
-                } else if resolve_relative_archive_path(current_md_path, &ml.target)
-                    .is_some_and(|p| is_object_markdown_path(&p))
-                {
-                    // Link pointed to an intentionally skipped tutorial sample -> keep readable label
-                    let clean_lbl = clean_capacities_link_label(&ml.label, &ml.label);
-                    rewritten.push_str(&clean_lbl);
-                    i = ml.end_byte;
-                    continue;
-                }
+        if let Some(ml) = scan_markdown_link_at(raw_line, i)
+            && !ml.is_image
+            && let Some(path) = resolve_relative_archive_path(current_md_path, &ml.target)
+            && is_object_markdown_path(&path)
+        {
+            if let Some(target) = env.path_to_obj.get(&path) {
+                let clean_lbl = clean_capacities_link_label(&ml.label, &target.title);
+                rewritten.push_str(&format!("@[[{}|{}]]", target.id, clean_lbl));
+            } else {
+                // Keep readable labels for skipped tutorial samples.
+                rewritten.push_str(&clean_capacities_link_label(&ml.label, &ml.label));
             }
+            i = ml.end_byte;
+            continue;
         }
 
         let ch = raw_line[i..].chars().next().unwrap();
@@ -3345,18 +3321,14 @@ fn execute_two_pass_import<R: Read + Seek>(
                 .get("source")
                 .and_then(|v| v.to_clean_string())
                 .is_some_and(|s| s.eq_ignore_ascii_case("upload"));
-            if options.merge_weblink_preview_images
+            !(options.merge_weblink_preview_images
                 && !is_user_upload
                 && n.cap_type.eq_ignore_ascii_case("Image")
                 && preview_target_image_md_paths.contains(&n.norm_path)
                 && !body_referenced_md_paths.contains(&n.norm_path)
                 && n.yaml_tags.is_empty()
                 && n.subtitle.is_empty()
-                && n.body_lines.is_empty()
-            {
-                return false;
-            }
-            true
+                && n.body_lines.is_empty())
         })
         .collect();
 
@@ -3781,175 +3753,164 @@ fn execute_two_pass_import<R: Read + Seek>(
 
     // Post-insert forward-link synchronization across all imported objects
     report.resolved_links =
-        rebuild_links_for_imported_objects(db, &target_space_id, &created_object_ids)?;
+        rebuild_links_for_imported_objects(&mut db.conn, &target_space_id, &created_object_ids)?;
 
     Ok(report)
 }
 
-/// Re-evaluates `object_links` after all batches have been committed so forward references
-/// (Object A inserted in batch 1 linking to Object B inserted in batch 5) are 100% connected.
+/// Resolve forward references now that even targets from later batches exist.
 fn rebuild_links_for_imported_objects(
-    db: &mut Database,
+    conn: &mut rusqlite::Connection,
     space_id: &str,
     object_ids: &[String],
 ) -> AppResult<usize> {
     if object_ids.is_empty() {
         return Ok(0);
     }
-    let mut total_links = 0usize;
+
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut count = 0;
     let now = now_iso();
-
-    db.conn.execute_batch("BEGIN IMMEDIATE;")?;
-    let res = (|| -> AppResult<()> {
-        let mut blk_stmt = db.conn.prepare_cached(
-            "SELECT id, block_type, content, props_json FROM blocks WHERE object_id = ?1 ORDER BY sort_key ASC, position ASC",
+    {
+        let mut blocks = tx.prepare_cached(
+            "SELECT id, block_type, content, props_json FROM blocks WHERE object_id = ?1
+             AND (instr(content, '@[[') > 0 OR block_type IN ('object_ref', 'image', 'attachment'))",
         )?;
-        let mut del_stmt = db
-            .conn
-            .prepare_cached("DELETE FROM object_links WHERE source_object_id = ?1")?;
-        let mut exists_stmt = db.conn.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM objects WHERE id = ?1 AND space_id = ?2 AND deleted_at IS NULL)",
+        // Links derived from object properties have no source block and must survive.
+        let mut delete = tx.prepare_cached(
+            "DELETE FROM object_links WHERE source_object_id = ?1 AND source_block_id IS NOT NULL",
         )?;
-        let mut ins_stmt = db.conn.prepare_cached(
-            "INSERT INTO object_links (id, space_id, source_object_id, target_object_id, source_block_id, link_kind, context_snippet, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?;
-
-        for oid in object_ids {
-            del_stmt.execute(params![oid])?;
-            let rows: Vec<(String, String, String, String)> = blk_stmt
-                .query_map(params![oid], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-
-            let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
-            for (bid, btype, content, props_str) in rows {
-                let snippet: String = strip_mentions_for_snippet(&content)
-                    .chars()
-                    .take(220)
-                    .collect();
-
-                // 1. Inline `@[[target_id|label]]` mentions (paragraphs, lists, headings, tables, etc.)
-                for target_id in scan_mention_ids(&content) {
-                    if target_id == *oid || !seen_pairs.insert((target_id.clone(), bid.clone())) {
-                        continue;
-                    }
-                    let exists: bool =
-                        exists_stmt.query_row(params![&target_id, space_id], |r| r.get(0))?;
-                    if exists {
-                        ins_stmt.execute(params![
-                            new_id(),
-                            space_id,
-                            oid,
-                            &target_id,
-                            &bid,
-                            "mention",
-                            &snippet,
-                            &now,
-                        ])?;
-                        total_links += 1;
-                    }
+        for id in object_ids {
+            let mut rows = blocks.query([id])?;
+            let mut links = Vec::new();
+            while let Some(row) = rows.next()? {
+                let block_id: String = row.get(0)?;
+                let kind: String = row.get(1)?;
+                let content: String = row.get(2)?;
+                let snippet: String = strip_mention_markup(&content).chars().take(220).collect();
+                for target in extract_mention_ids(&content) {
+                    links.push((
+                        target,
+                        Some(block_id.clone()),
+                        "mention".into(),
+                        snippet.clone(),
+                    ));
                 }
-
-                // 2. Embedded object/media references (`object_ref`, `image`, `attachment`)
-                if matches!(btype.as_str(), "object_ref" | "image" | "attachment")
-                    && let Ok(pv) = serde_json::from_str::<Value>(&props_str)
-                    && let Some(ref_id) = pv.get("refObjectId").and_then(|v| v.as_str())
-                    && !ref_id.is_empty()
-                    && ref_id != oid
-                    && seen_pairs.insert((ref_id.to_string(), bid.clone()))
+                if matches!(kind.as_str(), "object_ref" | "image" | "attachment")
+                    && let Ok(props) = serde_json::from_str::<Value>(&row.get::<_, String>(3)?)
+                    && let Some(target) = props.get("refObjectId").and_then(Value::as_str)
+                    && !target.is_empty()
                 {
-                    let exists: bool =
-                        exists_stmt.query_row(params![ref_id, space_id], |r| r.get(0))?;
-                    if exists {
-                        let embed_snip = if snippet.is_empty() {
-                            pv.get("caption")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("Embedded object")
-                                .chars()
-                                .take(220)
-                                .collect()
-                        } else {
-                            snippet
-                        };
-                        ins_stmt.execute(params![
-                            new_id(),
-                            space_id,
-                            oid,
-                            ref_id,
-                            &bid,
-                            "embed",
-                            embed_snip,
-                            &now,
-                        ])?;
-                        total_links += 1;
-                    }
+                    let label = if snippet.is_empty() {
+                        props
+                            .get("caption")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Embedded object")
+                            .chars()
+                            .take(220)
+                            .collect()
+                    } else {
+                        snippet
+                    };
+                    links.push((target.into(), Some(block_id), "embed".into(), label));
                 }
             }
-        }
-        Ok(())
-    })();
-
-    match res {
-        Ok(()) => {
-            db.conn.execute_batch("COMMIT;")?;
-            Ok(total_links)
-        }
-        Err(e) => {
-            let _ = db.conn.execute_batch("ROLLBACK;");
-            Err(e)
-        }
-    }
-}
-
-fn scan_mention_ids(content: &str) -> Vec<String> {
-    let mut ids = Vec::new();
-    let mut rest = content;
-    while let Some(pos) = rest.find("@[[") {
-        let after = &rest[pos + 3..];
-        if let Some(close) = after.find("]]") {
-            let inner = &after[..close];
-            if let Some((oid, _lbl)) = inner.split_once('|') {
-                let clean = oid.trim();
-                if !clean.is_empty() {
-                    ids.push(clean.to_string());
-                }
+            if !links.is_empty() {
+                delete.execute([id])?;
+                count += insert_object_links_conn(&tx, space_id, id, &links, &now)?;
             }
-            rest = &after[close + 2..];
-        } else {
-            break;
         }
     }
-    ids
+    tx.commit()?;
+    Ok(count)
 }
-
-fn strip_mentions_for_snippet(content: &str) -> String {
-    let mut out = String::with_capacity(content.len());
-    let mut rest = content;
-    while let Some(pos) = rest.find("@[[") {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + 3..];
-        if let Some(close) = after.find("]]") {
-            let inner = &after[..close];
-            if let Some((_oid, lbl)) = inner.split_once('|') {
-                out.push('@');
-                out.push_str(lbl);
-            }
-            rest = &after[close + 2..];
-        } else {
-            out.push_str(&rest[pos..]);
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuilding_forward_links_preserves_property_links_and_filters_targets() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE objects (id TEXT PRIMARY KEY, space_id TEXT, deleted_at TEXT);
+               CREATE TABLE blocks (object_id TEXT, id TEXT, block_type TEXT, content TEXT,
+                                    props_json TEXT, sort_key TEXT, position INTEGER);
+               CREATE TABLE object_links (id TEXT, space_id TEXT, source_object_id TEXT,
+                    target_object_id TEXT, source_block_id TEXT, link_kind TEXT,
+                    context_snippet TEXT, created_at TEXT);
+               INSERT INTO objects VALUES ('a','s',NULL),('b','s',NULL),('c','other',NULL),('d','s','deleted');
+               INSERT INTO object_links VALUES ('existing','s','a','b',NULL,'source','property','now');
+               INSERT INTO blocks VALUES
+                 ('a','one','paragraph','@[[a|self]] @[[b|先]] @[[b|先]] @[[c|別]] @[[d|削除済]]','{}','a',0),
+                 ('a','two','image','','{"refObjectId":"b","caption":"図"}','b',1);"#,
+        ).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                rebuild_links_for_imported_objects(&mut conn, "s", &["a".into()]).unwrap(),
+                2
+            );
+            let links: Vec<String> = conn
+                .prepare("SELECT link_kind || ':' || target_object_id FROM object_links ORDER BY link_kind")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(links, ["embed:b", "mention:b", "source:b"]);
+        }
+    }
+
+    #[test]
+    fn block_scalars_only_strip_available_spaces_before_multibyte_text() {
+        let raw =
+            "---\r\ntitle: |-\r\n    東京\r\n  大阪\r\n      京都\r\ntags: [旅行]\r\n---\r\n本文";
+        let (fm, body) = parse_capacities_frontmatter(raw);
+        assert_eq!(
+            fm.get("title").and_then(CapYamlValue::as_str),
+            Some("東京\n大阪\n  京都")
+        );
+        assert_eq!(body, "本文");
+        assert!(matches!(fm.get("tags"), Some(CapYamlValue::List(tags)) if tags.len() == 1));
+    }
+
+    #[test]
+    fn compound_links_only_consume_a_single_space_for_notes_companions() {
+        let paths = HashMap::from([(
+            "Notes/Weblinks/Example.md".into(),
+            AllocatedObjectMeta {
+                id: "example".into(),
+                title: "Example".into(),
+                type_slug: "weblink".into(),
+            },
+        )]);
+        let env = BodyConvertEnv {
+            path_to_obj: &paths,
+            title_to_obj: &HashMap::new(),
+            media_owner_by_media_path: &HashMap::new(),
+            ingested_media: &HashMap::new(),
+            allowed_tags_lower: &HashSet::new(),
+        };
+        let scan = |s: &str| scan_compound_ext_and_note_link(s, 0, "Notes/Page.md", &env);
+        let link = "[外部](https://example.com)";
+        for suffix in [
+            "[Example](Weblinks/Example.md)",
+            " [Example - Notes](Weblinks/Example.md)",
+        ] {
+            let pair = format!("{link}{suffix}");
+            let (target, label, end) = scan(&pair).unwrap();
+            assert_eq!(target.id, "example");
+            assert_eq!(label, "外部");
+            assert_eq!(end, pair.len());
+        }
+        for suffix in [
+            " ",
+            " [Example](Weblinks/Example.md)",
+            "  [Example - Notes](Weblinks/Example.md)",
+        ] {
+            assert!(scan(&format!("{link}{suffix}")).is_none());
+        }
+    }
 
     #[test]
     fn parses_capacities_folded_yaml_arrays_and_numbers() {

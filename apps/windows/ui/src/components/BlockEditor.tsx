@@ -92,7 +92,6 @@ import {
   registerFlushHandler,
   subscribeObjectUpdated,
 } from "../utils/flushRegistry";
-import { buildScopedImageCacheKey, primeImageAssetFromBlob } from "../utils/mediaCache";
 import { getTagBadgeStyle, getTypeBadgeStyle } from "../utils/palette";
 import type { EditorPreferences } from "../utils/preferences";
 import {
@@ -202,7 +201,6 @@ interface BlockEditorProps {
   onEnsurePersisted?: (blocks: BlockInput[]) => Promise<ObjectDetail | null>;
   onSaved?: (detail: ObjectDetail) => void;
   onTemplateSaved?: (template: ObjectTemplate) => void;
-  onCustomSaveBlocks?: (blocks: BlockInput[]) => Promise<Record<string, FileAssetSummary> | void>;
   onConflict?: () => void;
   onOpenObject: (objectId: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => void;
   onToast: (msg: string, kind?: "info" | "success" | "error") => void;
@@ -731,7 +729,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       readOnly = false,
       currentTypeId,
       initialBlocks,
-      assetRefs = {},
+      assetRefs,
       enableNativeDrop = true,
       revision,
       objectTypes,
@@ -749,7 +747,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
       onEnsurePersisted,
       onSaved,
       onTemplateSaved,
-      onCustomSaveBlocks,
       onConflict,
       onOpenObject,
       onToast,
@@ -839,7 +836,8 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     const objectIdRef = useRef<string>(objectId);
     const spaceIdRef = useRef<string>(spaceId);
     const revisionRef = useRef<number | undefined>(revision);
-    const knownSortKeysRef = useRef<Map<string, string>>(buildSortKeyMap(initialBlocks));
+    const knownSortKeysRef = useRef<Map<string, string> | undefined>(undefined);
+    knownSortKeysRef.current ??= buildSortKeyMap(initialBlocks);
     const mountedObjectIdRef = useRef<string>(objectId);
     const isDraftRef = useRef<boolean>(isDraft);
     const prevIsDraftRef = useRef<boolean>(isDraft);
@@ -860,7 +858,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     const onEnsurePersistedRef = useRef(onEnsurePersisted);
     const onSavedRef = useRef(onSaved);
     const onTemplateSavedRef = useRef(onTemplateSaved);
-    const onCustomSaveBlocksRef = useRef(onCustomSaveBlocks);
     const onConflictRef = useRef(onConflict);
     const onToastRef = useRef(onToast);
     const onFocusTitleRef = useRef(onFocusTitle);
@@ -880,7 +877,6 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     onEnsurePersistedRef.current = onEnsurePersisted;
     onSavedRef.current = onSaved;
     onTemplateSavedRef.current = onTemplateSaved;
-    onCustomSaveBlocksRef.current = onCustomSaveBlocks;
     onConflictRef.current = onConflict;
     onToastRef.current = onToast;
     onFocusTitleRef.current = onFocusTitle;
@@ -969,15 +965,12 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     const executeSave = useCallback(
       (targetId: string, snapBlocks: LocalBlock[], fallbackRev?: number): Promise<void> => {
         if (readOnlyRef.current) return Promise.resolve();
-        const sortMap = objectIdRef.current === targetId ? knownSortKeysRef.current : undefined;
-        const payload = localBlocksToBlockInputs(snapBlocks, sortMap);
-        const customSave = onCustomSaveBlocksRef.current;
-
-        if (isDraftRef.current && ownerKindRef.current === "object" && !customSave) {
-          if (isDraftBlocksUnchanged(snapBlocks, draftBaselineBlocksRef.current)) {
-            return Promise.resolve();
-          }
-          // Avoid materializing an otherwise empty draft purely because the user typed `/` to inspect the slash menu
+        const template = ownerKindRef.current === "template";
+        const draft = isDraftRef.current && !template;
+        const ensureDraft = onEnsurePersistedRef.current;
+        if (draft) {
+          if (isDraftBlocksUnchanged(snapBlocks, draftBaselineBlocksRef.current)) return Promise.resolve();
+          // Inspecting the slash menu in an empty draft should not create a note.
           if (
             popoverRef.current?.kind === "slash" &&
             isSingleEmptyParagraphLocal(draftBaselineBlocksRef.current) &&
@@ -987,177 +980,75 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           ) {
             return Promise.resolve();
           }
-          const ensureFn = onEnsurePersistedRef.current;
-          if (!ensureFn) return Promise.resolve();
-          const queued = enqueueObjectSave(targetId, async () => {
-            // Another concurrent operation (e.g. title edit or attachment) may have already materialized this draft
-            if (!isDraftRef.current && objectIdRef.current !== targetId) {
-              const liveId = objectIdRef.current;
-              const liveRev = revisionRef.current;
-              try {
-                const detail = await api.saveObjectBlocks(liveId, payload, liveRev);
-                if (objectIdRef.current === liveId) {
-                  ownSavedRevisionsRef.current.add(detail.object.revision);
-                  revisionRef.current = detail.object.revision;
-                  knownSortKeysRef.current = buildSortKeyMap(detail.blocks);
-                  if (detail.assetRefs) {
-                    setLocalAssetMap((prev) => ({ ...prev, ...detail.assetRefs }));
-                  }
-                  onSavedRef.current?.(detail);
-                }
-                notifyObjectUpdated(detail);
-              } catch (e) {
-                onToastRef.current(
-                  translate(langRef.current, "editor.saveFailed", { error: extractErrorMessage(e) }),
-                  "error",
-                );
-              }
-              return;
-            }
-            try {
-              const created = await ensureFn(payload);
-              if (!created) return;
-              adoptPersistedObject(created, targetId);
-              notifyObjectUpdated(created);
-              // If an earlier in-flight materialization (e.g. triggered by a title edit)
-              // persisted older blocks before these blocks were typed, persist the newer blocks now.
-              const view = viewRef.current;
-              if (
-                objectIdRef.current === created.object.id &&
-                view &&
-                blocksDifferFromDoc(view.state.doc, created.blocks)
-              ) {
-                const latestPayload = localBlocksToBlockInputs(
-                  latestBlocksRef.current,
-                  knownSortKeysRef.current,
-                );
-                const synced = await api.saveObjectBlocks(
-                  created.object.id,
-                  latestPayload,
-                  created.object.revision,
-                );
-                if (objectIdRef.current === synced.object.id) {
-                  ownSavedRevisionsRef.current.add(synced.object.revision);
-                  revisionRef.current = synced.object.revision;
-                  knownSortKeysRef.current = buildSortKeyMap(synced.blocks);
-                  if (synced.assetRefs) {
-                    setLocalAssetMap((prev) => ({ ...prev, ...synced.assetRefs }));
-                  }
-                  onSavedRef.current?.(synced);
-                }
-                notifyObjectUpdated(synced);
-              }
-            } catch (e) {
-              if (objectIdRef.current === targetId && !dirtyTargetRef.current) {
-                dirtyTargetRef.current = {
-                  objectId: targetId,
-                  blocks: snapBlocks,
-                  revision: fallbackRev,
-                };
-              }
-              onToastRef.current(
-                translate(langRef.current, "editor.saveFailed", { error: extractErrorMessage(e) }),
-                "error",
-              );
-            }
-          });
-          inFlightSaveRef.current = queued;
-          return queued;
         }
 
-        if (ownerKindRef.current === "template" && !customSave) {
-          const queued = enqueueObjectSave(`tpl:${targetId}`, async () => {
-            onSavingChangeRef.current?.(true);
-            try {
-              const savedTpl = await api.saveTemplateBlocks(targetId, payload);
-              if (objectIdRef.current === targetId) {
-                if (savedTpl.assetRefs) {
-                  setLocalAssetMap((prev) => ({ ...prev, ...savedTpl.assetRefs }));
-                }
-                onTemplateSavedRef.current?.(savedTpl);
-              }
-            } catch (e) {
-              if (objectIdRef.current === targetId && !dirtyTargetRef.current) {
-                dirtyTargetRef.current = {
-                  objectId: targetId,
-                  blocks: snapBlocks,
-                  revision: fallbackRev,
-                };
-              }
-              onToastRef.current(
-                translate(langRef.current, "editor.saveFailed", { error: extractErrorMessage(e) }),
-                "error",
-              );
-            } finally {
-              onSavingChangeRef.current?.(false);
-            }
-          });
-          inFlightSaveRef.current = queued;
-          return queued;
-        }
-
-        if (customSave) {
-          const queued = enqueueObjectSave(`tpl:${targetId}`, async () => {
-            onSavingChangeRef.current?.(true);
-            try {
-              const nextAssets = await customSave(payload);
-              if (objectIdRef.current === targetId && nextAssets) {
-                setLocalAssetMap((prev) => ({ ...prev, ...nextAssets }));
-              }
-            } catch (e) {
-              if (objectIdRef.current === targetId && !dirtyTargetRef.current) {
-                dirtyTargetRef.current = {
-                  objectId: targetId,
-                  blocks: snapBlocks,
-                  revision: fallbackRev,
-                };
-              }
-              onToastRef.current(
-                translate(langRef.current, "editor.saveFailed", { error: extractErrorMessage(e) }),
-                "error",
-              );
-            } finally {
-              onSavingChangeRef.current?.(false);
-            }
-          });
-          inFlightSaveRef.current = queued;
-          return queued;
-        }
-
-        const queued = enqueueObjectSave(targetId, async () => {
-          const liveRev = objectIdRef.current === targetId ? revisionRef.current : fallbackRev;
-          try {
-            const detail = await api.saveObjectBlocks(targetId, payload, liveRev);
-            if (objectIdRef.current === targetId) {
-              ownSavedRevisionsRef.current.add(detail.object.revision);
-              revisionRef.current = detail.object.revision;
-              knownSortKeysRef.current = buildSortKeyMap(detail.blocks);
-              if (detail.assetRefs) {
-                setLocalAssetMap((prev) => ({ ...prev, ...detail.assetRefs }));
-              }
-              onSavedRef.current?.(detail);
-            }
-            notifyObjectUpdated(detail);
-          } catch (e) {
-            if (extractErrorCode(e) === "CONFLICT") {
-              if (objectIdRef.current === targetId) {
-                onToastRef.current(extractErrorMessage(e), "error");
-                onConflictRef.current?.();
-              }
-            } else {
-              if (objectIdRef.current === targetId && !dirtyTargetRef.current) {
-                dirtyTargetRef.current = {
-                  objectId: targetId,
-                  blocks: snapBlocks,
-                  revision: liveRev,
-                };
-              }
-              onToastRef.current(
-                translate(langRef.current, "editor.saveFailed", { error: extractErrorMessage(e) }),
-                "error",
-              );
-            }
+        let saveId = targetId;
+        let blocks = snapBlocks;
+        const keepForRetry = () => {
+          // An older failed request must not replace a newer edit or a queued save.
+          if (objectIdRef.current === saveId && latestBlocksRef.current === blocks && !dirtyTargetRef.current) {
+            dirtyTargetRef.current = { objectId: saveId, blocks, revision: revisionRef.current };
           }
+        };
+        const payload = () => localBlocksToBlockInputs(
+          blocks, objectIdRef.current === saveId ? knownSortKeysRef.current : undefined,
+        );
+        const saveObject = () => enqueueObjectSave(saveId, async () => {
+          const revision = objectIdRef.current === saveId ? revisionRef.current : fallbackRev;
+          const detail = await api.saveObjectBlocks(saveId, payload(), revision);
+          adoptPersistedObject(detail, saveId);
+          notifyObjectUpdated(detail);
+        });
+        const saveTemplate = () => enqueueObjectSave(`tpl:${targetId}`, async () => {
+          onSavingChangeRef.current?.(true);
+          try {
+            const saved = await api.saveTemplateBlocks(targetId, payload());
+            if (objectIdRef.current === targetId) {
+              if (saved.assetRefs) setLocalAssetMap((prev) => ({ ...prev, ...saved.assetRefs }));
+              onTemplateSavedRef.current?.(saved);
+            }
+          } finally {
+            onSavingChangeRef.current?.(false);
+          }
+        });
+        const saveDraft = () => enqueueObjectSave(targetId, async () => {
+          // A title edit or attachment may already have promoted this draft.
+          if (!isDraftRef.current && objectIdRef.current !== targetId) {
+            saveId = objectIdRef.current;
+            return saveObject();
+          }
+          const created = await ensureDraft?.(payload());
+          if (!created) {
+            keepForRetry();
+            return;
+          }
+          saveId = created.object.id;
+          adoptPersistedObject(created, targetId);
+          notifyObjectUpdated(created);
+          const view = viewRef.current;
+          if (objectIdRef.current === saveId && view && blocksDifferFromDoc(view.state.doc, created.blocks)) {
+            // Creation may have used a snapshot from an earlier title edit. Join
+            // the real object's queue for any follow-up, using its latest revision.
+            blocks = latestBlocksRef.current;
+            await saveObject();
+          }
+        });
+
+        const save = template ? saveTemplate : draft ? saveDraft : saveObject;
+        const queued = save().catch((error) => {
+          if (!template && extractErrorCode(error) === "CONFLICT") {
+            if (objectIdRef.current === saveId) {
+              if (draft) dirtyTargetRef.current = null;
+              onToastRef.current(extractErrorMessage(error), "error");
+              onConflictRef.current?.();
+            }
+            return;
+          }
+          keepForRetry();
+          onToastRef.current(
+            translate(langRef.current, "editor.saveFailed", { error: extractErrorMessage(error) }),
+            "error",
+          );
         });
         inFlightSaveRef.current = queued;
         return queued;
@@ -1203,6 +1094,8 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     );
 
     const flushPending = useCallback(async (): Promise<void> => {
+      // Keep the pending snapshot until the IME commits its text.
+      if (viewRef.current?.composing) return;
       for (const flusher of tableFlushersRef.current) {
         try {
           flusher();
@@ -1473,36 +1366,13 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
               ? await resolveLiveObjectIdForAction()
               : initialId;
           if (!targetId) return;
+          const space = spaceIdRef.current;
           const b64 = await fileToBase64(file);
+          if (!viewRef.current || objectIdRef.current !== targetId || spaceIdRef.current !== space) return;
           const filename = file.name || `clipboard_${Date.now()}.png`;
-          const summary = await api.storeClipboardImage(
-            spaceIdRef.current,
-            targetId,
-            b64,
-            filename,
-          );
-          const scopeKey = buildScopedImageCacheKey(
-            {
-              spaceId: spaceIdRef.current,
-              ownerKind: ownerKindRef.current,
-              ownerId: targetId,
-              assetId: summary.id,
-            },
-            "view2048",
-          );
-          primeImageAssetFromBlob(
-            {
-              id: summary.id,
-              filename: summary.displayName,
-              mimeType: summary.mimeHint,
-              sizeBytes: summary.sizeBytes,
-              sha256: summary.id,
-            },
-            file,
-            scopeKey,
-          );
-          if (objectIdRef.current !== targetId) return;
-
+          const summary = await api.storeClipboardImage(space, targetId, b64, filename);
+          if (!viewRef.current || objectIdRef.current !== targetId || spaceIdRef.current !== space) return;
+          // Only display the sanitized image after the block's owner reference is saved.
           insertAssetsAsBlocks([summary], { afterBlockId: blockId });
           onToastRef.current(translate(langRef.current, "editor.toast.imageSavedClipboard"), "success");
         } catch (err) {
@@ -2648,7 +2518,16 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
               }
             }
 
-            if (!view.composing) {
+            if (view.composing) {
+              // Keep the latest document available to a close request before compositionend.
+              dirtyTargetRef.current = {
+                objectId: objectIdRef.current,
+                blocks: serialized,
+                revision: revisionRef.current,
+              };
+              if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+              saveTimerRef.current = null;
+            } else {
               scheduleSave(serialized, nextImmediateSaveRef.current);
             }
           }
@@ -2843,7 +2722,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
           compositionend(v) {
             v.dom.classList.remove("is-composing");
             requestAnimationFrame(() => {
-              if (!viewRef.current) return;
+              if (viewRef.current !== v) return;
               const serialized = serializeDocToLocalBlocks(v.state.doc);
               latestBlocksRef.current = serialized;
               setBlocksSnapshot(serialized);
@@ -2983,7 +2862,11 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
     );
 
     useEffect(() => {
-      return registerFlushHandler(editorInstanceKeyRef.current, flushPending);
+      return registerFlushHandler(
+        editorInstanceKeyRef.current,
+        flushPending,
+        () => dirtyTargetRef.current !== null || Boolean(viewRef.current?.composing),
+      );
     }, [flushPending]);
 
     useEffect(() => {
@@ -3682,7 +3565,8 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         portalElements.push(
           createPortal(
             <ScopedImageBlock
-              key={entry.key}
+              key={`${entry.key}:${effectiveAssetOwnerKind}:${effectiveAssetOwnerId}:${mediaId}`}
+              pendingReference={Boolean(localAssetMap[mediaId] && !assetRefs?.[mediaId])}
               spaceId={spaceId}
               ownerKind={effectiveAssetOwnerKind}
               objectId={effectiveAssetOwnerId}
@@ -3714,7 +3598,7 @@ export const BlockEditor = forwardRef<BlockEditorHandle, BlockEditorProps>(
         portalElements.push(
           createPortal(
             <FileAttachmentCard
-              key={entry.key}
+              key={`${entry.key}:${effectiveAssetOwnerKind}:${effectiveAssetOwnerId}:${assetId}`}
               spaceId={spaceId}
               ownerKind={effectiveAssetOwnerKind}
               ownerId={effectiveAssetOwnerId}

@@ -29,6 +29,142 @@ pub(super) struct PreparedBlocks {
     pub(super) fts_body: String,
 }
 
+/// Visible text shared by normal saves, index rebuilds and unlocked searches.
+/// Media contributes only its user-written caption, never the file or its preview.
+pub(super) struct BlockText {
+    content: String,
+    details: String,
+    caption: String,
+}
+
+impl BlockText {
+    pub(super) fn new(block_type: &str, content: &str, props: &Value) -> Self {
+        let field = |name: &str| {
+            props
+                .get(name)
+                .and_then(Value::as_str)
+                .map(strip_inline_markdown)
+                .unwrap_or_default()
+        };
+        let (content, details) = match block_type {
+            "image" | "attachment" => (String::new(), String::new()),
+            "table" => (extract_table_plain_text(props, content), field("details")),
+            _ => (strip_inline_markdown(content), field("details")),
+        };
+        Self {
+            content,
+            details,
+            caption: field("caption"),
+        }
+    }
+
+    pub(super) fn search_fields(&self) -> impl Iterator<Item = &str> {
+        [self.content.as_str(), &self.details, &self.caption]
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+    }
+
+    pub(super) fn append_to_index(&self, body: &mut String) {
+        for (i, field) in self.search_fields().enumerate() {
+            if !body.is_empty() {
+                body.push(if i == 0 { '\n' } else { ' ' });
+            }
+            body.push_str(field);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ObjectText {
+    pub(super) fts_body: String,
+    pub(super) word_count: i64,
+    preview: Snippet,
+}
+
+impl ObjectText {
+    pub(super) fn push(&mut self, block: &BlockText) {
+        block.append_to_index(&mut self.fts_body);
+        // Captions are searchable but do not contribute to the excerpt or word count.
+        for field in [&block.content, &block.details] {
+            self.word_count += count_words_bilingual(field);
+            self.preview.push(field, 220);
+        }
+    }
+
+    pub(super) fn excerpt(&self, confidential: bool) -> String {
+        if confidential {
+            "[Encrypted — AES-256-GCM]".into()
+        } else {
+            self.preview.text.clone()
+        }
+    }
+}
+
+/// The same visible text and link snippets must be derived for a local edit and a remote merge.
+pub(super) struct BlockIndex<'a> {
+    object_id: &'a str,
+    confidential: bool,
+    dek: Option<&'a [u8; 32]>,
+    pub(super) text: ObjectText,
+    pub(super) links: Vec<ExtractedLink>,
+}
+
+impl<'a> BlockIndex<'a> {
+    pub(super) fn new(object_id: &'a str, confidential: bool, dek: Option<&'a [u8; 32]>) -> Self {
+        Self {
+            object_id,
+            confidential,
+            dek,
+            text: ObjectText::default(),
+            links: Vec::new(),
+        }
+    }
+
+    fn link(&mut self, target: &str, block_id: &str, kind: &str, label: &str) -> AppResult<()> {
+        if target.is_empty() || target == self.object_id {
+            return Ok(());
+        }
+        let snippet = encrypt_field_if_conf(
+            self.confidential,
+            self.dek,
+            self.object_id,
+            "link_snippet",
+            &truncate_snippet(label, 160),
+        )?;
+        self.links
+            .push((target.into(), Some(block_id.into()), kind.into(), snippet));
+        Ok(())
+    }
+
+    pub(super) fn push(
+        &mut self,
+        block_id: &str,
+        kind: &str,
+        content: &str,
+        props: &Value,
+    ) -> AppResult<()> {
+        let block = BlockText::new(kind, content, props);
+        self.text.push(&block);
+        if !matches!(kind, "image" | "attachment") {
+            for target in extract_mention_ids(content) {
+                self.link(&target, block_id, "mention", &block.content)?;
+            }
+        }
+        if matches!(kind, "object_ref" | "image" | "attachment")
+            && let Some(target) = props.get("refObjectId").and_then(Value::as_str)
+        {
+            let label = match kind {
+                "object_ref" => "Embedded object card",
+                _ if !block.caption.trim().is_empty() => &block.caption,
+                "image" => "Embedded image",
+                _ => "Embedded file",
+            };
+            self.link(target, block_id, "embed", label)?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn prepare_blocks_payload(
     object_id: &str,
     is_confidential: bool,
@@ -41,9 +177,7 @@ pub(super) fn prepare_blocks_payload(
         ));
     }
 
-    let mut plain_texts: Vec<String> = Vec::with_capacity(blocks.len());
-    let mut fts_parts: Vec<String> = Vec::with_capacity(blocks.len());
-    let mut extracted_links: Vec<ExtractedLink> = Vec::new();
+    let mut index = BlockIndex::new(object_id, is_confidential, dek);
     let mut prepared: Vec<PreparedBlock> = Vec::with_capacity(blocks.len());
 
     // Resolve fractional `sort_key`s preserving valid monotonic caller keys and generating gap keys only where needed!
@@ -87,7 +221,7 @@ pub(super) fn prepare_blocks_payload(
 
     for (idx, (b, sort_key)) in blocks
         .into_iter()
-        .zip(resolved_sort_keys.into_iter())
+        .zip(resolved_sort_keys)
         .enumerate()
     {
         let btype = security::validate_block_type(&b.block_type)?;
@@ -95,97 +229,8 @@ pub(super) fn prepare_blocks_payload(
         let bid = b.id.filter(|s| !s.trim().is_empty()).unwrap_or_else(new_id);
         let props_plain = serde_json::to_string(&b.props)?;
 
-        // Never leak file/image payload or generated preview text into FTS5, word count, or excerpts!
         let is_media_block = matches!(btype, "image" | "attachment");
-        let effective_content = if is_media_block { "" } else { b.content.as_str() };
-
-        let stripped = if btype == "table" {
-            extract_table_plain_text(&b.props, effective_content)
-        } else {
-            strip_inline_markdown(effective_content)
-        };
-        if !stripped.trim().is_empty() {
-            plain_texts.push(stripped.clone());
-        }
-        let mut fts_line = stripped.clone();
-        if !is_media_block
-            && let Some(details) = b.props.get("details").and_then(|v| v.as_str())
-        {
-            let sd = strip_inline_markdown(details);
-            if !details.trim().is_empty() {
-                plain_texts.push(sd.clone());
-            }
-            fts_line.push(' ');
-            fts_line.push_str(&sd);
-        }
-        if let Some(cap) = b.props.get("caption").and_then(|v| v.as_str()) {
-            let clean_cap = strip_inline_markdown(cap);
-            if !clean_cap.trim().is_empty() {
-                fts_line.push(' ');
-                fts_line.push_str(&clean_cap);
-            }
-        }
-        if !fts_line.trim().is_empty() {
-            fts_parts.push(fts_line);
-        }
-
-        // Extract @[[uuid|title]] inline mentions
-        for target_id in extract_mention_ids(effective_content) {
-            if target_id != object_id {
-                let raw_snip = truncate_snippet(&stripped, 160);
-                let stored_snip = encrypt_field_if_conf(
-                    is_confidential,
-                    dek,
-                    object_id,
-                    "link_snippet",
-                    &raw_snip,
-                )?;
-                extracted_links.push((
-                    target_id,
-                    Some(bid.clone()),
-                    "mention".to_string(),
-                    stored_snip,
-                ));
-            }
-        }
-
-        // Extract block-level object_ref and linked image/attachment embeds
-        if matches!(btype, "object_ref" | "image" | "attachment")
-            && let Some(target_id) = b.props.get("refObjectId").and_then(|v| v.as_str())
-            && !target_id.is_empty()
-            && target_id != object_id
-        {
-            let raw_label = if btype == "object_ref" {
-                "Embedded object card".to_string()
-            } else {
-                b.props
-                    .get("caption")
-                    .and_then(|v| v.as_str())
-                    .map(strip_inline_markdown)
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        if btype == "image" {
-                            "Embedded image".to_string()
-                        } else {
-                            "Embedded file".to_string()
-                        }
-                    })
-            };
-            let stored_snip = encrypt_field_if_conf(
-                is_confidential,
-                dek,
-                object_id,
-                "link_snippet",
-                &truncate_snippet(&raw_label, 160),
-            )?;
-            extracted_links.push((
-                target_id.to_string(),
-                Some(bid.clone()),
-                "embed".to_string(),
-                stored_snip,
-            ));
-        }
-
+        index.push(&bid, btype, &b.content, &b.props)?;
         prepared.push(PreparedBlock {
             id: bid,
             position: idx as i64,
@@ -200,20 +245,12 @@ pub(super) fn prepare_blocks_payload(
         });
     }
 
-    let joined_plain = plain_texts.join(" ");
-    let word_count = count_words_bilingual(&joined_plain);
-    let excerpt = if is_confidential {
-        "[Encrypted — AES-256-GCM]".to_string()
-    } else {
-        truncate_snippet(&joined_plain, 220)
-    };
-
     Ok(PreparedBlocks {
         blocks: prepared,
-        extracted_links,
-        word_count,
-        excerpt,
-        fts_body: fts_parts.join("\n"),
+        extracted_links: index.links,
+        word_count: index.text.word_count,
+        excerpt: index.text.excerpt(is_confidential),
+        fts_body: index.text.fts_body,
     })
 }
 
@@ -288,41 +325,46 @@ pub(super) fn sync_object_links_conn(
 ) -> AppResult<()> {
     conn.prepare_cached("DELETE FROM object_links WHERE source_object_id = ?1")?
         .execute(params![object_id])?;
-    if extracted_links.is_empty() {
-        return Ok(());
+    insert_object_links_conn(conn, space_id, object_id, &extracted_links, now)?;
+    Ok(())
+}
+
+/// Verify a link's target and insert it in a single statement. Imports use the same
+/// constraints when resolving references to objects created later in the archive.
+pub(crate) fn insert_object_links_conn(
+    conn: &Connection,
+    space_id: &str,
+    object_id: &str,
+    links: &[ExtractedLink],
+    now: &str,
+) -> AppResult<usize> {
+    if links.is_empty() {
+        return Ok(0);
     }
-    let mut exists_stmt = conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM objects WHERE id = ?1 AND space_id = ?2 AND deleted_at IS NULL)",
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO object_links (id, space_id, source_object_id, target_object_id,
+                                   source_block_id, link_kind, context_snippet, created_at)
+         SELECT ?1, ?2, ?3, id, ?5, ?6, ?7, ?8 FROM objects
+         WHERE id = ?4 AND space_id = ?2 AND deleted_at IS NULL",
     )?;
-    let mut insert_stmt = conn.prepare_cached(
-        "INSERT INTO object_links (id, space_id, source_object_id, target_object_id, source_block_id, link_kind, context_snippet, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-    )?;
-    let mut seen_pairs: HashSet<(String, Option<String>, String)> =
-        HashSet::with_capacity(extracted_links.len());
-    for (target_id, block_id, kind, snippet) in extracted_links {
-        if !seen_pairs.insert((target_id.clone(), block_id.clone(), kind.clone())) {
-            continue;
-        }
-        let exists: bool = exists_stmt
-            .query_row(params![target_id, space_id], |r| r.get(0))
-            .unwrap_or(false);
-        if exists {
-            insert_stmt.execute(params![
+    let mut seen = HashSet::with_capacity(links.len());
+    let mut count = 0;
+    for (target, block, kind, snippet) in links {
+        if target != object_id && seen.insert((target, block, kind)) {
+            count += insert.execute(params![
                 new_id(),
                 space_id,
                 object_id,
-                target_id,
-                block_id,
+                target,
+                block,
                 kind,
                 snippet,
                 now
             ])?;
         }
     }
-    Ok(())
+    Ok(count)
 }
-
 pub(super) fn map_object_type_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ObjectType> {
     let schema_str: String = row.get(11)?;
     let schema: Vec<PropertyDefinition> = serde_json::from_str(&schema_str).unwrap_or_default();
@@ -632,33 +674,32 @@ pub fn normalize_iso_timestamp(raw: &str) -> Option<String> {
 }
 
 pub(super) fn extract_table_plain_text(props: &Value, fallback_content: &str) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(headers) = props.get("headers").and_then(|v| v.as_array()) {
-        for h in headers {
-            if let Some(s) = h.as_str() {
-                let clean = strip_inline_markdown(s);
-                if !clean.trim().is_empty() {
-                    parts.push(clean);
-                }
-            }
-        }
+    fn cells(value: &Value) -> impl Iterator<Item = &str> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
     }
-    if let Some(rows) = props.get("rows").and_then(|v| v.as_array()) {
-        for r in rows {
-            if let Some(cells) = r.as_array() {
-                for c in cells {
-                    if let Some(s) = c.as_str() {
-                        let clean = strip_inline_markdown(s);
-                        if !clean.trim().is_empty() {
-                            parts.push(clean);
-                        }
-                    }
-                }
-            }
+    let mut table = String::new();
+    let headers = props.get("headers").into_iter().flat_map(cells);
+    let rows = props
+        .get("rows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    for cell in headers.chain(rows.flat_map(cells)) {
+        let clean = strip_inline_markdown(cell);
+        if clean.trim().is_empty() {
+            continue;
         }
+        if !table.is_empty() {
+            table.push(' ');
+        }
+        table.push_str(&clean);
     }
-    if !parts.is_empty() {
-        return parts.join(" ");
+    if !table.is_empty() {
+        return table;
     }
     // Fallback: strip markdown table pipes and alignment delimiter lines
     let mut lines = Vec::new();
@@ -791,49 +832,18 @@ pub fn slugify(input: &str) -> String {
 
 /// Extract UUIDs from inline mention syntax `@[[<id>|<label>]]`
 pub fn extract_mention_ids(text: &str) -> Vec<String> {
-    let mut ids = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find("@[[") {
-        let after = &rest[start + 3..];
-        if let Some(end) = after.find("]]") {
-            let inner = &after[..end];
-            let id_part = inner.split('|').next().unwrap_or("").trim();
-            if !id_part.is_empty() && id_part.len() <= 64 {
-                ids.push(id_part.to_string());
-            }
-            rest = &after[end + 2..];
-        } else {
-            break;
-        }
-    }
-    ids
+    // Older notes may omit the display label entirely.
+    let mut seen = HashSet::new();
+    crate::ast::inline_chips(text, "@[[")
+        .map(|chip| chip.split_once('|').map_or(chip, |(id, _)| id).trim())
+        .filter(|id| !id.is_empty() && id.len() <= 64 && seen.insert(*id))
+        .map(str::to_owned)
+        .collect()
 }
-
 /// Replace `@[[<id>|<label>]]` and `#[[<tagId>|<label>]]` with readable `@<label>` and `#<label>`
 /// for excerpts, search & word counts.
 pub fn strip_mention_markup(text: &str) -> String {
     crate::ast::expand_structured_chips_to_display(text, None)
-}
-
-fn strip_paired_delimiter(input: &str, delim: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(open) = rest.find(delim) {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + delim.len()..];
-        if let Some(close) = after_open.find(delim) {
-            let inner = &after_open[..close];
-            if !inner.is_empty() && !inner.contains('\n') {
-                out.push_str(inner);
-                rest = &after_open[close + delim.len()..];
-                continue;
-            }
-        }
-        out.push_str(delim);
-        rest = after_open;
-    }
-    out.push_str(rest);
-    out
 }
 
 fn strip_markdown_links(input: &str) -> String {
@@ -863,9 +873,12 @@ fn strip_markdown_links(input: &str) -> String {
     out
 }
 
-fn strip_asymmetric_pair(input: &str, open_delim: &str, close_delim: &str) -> String {
+fn strip_delimited(input: String, open_delim: &str, close_delim: &str) -> String {
+    if !input.contains(open_delim) {
+        return input;
+    }
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
+    let mut rest = input.as_str();
     while let Some(open) = rest.find(open_delim) {
         out.push_str(&rest[..open]);
         let after_open = &rest[open + open_delim.len()..];
@@ -887,37 +900,67 @@ fn strip_asymmetric_pair(input: &str, open_delim: &str, close_delim: &str) -> St
 /// Strips inline mention syntax AND inline Markdown formatting (`**`, `*`, `~~`, `==`, `` ` ``, `<u>`, `[label](url)`)
 /// for clean excerpts, FTS5 search bodies, Tasks Hub display text, and word counts.
 pub fn strip_inline_markdown(text: &str) -> String {
+    if !text.contains(['[', '<', '`', '*', '~', '=']) {
+        return text.to_owned();
+    }
     let mut out = strip_mention_markup(text);
-    out = strip_markdown_links(&out);
-    out = out.replace("<u>", "").replace("</u>", "").replace("<U>", "").replace("</U>", "");
-    out = strip_asymmetric_pair(&out, "`` ", " ``");
-    out = strip_paired_delimiter(&out, "``");
-    out = strip_paired_delimiter(&out, "`");
+    if out.contains("](") {
+        out = strip_markdown_links(&out);
+    }
+    if out.contains('<') {
+        for tag in ["<u>", "</u>", "<U>", "</U>"] {
+            if out.contains(tag) {
+                out = out.replace(tag, "");
+            }
+        }
+    }
+    if out.contains('`') {
+        out = strip_delimited(out, "`` ", " ``");
+        out = strip_delimited(out, "``", "``");
+        out = strip_delimited(out, "`", "`");
+    }
     for _ in 0..3 {
-        let next = strip_paired_delimiter(&out, "***");
-        let next = strip_paired_delimiter(&next, "**");
-        let next = strip_paired_delimiter(&next, "~~");
-        let next = strip_paired_delimiter(&next, "==");
-        let next = strip_paired_delimiter(&next, "*");
-        if next == out {
+        let previous_len = out.len();
+        for delimiter in ["***", "**", "~~", "==", "*"] {
+            out = strip_delimited(out, delimiter, delimiter);
+        }
+        if out.len() == previous_len {
             break;
         }
-        out = next;
     }
     out
 }
+/// Append only the visible prefix, collapsing whitespace across field and block boundaries.
+#[derive(Default)]
+struct Snippet {
+    text: String,
+    chars: usize,
+}
 
-pub(super) fn truncate_snippet(text: &str, max_chars: usize) -> String {
-    let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = cleaned.chars();
-    let taken: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{taken}…")
-    } else {
-        taken
+impl Snippet {
+    fn push(&mut self, field: &str, limit: usize) {
+        if self.chars > limit {
+            return;
+        }
+        for word in field.split_whitespace() {
+            let separator = (!self.text.is_empty()).then_some(' ');
+            for ch in separator.into_iter().chain(word.chars()) {
+                self.chars += 1;
+                if self.chars > limit {
+                    self.text.push('…');
+                    return;
+                }
+                self.text.push(ch);
+            }
+        }
     }
 }
 
+pub(super) fn truncate_snippet(text: &str, max_chars: usize) -> String {
+    let mut snippet = Snippet::default();
+    snippet.push(text, max_chars);
+    snippet.text
+}
 /// Bilingual word count: counts Latin whitespace-separated words + CJK ideographs/kana characters.
 pub(super) fn count_words_bilingual(text: &str) -> i64 {
     let mut count: i64 = 0;
@@ -1059,7 +1102,22 @@ pub fn rekey_confidential_db_conn(
 
 #[cfg(test)]
 mod tests {
-    use super::strip_inline_markdown;
+    use super::{Snippet, strip_inline_markdown, truncate_snippet};
+
+    #[test]
+    fn snippets_preserve_whole_characters_and_collapse_whitespace_across_blocks() {
+        let mut excerpt = Snippet::default();
+        for field in ["\n 雪 ", "  山\t", "  "] {
+            excerpt.push(field, 3);
+        }
+        assert_eq!(excerpt.text, "雪 山");
+        excerpt.push("雲", 3);
+        excerpt.push("続き", 3);
+        assert_eq!(excerpt.text, "雪 山…");
+        assert_eq!(truncate_snippet("雪 山 雲 続き", 3), excerpt.text);
+        assert_eq!(truncate_snippet(" \t", 0), "");
+        assert_eq!(truncate_snippet("文字", 0), "…");
+    }
 
     #[test]
     fn strip_inline_markdown_cleans_rich_syntax_and_keeps_plain_operators() {

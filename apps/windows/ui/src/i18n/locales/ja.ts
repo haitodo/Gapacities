@@ -43,6 +43,9 @@ export const ja: TranslationDict = {
 
   // ==================== APP SHELL & ROUTES ====================
   "app.route.home": "ホーム",
+  "app.boot.loadFailed": "ワークスペースを読み込めませんでした",
+  "app.boot.retry": "再試行",
+  "app.toast.closeUnsaved": "保存が完了していないため、終了を中止しました。もう一度閉じると保存を再試行します。",
   "app.route.calendar": "カレンダー",
   "app.route.tasks": "タスク",
   "app.route.graph": "グラフ",
@@ -943,6 +946,7 @@ export const ja: TranslationDict = {
   "calendar.mode.week": "週",
   "calendar.mode.month": "月",
   "calendar.dailyNoteBadge": "デイリーノート",
+  "calendar.dailyNoteConflict": "この日のデイリーノートはすでに作成されていたため、上書きせずに読み込み直しました。",
   "calendar.openFullPage": "フルページで開く",
   "calendar.tab.dailyNote": "デイリーノート",
   "calendar.tab.dateReferences": "日付参照 ({count})",
@@ -1485,6 +1489,7 @@ export const ja: TranslationDict = {
   "settings.sync.quarantineTitle": "ロールバック / 履歴分岐攻撃を検知したため同期を自動隔離しました",
   "settings.sync.toast.initialized": "R2 耐量子E2EE同期を初期化しました。2-of-3 Shamir 復旧シェアを保管してください",
   "settings.sync.toast.synced": "R2 暗号化同期が完了しました (HEAD #{seq})",
+  "settings.sync.missingAttachment": "添付ファイル（{file}）が端末にも同期先にもないため、送信を中止しました。変更は送信待ちです。ファイルを復元してから再度同期してください。",
   "settings.sync.toast.inviteCreated": "10分間有効なペアリング招待を発行しました",
   "settings.sync.toast.joinPrepared": "参加リクエストを送信しました。既存端末で照合コード {sas} を確認して「承認」を押してください",
   "settings.sync.toast.approved": "端末を承認し、X-Wing 耐量子鍵束を配送しました (Commit #{seq})",

@@ -2,6 +2,7 @@ package io.gapacities.mobile.sync
 
 import androidx.work.ExistingWorkPolicy
 import androidx.work.WorkInfo.State
+import io.gapacities.mobile.bridge.GapacitiesNative
 import io.gapacities.mobile.data.SyncCycleReportUi
 import io.gapacities.mobile.data.SyncStatusUi
 import kotlinx.coroutines.CompletableDeferred
@@ -23,6 +24,24 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 class VaultSyncCoordinatorTest {
+    @Test
+    fun missingAttachmentIsReportedToTheForegroundUntilSyncSucceeds() = runBlocking {
+        val failure = GapacitiesNative.NativeException("MISSING_SYNC_ATTACHMENT", "Restore test.gblob")
+        var missing = true
+        val coordinator = VaultSyncCoordinator(Mutex(), { status(head = 1) }) {
+            if (missing) throw failure
+            report(head = 2)
+        }
+
+        assertSame(failure, runCatching { coordinator.run() }.exceptionOrNull())
+        assertNull(coordinator.updates.value.missingAttachmentError)
+        assertSame(failure, runCatching { coordinator.run(automatic = true) }.exceptionOrNull())
+        assertEquals(failure.message, coordinator.updates.value.missingAttachmentError)
+        missing = false
+        coordinator.run(automatic = true)
+        assertNull(coordinator.updates.value.missingAttachmentError)
+    }
+
     @Test
     fun cancelledWorkerRetainsAppliedChangesThroughAQueuedForegroundCycle() = runBlocking {
         val workerStarted = CompletableDeferred<Unit>()

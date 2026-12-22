@@ -32,9 +32,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::ast::{extract_inline_mention_ids, extract_inline_tag_ids};
 use crate::blob_store::{self, DomainAttachmentKeys};
-use crate::db::{new_id, now_iso};
+use crate::db::{delete_object_fts_conn, new_id, now_iso, reconcile_object_derived_indexes};
 use crate::error::{AppError, AppResult};
 use crate::models::PropertyDefinition;
 use crate::pq_crypto::{
@@ -48,6 +47,8 @@ use crate::security;
 use crate::sync_primitives::{
     merge_object_type_schema_lww, merge_properties_field_lww,
 };
+
+mod push;
 
 fn compare_hlc(a: &str, b: &str) -> std::cmp::Ordering {
     a.cmp(b)
@@ -240,7 +241,7 @@ pub fn verify_worker_pop_headers(
             .iter()
             .find(|(hk, _)| hk.eq_ignore_ascii_case(k))
             .map(|(_, v)| v.as_str())
-            .ok_or_else(|| AppError::AuthenticationFailed)
+            .ok_or(AppError::AuthenticationFailed)
     };
     let vid = get_h("x-gap-vault-id")?;
     let did = get_h("x-gap-device-id")?;
@@ -1965,16 +1966,48 @@ fn verify_receipt(
     verify_p256_signature_strict(pubkey_sec1, msg.as_bytes(), &sig)
 }
 
-fn pack_aead_key_and_aad(
-    epoch_kek: &LockedKey,
-    sync_vault_id_hex: &str,
+struct PackHeader<'a> {
+    sync_vault_id_hex: &'a str,
     commit_seq: u64,
     key_epoch: u64,
     protection: u8,
-    writer_id: &str,
-    pack_id: &str,
-    merkle_root_hex: &str,
+    writer_id: &'a str,
+    pack_id: &'a str,
+    merkle_root_hex: &'a str,
+}
+
+impl<'a> PackHeader<'a> {
+    fn from_reference(
+        sync_vault_id_hex: &'a str,
+        commit_seq: u64,
+        writer_id: &'a str,
+        reference: &'a PackEnvelopeRef,
+    ) -> Self {
+        Self {
+            sync_vault_id_hex,
+            commit_seq,
+            key_epoch: reference.key_epoch,
+            protection: reference.protection,
+            writer_id,
+            pack_id: &reference.pack_id,
+            merkle_root_hex: &reference.merkle_root_hex,
+        }
+    }
+}
+
+fn pack_aead_key_and_aad(
+    epoch_kek: &LockedKey,
+    header: &PackHeader<'_>,
 ) -> (Zeroizing<[u8; 32]>, Vec<u8>) {
+    let PackHeader {
+        sync_vault_id_hex,
+        commit_seq,
+        key_epoch,
+        protection,
+        writer_id,
+        pack_id,
+        merkle_root_hex,
+    } = *header;
     let mut kdf = blake3::Hasher::new_derive_key("gapacities.v3.pack_aead_key");
     kdf.update(epoch_kek.as_bytes());
     kdf.update(pack_id.as_bytes());
@@ -1989,32 +2022,36 @@ fn pack_aead_key_and_aad(
     (subkey, aad)
 }
 
+fn pack_merkle_root(pack: &PackPlaintext) -> AppResult<String> {
+    let mut commitments = Vec::with_capacity(pack.ops.len());
+    for cop in &pack.ops {
+        let nonce: [u8; 32] = B64URL
+            .decode(&cop.op_secret_nonce_b64)
+            .map_err(|_| AppError::Integrity("Malformed op_secret_nonce".into()))?
+            .try_into()
+            .map_err(|_| AppError::Integrity("Invalid op_secret_nonce length".into()))?;
+        let op_bytes = serde_json::to_vec(&cop.op)?;
+        commitments.push(compute_op_commitment(&nonce, &op_bytes));
+    }
+    Ok(security::bytes_to_hex(&compute_merkle_root(&commitments)))
+}
+
 fn encrypt_pack_padme(
     epoch_kek: &LockedKey,
     pack: &PackPlaintext,
     pack_id: &str,
 ) -> AppResult<(Vec<u8>, String)> {
-    let mut commitments = Vec::with_capacity(pack.ops.len());
-    for cop in &pack.ops {
-        let nonce_vec = B64URL
-            .decode(&cop.op_secret_nonce_b64)
-            .map_err(|_| AppError::Crypto("Invalid op_secret_nonce".into()))?;
-        let mut nonce = [0u8; 32];
-        nonce.copy_from_slice(&nonce_vec);
-        let op_bytes = serde_json::to_vec(&cop.op)?;
-        commitments.push(compute_op_commitment(&nonce, &op_bytes));
-    }
-    let merkle_root_hex = security::bytes_to_hex(&compute_merkle_root(&commitments));
-    let (subkey, aad) = pack_aead_key_and_aad(
-        epoch_kek,
-        &pack.sync_vault_id_hex,
-        pack.commit_seq,
-        pack.key_epoch,
-        pack.protection,
-        &pack.writer_id,
+    let merkle_root_hex = pack_merkle_root(pack)?;
+    let header = PackHeader {
+        sync_vault_id_hex: &pack.sync_vault_id_hex,
+        commit_seq: pack.commit_seq,
+        key_epoch: pack.key_epoch,
+        protection: pack.protection,
+        writer_id: &pack.writer_id,
         pack_id,
-        &merkle_root_hex,
-    );
+        merkle_root_hex: &merkle_root_hex,
+    };
+    let (subkey, aad) = pack_aead_key_and_aad(epoch_kek, &header);
 
     let json_bytes = Zeroizing::new(serde_json::to_vec(pack)?);
     let mut padded = padme_pad(&json_bytes)?;
@@ -2033,16 +2070,9 @@ fn encrypt_pack_padme(
     Ok((out, merkle_root_hex))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn decrypt_and_verify_pack_padme(
     epoch_kek: &LockedKey,
-    sync_vault_id_hex: &str,
-    commit_seq: u64,
-    key_epoch: u64,
-    protection: u8,
-    writer_id: &str,
-    pack_id: &str,
-    expected_merkle_root_hex: &str,
+    header: PackHeader<'_>,
     ciphertext: &[u8],
 ) -> AppResult<PackPlaintext> {
     if ciphertext.len() < 24 + 4096 + 16 {
@@ -2050,16 +2080,7 @@ fn decrypt_and_verify_pack_padme(
             "Pack ciphertext is shorter than PADME 4 KiB minimum frame".into(),
         ));
     }
-    let (subkey, aad) = pack_aead_key_and_aad(
-        epoch_kek,
-        sync_vault_id_hex,
-        commit_seq,
-        key_epoch,
-        protection,
-        writer_id,
-        pack_id,
-        expected_merkle_root_hex,
-    );
+    let (subkey, aad) = pack_aead_key_and_aad(epoch_kek, &header);
     let cipher = XChaCha20Poly1305::new_from_slice(&*subkey)
         .map_err(|_| AppError::Crypto("Invalid pack AEAD subkey".into()))?;
     let mut nonce = [0u8; 24];
@@ -2080,30 +2101,17 @@ fn decrypt_and_verify_pack_padme(
     let unpadded = padme_unpad(&buf)?;
     let pack: PackPlaintext = serde_json::from_slice(&unpadded)
         .map_err(|e| AppError::Integrity(format!("Corrupted pack JSON: {e}")))?;
-    if pack.sync_vault_id_hex != sync_vault_id_hex
-        || pack.commit_seq != commit_seq
-        || pack.protection != protection
-        || pack.key_epoch != key_epoch
-        || pack.writer_id != writer_id
+    if pack.sync_vault_id_hex != header.sync_vault_id_hex
+        || pack.commit_seq != header.commit_seq
+        || pack.protection != header.protection
+        || pack.key_epoch != header.key_epoch
+        || pack.writer_id != header.writer_id
     {
         return Err(AppError::Integrity("Pack inner header mismatch".into()));
     }
 
-    let mut commitments = Vec::with_capacity(pack.ops.len());
-    for cop in &pack.ops {
-        let nonce_vec = B64URL
-            .decode(&cop.op_secret_nonce_b64)
-            .map_err(|_| AppError::Integrity("Malformed op_secret_nonce".into()))?;
-        if nonce_vec.len() != 32 {
-            return Err(AppError::Integrity("Invalid op_secret_nonce length".into()));
-        }
-        let mut op_nonce = [0u8; 32];
-        op_nonce.copy_from_slice(&nonce_vec);
-        let op_bytes = serde_json::to_vec(&cop.op)?;
-        commitments.push(compute_op_commitment(&op_nonce, &op_bytes));
-    }
-    let actual_root = security::bytes_to_hex(&compute_merkle_root(&commitments));
-    if !actual_root.eq_ignore_ascii_case(expected_merkle_root_hex) {
+    let actual_root = pack_merkle_root(&pack)?;
+    if !actual_root.eq_ignore_ascii_case(header.merkle_root_hex) {
         return Err(AppError::Integrity(
             "Pack Merkle op-commitment root mismatch".into(),
         ));
@@ -2579,25 +2587,16 @@ pub fn init_vault_sync_genesis_with_token(
 pub fn encode_compact_invite_code(invite: &PairingInviteToken) -> AppResult<String> {
     // Ultra-compact binary format `GAPB3-<base64url>` (~270 chars vs ~500 chars JSON -> crisp, fast-scanning QR!)
     // Layout: [1B ver=3][1B has_inv_id][16B inv_id?][32B vault_id][65B root_pk][32B psk][8B exp_be][utf8 endpoint]
-    if let Ok(vid_vec) = (0..invite.sync_vault_id_hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&invite.sync_vault_id_hex[i..i + 2], 16))
-        .collect::<Result<Vec<u8>, _>>()
-        && vid_vec.len() == 32
+    if let Some(vid) = security::decode_fixed_hex::<32>(&invite.sync_vault_id_hex)
         && let Ok(root_pk) = B64URL.decode(&invite.root_trust_pubkey_b64)
         && root_pk.len() == 65
         && let Ok(psk) = B64URL.decode(&invite.pairing_psk_b64)
         && psk.len() == 32
     {
-        let inv_bytes_opt = invite.invite_id.as_ref().and_then(|id| {
-            if id.len() != 32 {
-                return None;
-            }
-            (0..32)
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&id[i..i + 2], 16).ok())
-                .collect::<Option<Vec<u8>>>()
-        });
+        let inv_bytes_opt = invite
+            .invite_id
+            .as_deref()
+            .and_then(security::decode_fixed_hex::<16>);
         let ep_bytes = invite.worker_endpoint.trim().as_bytes();
         let mut buf = Vec::with_capacity(155 + ep_bytes.len());
         buf.push(3u8);
@@ -2607,7 +2606,7 @@ pub fn encode_compact_invite_code(invite: &PairingInviteToken) -> AppResult<Stri
         } else {
             buf.push(0u8);
         }
-        buf.extend_from_slice(&vid_vec);
+        buf.extend_from_slice(&vid);
         buf.extend_from_slice(&root_pk);
         buf.extend_from_slice(&psk);
         buf.extend_from_slice(&invite.expires_at_epoch.to_be_bytes());
@@ -3830,13 +3829,8 @@ pub fn recover_vault_from_shamir_shares(
     if expected_sync_vault_id_hex.len() != 64 {
         return Err(AppError::Validation("sync_vault_id must be 32 bytes (64 hex)".into()));
     }
-    let vid_vec = (0..64)
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&expected_sync_vault_id_hex[i..i + 2], 16))
-        .collect::<Result<Vec<u8>, _>>()
-        .map_err(|_| AppError::Validation("Invalid sync_vault_id hex".into()))?;
-    let mut expected_vid = [0u8; 32];
-    expected_vid.copy_from_slice(&vid_vec);
+    let expected_vid = security::decode_fixed_hex::<32>(expected_sync_vault_id_hex)
+        .ok_or_else(|| AppError::Validation("Invalid sync_vault_id hex".into()))?;
 
     let recovery_seed = combine_recovery_shards_2_of_3(share_a_mnemonic, share_b_mnemonic, &expected_vid, 1)?;
     let (recovery_admin_kp, recovery_kem_kp, derived_vid) =
@@ -4235,13 +4229,7 @@ pub fn sync_now(
 
     // 4. Push local `sync_outbox` (including any `RescueRestoreObject` ops generated during step 2!)
     //    with automatic 412 CAS retry!
-    let (pushed_seq, extra_pulled) = push_pending_outbox(rt, transport, blob_policy)?;
-    report.include_pull(extra_pulled);
-    report.pushed_commit_seq = pushed_seq;
-    report.head_seq = report.head_seq.max(pushed_seq.unwrap_or(0));
-    if let Ok(db) = rt.db() {
-        let _ = crate::cf_analytics::flush_ledger_after_sync(&db.conn);
-    }
+    push::PushVault::Exclusive(rt).drain(transport, blob_policy, &mut report)?;
 
     Ok(report)
 }
@@ -4941,18 +4929,15 @@ pub fn harvest_local_changes_to_outbox(rt: &mut VaultRuntime) -> AppResult<usize
                     synced_normal_objs.insert(eid.clone());
                 }
 
-                let (obj_op, blk_ops, blob_deps) =
-                    build_full_object_and_block_ops(&tx, &eid, dek_opt.as_ref(), &op_hlc)?;
+                // Promotion already removed the previous watermark, forcing a complete copy.
+                let changes = build_object_changes(
+                    &tx, &eid, dek_opt.as_ref(), &op_hlc, block_watermarks.get(&eid).map(String::as_str),
+                )?;
                 let prot = u8::from(is_conf);
-                let unpushed_blob_deps: Vec<String> = if just_promoted_conf {
-                    blob_deps.clone()
-                } else {
-                    blob_deps
-                        .iter()
-                        .filter(|b| !uploaded_blobs.contains(*b))
-                        .cloned()
-                        .collect()
-                };
+                let mut unpushed_blob_deps = changes.blob_deps;
+                if !just_promoted_conf {
+                    unpushed_blob_deps.retain(|b| !uploaded_blobs.contains(b));
+                }
                 // Only emit dependent blob/file_asset ops for blobs not yet confirmed on R2 (or newly promoted)!
                 for (b_op_kind, b_id, b_op, b_deps) in build_dependent_asset_ops(
                     &tx,
@@ -4995,59 +4980,30 @@ pub fn harvest_local_changes_to_outbox(rt: &mut VaultRuntime) -> AppResult<usize
                     &op_hlc,
                     &observed_frontier,
                     &unpushed_blob_deps,
-                    &obj_op,
+                    &changes.object,
                 )?;
                 enqueued += 1;
 
-                // Delta Block Harvesting: only emit blocks modified after `prev_watermark_hlc`!
-                let prev_wm = if just_promoted_conf {
-                    None
-                } else {
-                    block_watermarks.get(&eid).cloned()
-                };
-                let mut max_blk_hlc = prev_wm.clone().unwrap_or_default();
-                for (bid, bop) in blk_ops {
-                    let blk_eff_hlc = match &bop {
-                        SyncOp::UpsertBlock {
-                            placement_hlc,
-                            content_hlc,
-                            ..
-                        } => {
-                            if compare_hlc(placement_hlc, content_hlc).is_ge() {
-                                placement_hlc.clone()
-                            } else {
-                                content_hlc.clone()
-                            }
-                        }
-                        _ => op_hlc.clone(),
-                    };
-                    if compare_hlc(&blk_eff_hlc, &max_blk_hlc).is_gt() {
-                        max_blk_hlc = blk_eff_hlc.clone();
-                    }
-                    let should_emit = prev_wm
-                        .as_deref()
-                        .is_none_or(|wm| wm.is_empty() || compare_hlc(&blk_eff_hlc, wm).is_gt());
-                    if should_emit {
-                        enqueue_outbox_op(
-                            &tx,
-                            &vmk,
-                            &vid_hex,
-                            &writer_id,
-                            &mut next_op_seq,
-                            prot,
-                            "block",
-                            &bid,
-                            Some(&sid),
-                            &op_hlc,
-                            &observed_frontier,
-                            &[],
-                            &bop,
-                        )?;
-                        enqueued += 1;
-                    }
+                for (bid, block) in changes.blocks {
+                    enqueue_outbox_op(
+                        &tx,
+                        &vmk,
+                        &vid_hex,
+                        &writer_id,
+                        &mut next_op_seq,
+                        prot,
+                        "block",
+                        &bid,
+                        Some(&sid),
+                        &op_hlc,
+                        &observed_frontier,
+                        &[],
+                        &block,
+                    )?;
+                    enqueued += 1;
                 }
-                if !max_blk_hlc.is_empty() {
-                    block_watermarks.insert(eid.clone(), max_blk_hlc);
+                if !changes.max_block_hlc.is_empty() {
+                    block_watermarks.insert(eid, changes.max_block_hlc);
                 }
             }
             ("object", "delete") => {
@@ -5359,12 +5315,20 @@ fn decrypt_if_conf(
     }
 }
 
-fn build_full_object_and_block_ops(
+struct ObjectChanges {
+    object: SyncOp,
+    blocks: Vec<(String, SyncOp)>,
+    blob_deps: Vec<String>,
+    max_block_hlc: String,
+}
+
+fn build_object_changes(
     conn: &Connection,
     object_id: &str,
     dek: Option<&[u8; 32]>,
     fallback_hlc: &str,
-) -> AppResult<(SyncOp, Vec<(String, SyncOp)>, Vec<String>)> {
+    after_hlc: Option<&str>,
+) -> AppResult<ObjectChanges> {
     let (
         sid,
         tid,
@@ -5481,75 +5445,69 @@ fn build_full_object_and_block_ops(
         updated_at: uat,
     };
 
-    let mut bstmt = conn.prepare_cached(
-        "SELECT id, sort_key, block_type, content, props_json,
-                placement_hlc, content_hlc, hlc, created_at, updated_at
-         FROM blocks WHERE object_id = ?1 ORDER BY sort_key ASC, id ASC",
+    // Filter by both clocks before materializing or decrypting block bodies. Older rows
+    // may have only a block clock, or no block clock until their first edit.
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, sort_key, block_type, content, props_json, placed, edited, created_at, updated_at
+         FROM (
+             SELECT id, sort_key, block_type, content, props_json, created_at, updated_at,
+                    COALESCE(NULLIF(placement_hlc, ''), NULLIF(hlc, ''), ?2) AS placed,
+                    COALESCE(NULLIF(content_hlc, ''), NULLIF(hlc, ''), ?2) AS edited
+             FROM blocks WHERE object_id = ?1
+         )
+         WHERE ?3 = '' OR MAX(placed, edited) > ?3
+         ORDER BY sort_key, id",
     )?;
-    let brows: Vec<(
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-        String,
-    )> = bstmt
-        .query_map(params![object_id], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-                r.get(9)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut blk_ops = Vec::with_capacity(brows.len());
-    for (bid, skey, btype, raw_c, raw_p, phlc, chlc, bhlc, bcat, buat) in brows {
-        let plain_c = decrypt_if_conf(is_conf, dek, object_id, "block_content", &raw_c)?;
-        let plain_p = decrypt_if_conf(is_conf, dek, object_id, "block_props", &raw_p)?;
-        let eff_base = if bhlc.is_empty() { &eff_obj_hlc } else { &bhlc };
-        let eff_phlc = if phlc.is_empty() {
-            eff_base.to_string()
-        } else {
-            phlc
+    let mut rows = stmt.query(params![
+        object_id,
+        eff_obj_hlc,
+        after_hlc.unwrap_or_default()
+    ])?;
+    let mut blocks = Vec::new();
+    let mut max_block_hlc = String::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let placement_hlc: String = row.get(5)?;
+        let content_hlc: String = row.get(6)?;
+        let latest = std::cmp::max(&placement_hlc, &content_hlc);
+        if latest > &max_block_hlc {
+            max_block_hlc.clone_from(latest);
+        }
+        let op = SyncOp::UpsertBlock {
+            id: id.clone(),
+            object_id: object_id.to_string(),
+            space_id: sid.clone(),
+            parent_block_id: None,
+            sort_key: row.get(1)?,
+            block_type: row.get(2)?,
+            plain_content: decrypt_if_conf(
+                is_conf,
+                dek,
+                object_id,
+                "block_content",
+                &row.get::<_, String>(3)?,
+            )?,
+            plain_props_json: decrypt_if_conf(
+                is_conf,
+                dek,
+                object_id,
+                "block_props",
+                &row.get::<_, String>(4)?,
+            )?,
+            placement_hlc,
+            content_hlc,
+            is_confidential: is_conf,
+            created_at: row.get(7)?,
+            updated_at: row.get(8)?,
         };
-        let eff_chlc = if chlc.is_empty() {
-            eff_base.to_string()
-        } else {
-            chlc
-        };
-        blk_ops.push((
-            bid.clone(),
-            SyncOp::UpsertBlock {
-                id: bid,
-                object_id: object_id.to_string(),
-                space_id: sid.clone(),
-                parent_block_id: None,
-                sort_key: skey,
-                block_type: btype,
-                plain_content: plain_c,
-                plain_props_json: plain_p,
-                placement_hlc: eff_phlc,
-                content_hlc: eff_chlc,
-                is_confidential: is_conf,
-                created_at: bcat,
-                updated_at: buat,
-            },
-        ));
+        blocks.push((id, op));
     }
-
-    Ok((obj_op, blk_ops, blob_deps))
+    Ok(ObjectChanges {
+        object: obj_op,
+        blocks,
+        blob_deps,
+        max_block_hlc,
+    })
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -5676,403 +5634,6 @@ fn build_dependent_asset_ops(
 }
 
 // ---------- Push Engine (Blob-Before-Commit + PADME Packs + 412 CAS Retry) ----------
-
-fn push_pending_outbox(
-    rt: &mut VaultRuntime,
-    transport: &dyn SyncTransport,
-    blob_policy: BlobSyncPolicy,
-) -> AppResult<(Option<u64>, SyncCycleReport)> {
-    let mut cumulative_pull = SyncCycleReport::default();
-    let mut last_pushed_seq: Option<u64> = None;
-
-    // Drain all pending outbox operations in <= 512-op batches so large initial vaults push completely in 1 call!
-    loop {
-        let mut batch_committed = false;
-
-        for _attempt in 0..8 {
-            let vmk = rt.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
-            let vault_dir = rt.vault_dir.clone();
-
-            let (local_keys, cur_epoch, rec_epoch, min_ckpt, local_head, mut uploaded_blobs, pending_rows) = {
-                let db = rt.db()?;
-                let lk = load_local_device_keys(&db.conn, &vmk)?;
-                let (ep, rep, mckpt): (u64, u64, u64) = db
-                    .conn
-                    .prepare_cached(
-                        "SELECT current_key_epoch, recovery_epoch, min_checkpoint_seq FROM sync_vault_state WHERE id = 1",
-                    )?
-                    .query_row([], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)? as u64,
-                            r.get::<_, i64>(1)? as u64,
-                            r.get::<_, i64>(2)? as u64,
-                        ))
-                    })?;
-                let uploaded = load_uploaded_blob_set(&db.conn)?;
-
-                let mut stmt = db.conn.prepare_cached(
-                    "SELECT writer_id, op_seq, edit_id, protection, op_hlc, observed_hlc,
-                            op_secret_nonce_b64, payload_enc, blob_deps_json
-                     FROM sync_outbox
-                     WHERE published_commit_seq IS NULL
-                     ORDER BY op_seq ASC
-                     LIMIT 512",
-                )?;
-                let rows: Vec<(String, u64, String, u8, String, String, String, String, String)> = stmt
-                    .query_map([], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get::<_, i64>(1)? as u64,
-                            r.get(2)?,
-                            r.get::<_, i64>(3)? as u8,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                            r.get(7)?,
-                            r.get(8)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                (lk, ep, rep, mckpt, read_verified_head(&db.conn)?, uploaded, rows)
-            };
-
-            if pending_rows.is_empty() {
-                return Ok((last_pushed_seq, cumulative_pull));
-            }
-
-            // Enforce 90% R2 Free Tier Upload Hard Brake before pushing new blobs/packs
-            {
-                let mut est_blob_bytes = 0u64;
-                let mut est_class_a = 3u64; // pack(s) + commit + head CAS
-                let mut seen_pending_blobs = HashSet::new();
-                for (_, _, _, _, _, _, _, _, deps_json) in &pending_rows {
-                    let deps: Vec<String> = serde_json::from_str(deps_json).unwrap_or_default();
-                    for bid in deps {
-                        if !uploaded_blobs.contains(&bid) && seen_pending_blobs.insert(bid.clone())
-                            && let Ok(gpath) = blob_store::gblob_path(&vault_dir, &bid)
-                            && let Ok(meta) = fs::metadata(&gpath)
-                        {
-                            let len = meta.len();
-                            est_blob_bytes = est_blob_bytes.saturating_add(len);
-                            let parts = len.div_ceil(MULTIPART_PART_BYTES as u64).max(1);
-                            est_class_a = est_class_a
-                                .saturating_add(parts + if len > MULTIPART_PART_BYTES as u64 { 2 } else { 0 });
-                        }
-                    }
-                }
-                let est_pack_bytes = ((pending_rows.len() as u64).saturating_mul(512)).max(4096) + 2048;
-                let db = rt.db()?;
-                if let Some(brake_reason) = crate::cf_analytics::evaluate_upload_hard_brake(
-                    &db.conn,
-                    est_blob_bytes.saturating_add(est_pack_bytes),
-                    est_class_a,
-                )? {
-                    let _ = crate::cf_analytics::set_last_hard_brake_reason(&db.conn, Some(&brake_reason));
-                    cumulative_pull.quota_paused_reason = Some(brake_reason);
-                    return Ok((last_pushed_seq, cumulative_pull));
-                } else {
-                    let _ = crate::cf_analytics::set_last_hard_brake_reason(&db.conn, None);
-                }
-            }
-
-            let signer = WorkerAuthSigner {
-                sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-                device_id: local_keys.device_id.clone(),
-                sign_kp: local_keys.sign_kp.clone(),
-            };
-
-            // 1. Blob-Before-Commit: stream-upload only `.gblob` files not yet confirmed on R2!
-            let mut newly_uploaded = false;
-            for (_, _, _, _, _, _, _, _, deps_json) in &pending_rows {
-                let deps: Vec<String> = serde_json::from_str(deps_json).unwrap_or_default();
-                for bid in deps {
-                    if !uploaded_blobs.contains(&bid) {
-                        let gpath = blob_store::gblob_path(&vault_dir, &bid)?;
-                        if gpath.is_file() {
-                            transport.put_immutable_file(&blob_r2_key(&bid), &gpath, Some(&signer))?;
-                            uploaded_blobs.insert(bid);
-                            newly_uploaded = true;
-                        }
-                    }
-                }
-            }
-            if newly_uploaded {
-                let db = rt.db_mut()?;
-                save_uploaded_blob_set(&db.conn, &uploaded_blobs)?;
-            }
-
-            let (head_bytes, head_etag) = transport
-                .get_head(Some(&signer))?
-                .ok_or_else(|| AppError::Integrity("Missing remote head before push".into()))?;
-            let prev_head: SignedHead = serde_json::from_slice(&head_bytes)?;
-
-            // A successful CAS on an unseen parent would skip applying that parent's changes.
-            if !prev_head.matches_verified_parent(&local_head) {
-                cumulative_pull.include_pull(pull_and_apply_remote(rt, transport, blob_policy, None)?);
-                continue;
-            }
-
-            // Check that local device is still an active member (reject pushing if revoked!)
-            if !prev_head
-                .active_members
-                .iter()
-                .any(|m| m.device_id == local_keys.device_id && m.status == "active")
-            {
-                return Err(AppError::AuthenticationFailed);
-            }
-
-            let next_seq = prev_head.head_seq + 1;
-
-            let (norm_kek, conf_kek_opt) = {
-                let db = rt.db()?;
-                let nk = load_local_epoch_kek(&db.conn, &vmk, &local_keys.sync_vault_id_hex, cur_epoch, 0)?;
-                let ck = load_local_epoch_kek(&db.conn, &vmk, &local_keys.sync_vault_id_hex, cur_epoch, 1).ok();
-                (nk, ck)
-            };
-
-            let mut norm_ops = Vec::new();
-            let mut conf_ops = Vec::new();
-            let mut included_op_seqs = Vec::new();
-
-            for (wid, op_seq, edit_id, prot, op_hlc, obs_hlc, nonce_b64, payload_enc, _) in pending_rows {
-                if prot == 1 && conf_kek_opt.is_none() {
-                    continue;
-                }
-                let aad = format!(
-                    "gapacities.v3.outbox:{}:{wid}:{op_seq}:{prot}",
-                    local_keys.sync_vault_id_hex
-                );
-                let op_bytes = security::decrypt_token_to_bytes(vmk.as_bytes(), &payload_enc, aad.as_bytes())?;
-                let op: SyncOp = serde_json::from_slice(&op_bytes)?;
-                let cop = CommittedOp {
-                    writer_id: wid,
-                    op_seq,
-                    edit_id,
-                    op_hlc,
-                    observed_hlc: obs_hlc,
-                    op_secret_nonce_b64: nonce_b64,
-                    op,
-                };
-                included_op_seqs.push(op_seq);
-                if prot == 1 {
-                    conf_ops.push(cop);
-                } else {
-                    norm_ops.push(cop);
-                }
-            }
-
-            if included_op_seqs.is_empty() {
-                return Ok((last_pushed_seq, cumulative_pull));
-            }
-
-            let mut pack_refs = Vec::new();
-            if !norm_ops.is_empty() {
-                let min_s = norm_ops.iter().map(|o| o.op_seq).min();
-                let max_s = norm_ops.iter().map(|o| o.op_seq).max();
-                let (_, pack_id) = generate_hex_id_128();
-                let pt = PackPlaintext {
-                    sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-                    commit_seq: next_seq,
-                    writer_id: local_keys.device_id.clone(),
-                    protection: 0,
-                    key_epoch: cur_epoch,
-                    ops: norm_ops,
-                };
-                let op_count = pt.ops.len();
-                let (ct, mroot) = encrypt_pack_padme(&norm_kek, &pt, &pack_id)?;
-                transport.put_immutable(&pack_r2_key(&pack_id), &ct, Some(&signer))?;
-                pack_refs.push(PackEnvelopeRef {
-                    pack_id,
-                    protection: 0,
-                    key_epoch: cur_epoch,
-                    op_count,
-                    merkle_root_hex: mroot,
-                    byte_len: ct.len() as u64,
-                    min_op_seq: min_s,
-                    max_op_seq: max_s,
-                });
-            }
-            if !conf_ops.is_empty()
-                && let Some(ref conf_kek) = conf_kek_opt
-            {
-                let min_s = conf_ops.iter().map(|o| o.op_seq).min();
-                let max_s = conf_ops.iter().map(|o| o.op_seq).max();
-                let (_, pack_id) = generate_hex_id_128();
-                let pt = PackPlaintext {
-                    sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-                    commit_seq: next_seq,
-                    writer_id: local_keys.device_id.clone(),
-                    protection: 1,
-                    key_epoch: cur_epoch,
-                    ops: conf_ops,
-                };
-                let op_count = pt.ops.len();
-                let (ct, mroot) = encrypt_pack_padme(conf_kek, &pt, &pack_id)?;
-                transport.put_immutable(&pack_r2_key(&pack_id), &ct, Some(&signer))?;
-                pack_refs.push(PackEnvelopeRef {
-                    pack_id,
-                    protection: 1,
-                    key_epoch: cur_epoch,
-                    op_count,
-                    merkle_root_hex: mroot,
-                    byte_len: ct.len() as u64,
-                    min_op_seq: min_s,
-                    max_op_seq: max_s,
-                });
-            }
-
-            let now = now_iso();
-            let mut receipt = DeviceSyncReceipt {
-                device_id: local_keys.device_id.clone(),
-                normal_applied_seq: next_seq,
-                conf_applied_seq: if rt.crypto.is_confidential_locked() {
-                    0
-                } else {
-                    next_seq
-                },
-                head_hash_hex: String::new(),
-                updated_at: now.clone(),
-                signature_b64: String::new(),
-            };
-
-            let mut commit = CommitRecord {
-                sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-                seq: next_seq,
-                prev_commit_hash_hex: prev_head.head_commit_hash_hex.clone(),
-                writer_id: local_keys.device_id.clone(),
-                commit_kind: "data".into(),
-                key_epoch: cur_epoch,
-                recovery_epoch: rec_epoch,
-                members: None,
-                epoch_manifests: Vec::new(),
-                packs: pack_refs,
-                receipt: None,
-                created_at: now.clone(),
-                signature_b64: String::new(),
-            };
-            let commit_hash = sign_commit_record(&mut commit, &local_keys.sign_kp)?;
-            let commit_hash_hex = security::bytes_to_hex(&commit_hash);
-            receipt.head_hash_hex = commit_hash_hex.clone();
-            sign_receipt(&mut receipt, &local_keys.sync_vault_id_hex, &local_keys.sign_kp)?;
-
-            let mut new_head = SignedHead {
-                sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-                root_trust_pubkey_b64: local_keys.root_trust_pubkey_b64.clone(),
-                head_seq: next_seq,
-                head_commit_hash_hex: commit_hash_hex.clone(),
-                key_epoch: cur_epoch,
-                recovery_epoch: rec_epoch,
-                min_checkpoint_seq: min_ckpt,
-                active_members: prev_head.active_members.clone(),
-                updated_at: now.clone(),
-                signer_device_id: local_keys.device_id.clone(),
-                signature_b64: String::new(),
-            };
-            sign_head_record(&mut new_head, &local_keys.sign_kp)?;
-
-            let raw_commit_bytes = serde_json::to_vec(&commit)?;
-            let raw_head_bytes = serde_json::to_vec(&new_head)?;
-            let pushed_pack_lens: Vec<u64> = commit.packs.iter().map(|p| p.byte_len).collect();
-
-            match transport.put_immutable(
-                &commit_r2_key(&commit_hash_hex),
-                &raw_commit_bytes,
-                Some(&signer),
-            ) {
-                Ok(()) => {}
-                Err(AppError::Conflict(_)) => {
-                    cumulative_pull.include_pull(pull_and_apply_remote(rt, transport, blob_policy, None)?);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
-
-            match transport.cas_head(
-                Some(&head_etag),
-                &raw_head_bytes,
-                Some(&signer),
-            ) {
-                Ok(CasOutcome::Updated { .. }) => {
-                    let db = rt.db_mut()?;
-                    let tx = db.conn.transaction()?;
-                    for op_seq in included_op_seqs {
-                        tx.execute(
-                            "UPDATE sync_outbox SET published_commit_seq = ?1 WHERE writer_id = ?2 AND op_seq = ?3",
-                            params![next_seq as i64, &local_keys.device_id, op_seq as i64],
-                        )?;
-                    }
-                    tx.execute(
-                        "UPDATE sync_vault_state SET last_verified_head_seq = ?1, last_verified_head_hash = ?2, updated_at = ?3 WHERE id = 1",
-                        params![next_seq as i64, &commit_hash_hex, &now],
-                    )?;
-                    tx.execute(
-                        "INSERT OR REPLACE INTO sync_receipts (device_id, normal_applied_seq, conf_applied_seq, head_hash, signature_b64, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![
-                            &receipt.device_id,
-                            receipt.normal_applied_seq as i64,
-                            receipt.conf_applied_seq as i64,
-                            &receipt.head_hash_hex,
-                            &receipt.signature_b64,
-                            &now,
-                        ],
-                    )?;
-                    tx.commit()?;
-                    let _ = crate::cf_analytics::record_observed_commit_and_packs(
-                        &db.conn,
-                        next_seq,
-                        raw_commit_bytes.len() as u64,
-                        &pushed_pack_lens,
-                    );
-                    let _ = crate::cf_analytics::record_observed_head_bytes(
-                        &db.conn,
-                        raw_head_bytes.len() as u64,
-                    );
-                    last_pushed_seq = Some(next_seq);
-                    batch_committed = true;
-                    break;
-                }
-                Ok(CasOutcome::PreconditionFailed { .. }) => {
-                    cumulative_pull.include_pull(pull_and_apply_remote(rt, transport, blob_policy, None)?);
-                    continue;
-                }
-                Err(AppError::Network(msg)) => {
-                    // Handle dropped HTTP 200 ACK after server actually committed our CAS!
-                    if let Ok(Some((chk_bytes, _))) = transport.get_head(Some(&signer))
-                        && let Ok(chk_head) = serde_json::from_slice::<SignedHead>(&chk_bytes)
-                        && chk_head.head_seq == next_seq
-                        && chk_head.head_commit_hash_hex == commit_hash_hex
-                    {
-                        let db = rt.db_mut()?;
-                        let tx = db.conn.transaction()?;
-                        for op_seq in included_op_seqs {
-                            tx.execute(
-                                "UPDATE sync_outbox SET published_commit_seq = ?1 WHERE writer_id = ?2 AND op_seq = ?3",
-                                params![next_seq as i64, &local_keys.device_id, op_seq as i64],
-                            )?;
-                        }
-                        tx.execute(
-                            "UPDATE sync_vault_state SET last_verified_head_seq = ?1, last_verified_head_hash = ?2, updated_at = ?3 WHERE id = 1",
-                            params![next_seq as i64, &commit_hash_hex, &now],
-                        )?;
-                        tx.commit()?;
-                        last_pushed_seq = Some(next_seq);
-                        batch_committed = true;
-                        break;
-                    }
-                    return Err(AppError::Network(msg));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        if !batch_committed {
-            return Err(AppError::Conflict(
-                "CAS retries exhausted due to sustained concurrent contention".into(),
-            ));
-        }
-    }
-}
 
 // ---------- Pull, Verify & Deterministic Merge Engine ----------
 
@@ -6518,13 +6079,12 @@ pub fn pull_and_apply_remote(
                 };
                 let pack = decrypt_and_verify_pack_padme(
                     &epoch_kek,
-                    &local_keys.sync_vault_id_hex,
-                    seq,
-                    pref.key_epoch,
-                    pref.protection,
-                    &commit.writer_id,
-                    &pref.pack_id,
-                    &pref.merkle_root_hex,
+                    PackHeader::from_reference(
+                        &local_keys.sync_vault_id_hex,
+                        seq,
+                        &commit.writer_id,
+                        pref,
+                    ),
                     &raw_pack,
                 )?;
 
@@ -6792,13 +6352,15 @@ pub fn drain_pending_confidential_inbox(
         };
         let pack = decrypt_and_verify_pack_padme(
             &epoch_kek,
-            &local_keys.sync_vault_id_hex,
-            cseq,
-            kep,
-            1,
-            &wid,
-            &pid,
-            &mroot,
+            PackHeader {
+                sync_vault_id_hex: &local_keys.sync_vault_id_hex,
+                commit_seq: cseq,
+                key_epoch: kep,
+                protection: 1,
+                writer_id: &wid,
+                pack_id: &pid,
+                merkle_root_hex: &mroot,
+            },
             &ct,
         )?;
         let stats = apply_verified_pack(rt, transport, &signer, &pack, blob_policy)?;
@@ -7641,7 +7203,7 @@ fn apply_single_op(
                     && !is_conf
                     && *declassify_epoch >= cur_decl
                 {
-                    delete_fts_for_object(&db.conn, object_id)?;
+                    delete_object_fts_conn(&db.conn, object_id)?;
                     db.conn
                         .execute("DELETE FROM objects WHERE id = ?1", params![object_id])?;
                 }
@@ -7679,11 +7241,16 @@ fn apply_single_op(
                         "UPDATE objects SET hlc = ?1 WHERE id = ?2",
                         params![&rescued_hlc, object_id],
                     )?;
-                    let (obj_op, blk_ops, blob_deps) =
-                        build_full_object_and_block_ops(&db.conn, object_id, dek_opt.as_ref(), &rescued_hlc)?;
+                    let changes = build_object_changes(
+                        &db.conn,
+                        object_id,
+                        dek_opt.as_ref(),
+                        &rescued_hlc,
+                        None,
+                    )?;
                     let rescue_op = SyncOp::RescueRestoreObject {
-                        object_op: Box::new(obj_op),
-                        block_ops: blk_ops.into_iter().map(|(_, b)| b).collect(),
+                        object_op: Box::new(changes.object),
+                        block_ops: changes.blocks.into_iter().map(|(_, b)| b).collect(),
                         rescued_hlc: rescued_hlc.clone(),
                     };
                     enqueue_outbox_op(
@@ -7698,7 +7265,7 @@ fn apply_single_op(
                         space_id.as_deref(),
                         &rescued_hlc,
                         &rescued_hlc,
-                        &blob_deps,
+                        &changes.blob_deps,
                         &rescue_op,
                     )?;
                     db.conn.execute(
@@ -7709,7 +7276,7 @@ fn apply_single_op(
                 }
             } else {
                 let db = rt.db_mut()?;
-                delete_fts_for_object(&db.conn, object_id)?;
+                delete_object_fts_conn(&db.conn, object_id)?;
                 db.conn
                     .execute("DELETE FROM objects WHERE id = ?1", params![object_id])?;
                 record_local_tombstone(
@@ -8168,225 +7735,6 @@ fn upsert_remote_object_row(
     Ok(())
 }
 
-fn delete_fts_for_object(conn: &Connection, object_id: &str) -> AppResult<()> {
-    if let Some(rowid) = conn
-        .prepare_cached("SELECT rowid FROM objects WHERE id = ?1")?
-        .query_row(params![object_id], |r| r.get::<_, i64>(0))
-        .optional()?
-    {
-        for tbl in [
-            "objects_fts_trigram",
-            "objects_fts_unicode",
-            "objects_fts_unigram",
-        ] {
-            conn.execute(&format!("DELETE FROM {tbl} WHERE rowid = ?1"), params![rowid])?;
-        }
-    }
-    Ok(())
-}
-
-/// Recomputes deterministic block `position = 0..N` from `(sort_key ASC, id ASC)`, updates `excerpt`,
-/// `word_count`, `links`, `object_asset_refs`, inline `#[[tagId|name]]` `object_tags`, and Triple-FTS5!
-fn reconcile_object_derived_indexes(
-    conn: &Connection,
-    object_id: &str,
-    dek: Option<&[u8; 32]>,
-) -> AppResult<()> {
-    let Some((rowid, space_id, raw_title, raw_sub, cover_media_id, is_conf, deleted_at)): Option<(
-        i64,
-        String,
-        String,
-        String,
-        Option<String>,
-        bool,
-        Option<String>,
-    )> = conn
-        .prepare_cached(
-            "SELECT rowid, space_id, title, subtitle, cover_media_id, is_confidential, deleted_at
-             FROM objects WHERE id = ?1",
-        )?
-        .query_row(params![object_id], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get::<_, i64>(5)? != 0,
-                r.get(6)?,
-            ))
-        })
-        .optional()?
-    else {
-        return Ok(());
-    };
-
-    let blocks: Vec<(String, String, String, String)> = {
-        let mut s = conn.prepare_cached(
-            "SELECT id, block_type, content, props_json
-             FROM blocks WHERE object_id = ?1 ORDER BY sort_key ASC, id ASC",
-        )?;
-        let rows = s.query_map(params![object_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-
-    let mut plain_lines = Vec::new();
-    let mut word_count: i64 = 0;
-    conn.execute(
-        "DELETE FROM object_links WHERE source_object_id = ?1",
-        params![object_id],
-    )?;
-    conn.execute(
-        "DELETE FROM object_asset_refs WHERE object_id = ?1",
-        params![object_id],
-    )?;
-    if let Some(ref cid) = cover_media_id {
-        let _ = conn.execute(
-            "INSERT OR IGNORE INTO object_asset_refs (object_id, slot_key, asset_id, hlc)
-             VALUES (?1, 'cover', ?2, '')",
-            params![object_id, cid],
-        );
-    }
-
-    for (idx, (bid, btype, raw_c, raw_p)) in blocks.iter().enumerate() {
-        conn.execute(
-            "UPDATE blocks SET position = ?1 WHERE id = ?2",
-            params![idx as i64, bid],
-        )?;
-        let Ok(plain_c) = decrypt_if_conf(is_conf, dek, object_id, "block_content", raw_c) else {
-            continue;
-        };
-        let Ok(plain_p) = decrypt_if_conf(is_conf, dek, object_id, "block_props", raw_p) else {
-            continue;
-        };
-        word_count += plain_c.split_whitespace().count() as i64;
-        if !plain_c.trim().is_empty() {
-            plain_lines.push(plain_c.clone());
-        }
-
-        // Rebuild `@[[targetId|label]]` and `object_ref` links
-        for target_id in extract_inline_mention_ids(&plain_c) {
-            let exists: bool = conn
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM objects WHERE id = ?1)")?
-                .query_row(params![&target_id], |r| Ok(r.get::<_, i64>(0)? != 0))?;
-            if exists {
-                let snip = if is_conf {
-                    if let Some(k) = dek {
-                        crate::db::encrypt_field_if_conf(true, Some(k), object_id, "link_snippet", &plain_c)?
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    plain_c.chars().take(160).collect()
-                };
-                let _ = conn.execute(
-                    "INSERT OR IGNORE INTO object_links (id, space_id, source_object_id, source_block_id, target_object_id, link_kind, context_snippet, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'mention', ?6, ?7)",
-                    params![new_id(), &space_id, object_id, bid, &target_id, snip, now_iso()],
-                );
-            }
-        }
-
-        // Rebuild inline `#[[tagId|name]]` -> `object_tags`
-        let parsed_props_val = serde_json::from_str::<Value>(&plain_p).unwrap_or_else(|_| json!({}));
-        for tid in extract_inline_tag_ids(&plain_c, &parsed_props_val) {
-            let exists: bool = conn
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM tags WHERE id = ?1)")?
-                .query_row(params![&tid], |r| Ok(r.get::<_, i64>(0)? != 0))?;
-            if exists {
-                let _ = conn.execute(
-                    "INSERT OR IGNORE INTO object_tags (object_id, tag_id, hlc) VALUES (?1, ?2, '')",
-                    params![object_id, tid],
-                );
-            }
-        }
-
-        if let Ok(p_val) = serde_json::from_str::<Value>(&plain_p) {
-            if btype == "image"
-                && let Some(mid) = p_val.get("mediaId").and_then(|v| v.as_str())
-                && !mid.is_empty()
-            {
-                let valid_asset: bool = conn
-                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM file_assets WHERE id = ?1)")?
-                    .query_row(params![mid], |r| Ok(r.get::<_, i64>(0)? != 0))?;
-                if valid_asset {
-                    let _ = conn.execute(
-                        "INSERT OR IGNORE INTO object_asset_refs (object_id, slot_key, asset_id, hlc)
-                         VALUES (?1, ?2, ?3, '')",
-                        params![object_id, format!("block:{bid}"), mid],
-                    );
-                }
-            } else if btype == "attachment"
-                && let Some(aid) = p_val.get("assetId").and_then(|v| v.as_str())
-                && !aid.is_empty()
-            {
-                let valid_asset: bool = conn
-                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM file_assets WHERE id = ?1)")?
-                    .query_row(params![aid], |r| Ok(r.get::<_, i64>(0)? != 0))?;
-                if valid_asset {
-                    let _ = conn.execute(
-                        "INSERT OR IGNORE INTO object_asset_refs (object_id, slot_key, asset_id, hlc)
-                         VALUES (?1, ?2, ?3, '')",
-                        params![object_id, format!("block:{bid}"), aid],
-                    );
-                }
-            } else if btype == "object_ref"
-                && let Some(rid) = p_val.get("refObjectId").and_then(|v| v.as_str())
-                && !rid.is_empty()
-            {
-                let exists: bool = conn
-                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM objects WHERE id = ?1)")?
-                    .query_row(params![rid], |r| Ok(r.get::<_, i64>(0)? != 0))?;
-                if exists {
-                    let _ = conn.execute(
-                        "INSERT OR IGNORE INTO object_links (id, space_id, source_object_id, source_block_id, target_object_id, link_kind, context_snippet, created_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, 'embed', '', ?6)",
-                        params![new_id(), &space_id, object_id, bid, rid, now_iso()],
-                    );
-                }
-            }
-        }
-    }
-
-    let full_body = plain_lines.join("\n");
-    let excerpt: String = if is_conf {
-        String::new()
-    } else {
-        full_body.chars().take(220).collect()
-    };
-    conn.execute(
-        "UPDATE objects SET excerpt = ?1, word_count = ?2, revision = revision + 1 WHERE id = ?3",
-        params![&excerpt, word_count, object_id],
-    )?;
-
-    for tbl in [
-        "objects_fts_trigram",
-        "objects_fts_unicode",
-        "objects_fts_unigram",
-    ] {
-        conn.execute(&format!("DELETE FROM {tbl} WHERE rowid = ?1"), params![rowid])?;
-    }
-    // Strict invariant: NEVER index Confidential or Soft-Deleted objects into FTS5!
-    if !is_conf && deleted_at.is_none() {
-        for tbl in [
-            "objects_fts_trigram",
-            "objects_fts_unicode",
-            "objects_fts_unigram",
-        ] {
-            conn.execute(
-                &format!(
-                    "INSERT INTO {tbl} (rowid, object_id, space_id, title, subtitle, body)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
-                ),
-                params![rowid, object_id, &space_id, &raw_title, &raw_sub, &full_body],
-            )?;
-        }
-    }
-    Ok(())
-}
-
 // ---------- Android On-Demand `GCBLOB02` Chunk Hydration (`remote_only -> ready`) ----------
 
 /// Hydrate a `local_state = 'remote_only'` blob on demand (e.g. when tapped on Android), fetching
@@ -8701,43 +8049,47 @@ fn pull_remote_shared_unlocked(
     let mut prefetched_bundle: Option<DeltaBundlePayload> = None;
     let mut commits_for_blob_scan: Vec<CommitRecord> = Vec::new();
 
-    if let Some(mut bundle) = transport.fetch_delta_bundle(&last_hash, Some(&signer))? {
-        if let Ok(rhead) = serde_json::from_slice::<SignedHead>(&bundle.head_bytes) {
-            if bundle.up_to_date
-                && rhead.head_seq == last_seq
-                && (last_hash.is_empty() || rhead.head_commit_hash_hex == last_hash)
+    let head_unchanged = |head: &SignedHead| {
+        head.head_seq == last_seq
+            && (last_hash.is_empty() || head.head_commit_hash_hex == last_hash)
+    };
+    let finish_unchanged = || -> AppResult<SyncCycleReport> {
+        let mut report = SyncCycleReport {
+            head_seq: last_seq,
+            ..Default::default()
+        };
+        if !is_conf_locked {
+            let mut guard = shared_rt
+                .lock()
+                .map_err(|_| AppError::Database("Vault runtime mutex poisoned".into()))?;
+            if let Some(rt) = guard.as_mut()
+                && !rt.crypto.is_locked()
+                && !rt.crypto.is_confidential_locked()
             {
-                // Still drain confidential inbox if unlocked!
-                let mut rep = SyncCycleReport {
-                    head_seq: last_seq,
-                    ..Default::default()
-                };
-                if !is_conf_locked {
-                    let mut guard = shared_rt
-                        .lock()
-                        .map_err(|_| AppError::Database("Vault runtime mutex poisoned".into()))?;
-                    if let Some(rt) = guard.as_mut()
-                        && !rt.crypto.is_locked()
-                        && !rt.crypto.is_confidential_locked()
-                    {
-                        rep.applied_confidential_ops +=
-                            drain_pending_confidential_inbox(rt, transport, blob_policy)?;
-                    }
-                }
-                return Ok(rep);
+                report.applied_confidential_ops =
+                    drain_pending_confidential_inbox(rt, transport, blob_policy)?;
             }
+        }
+        Ok(report)
+    };
+
+    if let Some(mut bundle) = transport.fetch_delta_bundle(&last_hash, Some(&signer))? {
+        if bundle.up_to_date
+            && let Ok(head) = serde_json::from_slice::<SignedHead>(&bundle.head_bytes)
+            && head_unchanged(&head)
+        {
+            return finish_unchanged();
         }
         // Ensure any packs omitted from the inline 6 MiB budget are also prefetched outside the lock!
         for raw_c in &bundle.commits_raw {
             if let Ok(c) = serde_json::from_slice::<CommitRecord>(raw_c) {
                 if c.writer_id != signer.device_id {
                     for pref in &c.packs {
-                        if !bundle.packs_raw.contains_key(&pref.pack_id) {
-                            if let Some(p_bytes) =
+                        if !bundle.packs_raw.contains_key(&pref.pack_id)
+                            && let Some(bytes) =
                                 transport.get_range(&pack_r2_key(&pref.pack_id), None, Some(&signer))?
-                            {
-                                bundle.packs_raw.insert(pref.pack_id.clone(), p_bytes);
-                            }
+                        {
+                            bundle.packs_raw.insert(pref.pack_id.clone(), bytes);
                         }
                     }
                 }
@@ -8754,26 +8106,8 @@ fn pull_remote_shared_unlocked(
             return Ok(SyncCycleReport::default());
         };
         if let Ok(rhead) = serde_json::from_slice::<SignedHead>(&head_bytes) {
-            if rhead.head_seq == last_seq
-                && (last_hash.is_empty() || rhead.head_commit_hash_hex == last_hash)
-            {
-                let mut rep = SyncCycleReport {
-                    head_seq: last_seq,
-                    ..Default::default()
-                };
-                if !is_conf_locked {
-                    let mut guard = shared_rt
-                        .lock()
-                        .map_err(|_| AppError::Database("Vault runtime mutex poisoned".into()))?;
-                    if let Some(rt) = guard.as_mut()
-                        && !rt.crypto.is_locked()
-                        && !rt.crypto.is_confidential_locked()
-                    {
-                        rep.applied_confidential_ops +=
-                            drain_pending_confidential_inbox(rt, transport, blob_policy)?;
-                    }
-                }
-                return Ok(rep);
+            if head_unchanged(&rhead) {
+                return finish_unchanged();
             }
             if rhead.head_seq > last_seq {
                 let delta = (rhead.head_seq - last_seq) as usize;
@@ -8825,13 +8159,7 @@ fn pull_remote_shared_unlocked(
             };
             if let Ok(pack) = decrypt_and_verify_pack_padme(
                 kek,
-                &sync_vault_id_hex,
-                c.seq,
-                pref.key_epoch,
-                pref.protection,
-                &c.writer_id,
-                &pref.pack_id,
-                &pref.merkle_root_hex,
+                PackHeader::from_reference(&sync_vault_id_hex, c.seq, &c.writer_id, pref),
                 raw_pack,
             ) {
                 for cop in &pack.ops {
@@ -8898,457 +8226,81 @@ pub fn sync_now_shared(
 
     let mut report = pull_remote_shared_unlocked(shared_rt, transport, blob_policy)?;
 
-    // Multi-batch non-blocking Push loop
-    loop {
-        let mut batch_committed = false;
-
-        for _attempt in 0..8 {
-            // Short Lock (~1-2ms): harvest & extract up to 512 pending outbox ops + KEKs
-            let prep_opt = {
-                let mut guard = shared_rt
-                    .lock()
-                    .map_err(|_| AppError::Database("Vault runtime mutex poisoned".into()))?;
-                let rt = guard.as_mut().ok_or(AppError::VaultLocked)?;
-                rt.crypto.require_unlocked()?;
-                ensure_not_quarantined(rt)?;
-                harvest_local_changes_to_outbox(rt)?;
-
-                let vmk = rt.crypto.vmk().cloned().ok_or(AppError::VaultLocked)?;
-                let vault_dir = rt.vault_dir.clone();
-                let conf_locked = rt.crypto.is_confidential_locked();
-                let db = rt.db()?;
-                let local_keys = load_local_device_keys(&db.conn, &vmk)?;
-                let (cur_epoch, rec_epoch, min_ckpt): (u64, u64, u64) = db
-                    .conn
-                    .prepare_cached(
-                        "SELECT current_key_epoch, recovery_epoch, min_checkpoint_seq FROM sync_vault_state WHERE id = 1",
-                    )?
-                    .query_row([], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)? as u64,
-                            r.get::<_, i64>(1)? as u64,
-                            r.get::<_, i64>(2)? as u64,
-                        ))
-                    })?;
-                let uploaded = load_uploaded_blob_set(&db.conn)?;
-
-                let mut stmt = db.conn.prepare_cached(
-                    "SELECT writer_id, op_seq, edit_id, protection, op_hlc, observed_hlc,
-                            op_secret_nonce_b64, payload_enc, blob_deps_json
-                     FROM sync_outbox
-                     WHERE published_commit_seq IS NULL
-                     ORDER BY op_seq ASC
-                     LIMIT 512",
-                )?;
-                let pending_rows: Vec<(String, u64, String, u8, String, String, String, String, String)> =
-                    stmt.query_map([], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get::<_, i64>(1)? as u64,
-                            r.get(2)?,
-                            r.get::<_, i64>(3)? as u8,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                            r.get(7)?,
-                            r.get(8)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                if pending_rows.is_empty() {
-                    None
-                } else {
-                    let norm_kek = load_local_epoch_kek(
-                        &db.conn,
-                        &vmk,
-                        &local_keys.sync_vault_id_hex,
-                        cur_epoch,
-                        0,
-                    )?;
-                    let conf_kek_opt = load_local_epoch_kek(
-                        &db.conn,
-                        &vmk,
-                        &local_keys.sync_vault_id_hex,
-                        cur_epoch,
-                        1,
-                    )
-                    .ok();
-
-                    let mut norm_ops = Vec::new();
-                    let mut conf_ops = Vec::new();
-                    let mut included_op_seqs = Vec::new();
-                    let mut blobs_to_upload: Vec<String> = Vec::new();
-                    let mut seen_b = HashSet::new();
-
-                    for (wid, op_seq, edit_id, prot, op_hlc, obs_hlc, nonce_b64, payload_enc, deps_json) in
-                        pending_rows
-                    {
-                        if prot == 1 && conf_kek_opt.is_none() {
-                            continue;
-                        }
-                        let deps: Vec<String> = serde_json::from_str(&deps_json).unwrap_or_default();
-                        for bid in deps {
-                            if !uploaded.contains(&bid) && seen_b.insert(bid.clone()) {
-                                blobs_to_upload.push(bid);
-                            }
-                        }
-                        let aad = format!(
-                            "gapacities.v3.outbox:{}:{wid}:{op_seq}:{prot}",
-                            local_keys.sync_vault_id_hex
-                        );
-                        let op_bytes = security::decrypt_token_to_bytes(
-                            vmk.as_bytes(),
-                            &payload_enc,
-                            aad.as_bytes(),
-                        )?;
-                        let op: SyncOp = serde_json::from_slice(&op_bytes)?;
-                        let cop = CommittedOp {
-                            writer_id: wid,
-                            op_seq,
-                            edit_id,
-                            op_hlc,
-                            observed_hlc: obs_hlc,
-                            op_secret_nonce_b64: nonce_b64,
-                            op,
-                        };
-                        included_op_seqs.push(op_seq);
-                        if prot == 1 {
-                            conf_ops.push(cop);
-                        } else {
-                            norm_ops.push(cop);
-                        }
-                    }
-
-                    if included_op_seqs.is_empty() {
-                        None
-                    } else {
-                        // Enforce 90% R2 Free Tier Upload Hard Brake before pushing
-                        let mut est_blob_bytes = 0u64;
-                        let mut est_class_a = 3u64;
-                        for bid in &blobs_to_upload {
-                            if let Ok(gpath) = blob_store::gblob_path(&vault_dir, bid)
-                                && let Ok(meta) = fs::metadata(&gpath)
-                            {
-                                let len = meta.len();
-                                est_blob_bytes = est_blob_bytes.saturating_add(len);
-                                let parts = len.div_ceil(MULTIPART_PART_BYTES as u64).max(1);
-                                est_class_a = est_class_a.saturating_add(
-                                    parts + if len > MULTIPART_PART_BYTES as u64 { 2 } else { 0 },
-                                );
-                            }
-                        }
-                        let est_pack_bytes =
-                            ((included_op_seqs.len() as u64).saturating_mul(512)).max(4096) + 2048;
-                        if let Some(brake_reason) = crate::cf_analytics::evaluate_upload_hard_brake(
-                            &db.conn,
-                            est_blob_bytes.saturating_add(est_pack_bytes),
-                            est_class_a,
-                        )? {
-                            let _ = crate::cf_analytics::set_last_hard_brake_reason(
-                                &db.conn,
-                                Some(&brake_reason),
-                            );
-                            report.quota_paused_reason = Some(brake_reason);
-                            None
-                        } else {
-                            let _ = crate::cf_analytics::set_last_hard_brake_reason(&db.conn, None);
-                            Some((
-                                vault_dir,
-                                local_keys,
-                                cur_epoch,
-                                rec_epoch,
-                                min_ckpt,
-                                read_verified_head(&db.conn)?,
-                                conf_locked,
-                                norm_kek,
-                                conf_kek_opt,
-                                norm_ops,
-                                conf_ops,
-                                included_op_seqs,
-                                blobs_to_upload,
-                            ))
-                        }
-                    }
-                }
-            };
-
-            let Some((
-                vault_dir,
-                local_keys,
-                cur_epoch,
-                rec_epoch,
-                min_ckpt,
-                local_head,
-                conf_locked,
-                norm_kek,
-                conf_kek_opt,
-                norm_ops,
-                conf_ops,
-                included_op_seqs,
-                blobs_to_upload,
-            )) = prep_opt
-            else {
-                if let Ok(mut g) = shared_rt.lock()
-                    && let Some(rt) = g.as_mut()
-                    && !rt.crypto.is_locked()
-                    && let Ok(db) = rt.db()
-                {
-                    let _ = crate::cf_analytics::flush_ledger_after_sync(&db.conn);
-                }
-                let _ = crate::cf_analytics::maybe_piggyback_refresh_shared(shared_rt);
-                return Ok(report);
-            };
-
-            // Unlocked Network Push Phase (ZERO `shared_rt` lock held!)
-            let signer = WorkerAuthSigner {
-                sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-                device_id: local_keys.device_id.clone(),
-                sign_kp: local_keys.sign_kp.clone(),
-            };
-
-            let mut newly_uploaded_ids = Vec::new();
-            for bid in &blobs_to_upload {
-                let gpath = blob_store::gblob_path(&vault_dir, bid)?;
-                if gpath.is_file() {
-                    transport.put_immutable_file(&blob_r2_key(bid), &gpath, Some(&signer))?;
-                    newly_uploaded_ids.push(bid.clone());
-                }
-            }
-            if !newly_uploaded_ids.is_empty()
-                && let Ok(mut g) = shared_rt.lock()
-                && let Some(rt) = g.as_mut()
-                && !rt.crypto.is_locked()
-                && let Ok(db) = rt.db_mut()
-            {
-                let mut set = load_uploaded_blob_set(&db.conn)?;
-                for bid in &newly_uploaded_ids {
-                    set.insert(bid.clone());
-                }
-                let _ = save_uploaded_blob_set(&db.conn, &set);
-            }
-
-            let (head_bytes, head_etag) = transport
-                .get_head(Some(&signer))?
-                .ok_or_else(|| AppError::Integrity("Missing remote head before push".into()))?;
-            let prev_head: SignedHead = serde_json::from_slice(&head_bytes)?;
-
-            if !prev_head.matches_verified_parent(&local_head) {
-                report.include_pull(pull_remote_shared_unlocked(shared_rt, transport, blob_policy)?);
-                continue;
-            }
-
-            if !prev_head
-                .active_members
-                .iter()
-                .any(|m| m.device_id == local_keys.device_id && m.status == "active")
-            {
-                return Err(AppError::AuthenticationFailed);
-            }
-
-            let next_seq = prev_head.head_seq + 1;
-            let mut pack_refs = Vec::new();
-
-            if !norm_ops.is_empty() {
-                let min_s = norm_ops.iter().map(|o| o.op_seq).min();
-                let max_s = norm_ops.iter().map(|o| o.op_seq).max();
-                let (_, pack_id) = generate_hex_id_128();
-                let pt = PackPlaintext {
-                    sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-                    commit_seq: next_seq,
-                    writer_id: local_keys.device_id.clone(),
-                    protection: 0,
-                    key_epoch: cur_epoch,
-                    ops: norm_ops,
-                };
-                let op_count = pt.ops.len();
-                let (ct, mroot) = encrypt_pack_padme(&norm_kek, &pt, &pack_id)?;
-                transport.put_immutable(&pack_r2_key(&pack_id), &ct, Some(&signer))?;
-                pack_refs.push(PackEnvelopeRef {
-                    pack_id,
-                    protection: 0,
-                    key_epoch: cur_epoch,
-                    op_count,
-                    merkle_root_hex: mroot,
-                    byte_len: ct.len() as u64,
-                    min_op_seq: min_s,
-                    max_op_seq: max_s,
-                });
-            }
-            if !conf_ops.is_empty()
-                && let Some(ref conf_kek) = conf_kek_opt
-            {
-                let min_s = conf_ops.iter().map(|o| o.op_seq).min();
-                let max_s = conf_ops.iter().map(|o| o.op_seq).max();
-                let (_, pack_id) = generate_hex_id_128();
-                let pt = PackPlaintext {
-                    sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-                    commit_seq: next_seq,
-                    writer_id: local_keys.device_id.clone(),
-                    protection: 1,
-                    key_epoch: cur_epoch,
-                    ops: conf_ops,
-                };
-                let op_count = pt.ops.len();
-                let (ct, mroot) = encrypt_pack_padme(conf_kek, &pt, &pack_id)?;
-                transport.put_immutable(&pack_r2_key(&pack_id), &ct, Some(&signer))?;
-                pack_refs.push(PackEnvelopeRef {
-                    pack_id,
-                    protection: 1,
-                    key_epoch: cur_epoch,
-                    op_count,
-                    merkle_root_hex: mroot,
-                    byte_len: ct.len() as u64,
-                    min_op_seq: min_s,
-                    max_op_seq: max_s,
-                });
-            }
-
-            let now = now_iso();
-            let mut receipt = DeviceSyncReceipt {
-                device_id: local_keys.device_id.clone(),
-                normal_applied_seq: next_seq,
-                conf_applied_seq: if conf_locked { 0 } else { next_seq },
-                head_hash_hex: String::new(),
-                updated_at: now.clone(),
-                signature_b64: String::new(),
-            };
-
-            let mut commit = CommitRecord {
-                sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-                seq: next_seq,
-                prev_commit_hash_hex: prev_head.head_commit_hash_hex.clone(),
-                writer_id: local_keys.device_id.clone(),
-                commit_kind: "data".into(),
-                key_epoch: cur_epoch,
-                recovery_epoch: rec_epoch,
-                members: None,
-                epoch_manifests: Vec::new(),
-                packs: pack_refs,
-                receipt: None,
-                created_at: now.clone(),
-                signature_b64: String::new(),
-            };
-            let commit_hash = sign_commit_record(&mut commit, &local_keys.sign_kp)?;
-            let commit_hash_hex = security::bytes_to_hex(&commit_hash);
-            receipt.head_hash_hex = commit_hash_hex.clone();
-            sign_receipt(&mut receipt, &local_keys.sync_vault_id_hex, &local_keys.sign_kp)?;
-
-            let mut new_head = SignedHead {
-                sync_vault_id_hex: local_keys.sync_vault_id_hex.clone(),
-                root_trust_pubkey_b64: local_keys.root_trust_pubkey_b64.clone(),
-                head_seq: next_seq,
-                head_commit_hash_hex: commit_hash_hex.clone(),
-                key_epoch: cur_epoch,
-                recovery_epoch: rec_epoch,
-                min_checkpoint_seq: min_ckpt,
-                active_members: prev_head.active_members.clone(),
-                updated_at: now.clone(),
-                signer_device_id: local_keys.device_id.clone(),
-                signature_b64: String::new(),
-            };
-            sign_head_record(&mut new_head, &local_keys.sign_kp)?;
-
-            let raw_commit_bytes = serde_json::to_vec(&commit)?;
-            let raw_head_bytes = serde_json::to_vec(&new_head)?;
-            let pushed_pack_lens: Vec<u64> = commit.packs.iter().map(|p| p.byte_len).collect();
-
-            match transport.put_immutable(
-                &commit_r2_key(&commit_hash_hex),
-                &raw_commit_bytes,
-                Some(&signer),
-            ) {
-                Ok(()) => {}
-                Err(AppError::Conflict(_)) => {
-                    report.include_pull(pull_remote_shared_unlocked(shared_rt, transport, blob_policy)?);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
-
-            let committed_ok = match transport.cas_head(
-                Some(&head_etag),
-                &raw_head_bytes,
-                Some(&signer),
-            ) {
-                Ok(CasOutcome::Updated { .. }) => true,
-                Ok(CasOutcome::PreconditionFailed { .. }) => {
-                    report.include_pull(pull_remote_shared_unlocked(shared_rt, transport, blob_policy)?);
-                    continue;
-                }
-                Err(AppError::Network(msg)) => {
-                    if let Ok(Some((chk_bytes, _))) = transport.get_head(Some(&signer))
-                        && let Ok(chk_head) = serde_json::from_slice::<SignedHead>(&chk_bytes)
-                        && chk_head.head_seq == next_seq
-                        && chk_head.head_commit_hash_hex == commit_hash_hex
-                    {
-                        true
-                    } else {
-                        return Err(AppError::Network(msg));
-                    }
-                }
-                Err(e) => return Err(e),
-            };
-
-            if committed_ok {
-                // Short Lock (~1ms): record `published_commit_seq` & `last_verified_head_seq`
-                let mut guard = shared_rt
-                    .lock()
-                    .map_err(|_| AppError::Database("Vault runtime mutex poisoned".into()))?;
-                let rt = guard.as_mut().ok_or(AppError::VaultLocked)?;
-                rt.crypto.require_unlocked()?;
-                let db = rt.db_mut()?;
-                let tx = db.conn.transaction()?;
-                for op_seq in included_op_seqs {
-                    tx.execute(
-                        "UPDATE sync_outbox SET published_commit_seq = ?1 WHERE writer_id = ?2 AND op_seq = ?3",
-                        params![next_seq as i64, &local_keys.device_id, op_seq as i64],
-                    )?;
-                }
-                tx.execute(
-                    "UPDATE sync_vault_state SET last_verified_head_seq = ?1, last_verified_head_hash = ?2, updated_at = ?3 WHERE id = 1",
-                    params![next_seq as i64, &commit_hash_hex, &now],
-                )?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO sync_receipts (device_id, normal_applied_seq, conf_applied_seq, head_hash, signature_b64, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        &receipt.device_id,
-                        receipt.normal_applied_seq as i64,
-                        receipt.conf_applied_seq as i64,
-                        &receipt.head_hash_hex,
-                        &receipt.signature_b64,
-                        &now,
-                    ],
-                )?;
-                tx.commit()?;
-                let _ = crate::cf_analytics::record_observed_commit_and_packs(
-                    &db.conn,
-                    next_seq,
-                    raw_commit_bytes.len() as u64,
-                    &pushed_pack_lens,
-                );
-                let _ = crate::cf_analytics::record_observed_head_bytes(
-                    &db.conn,
-                    raw_head_bytes.len() as u64,
-                );
-                let _ = crate::cf_analytics::flush_ledger_after_sync(&db.conn);
-                report.pushed_commit_seq = Some(next_seq);
-                report.head_seq = next_seq;
-                batch_committed = true;
-                break;
-            }
-        }
-
-        if !batch_committed {
-            return Err(AppError::Conflict(
-                "CAS retries exhausted due to sustained concurrent contention".into(),
-            ));
-        }
-    }
+    push::PushVault::Shared(shared_rt).drain(transport, blob_policy, &mut report)?;
+    let _ = crate::cf_analytics::maybe_piggyback_refresh_shared(shared_rt);
+    Ok(report)
 }
 
 // ---------- Status Query ----------
+
+/// Small status snapshot for background polling. No invites, member keys or blob scans.
+#[derive(Default)]
+pub struct SyncActivity {
+    pub initialized: bool,
+    pub worker_endpoint: String,
+    pub pending_outbox_ops: i64,
+    pub quarantined_reason: Option<String>,
+    pub quota_paused_reason: Option<String>,
+    sync_vault_id_hex: Option<String>,
+    current_key_epoch: u64,
+    recovery_epoch: u64,
+    last_verified_head_seq: u64,
+}
+
+pub fn get_worker_endpoint(rt: &mut VaultRuntime) -> AppResult<String> {
+    Ok(rt
+        .db()?
+        .conn
+        .prepare_cached("SELECT worker_endpoint FROM sync_vault_state WHERE id = 1")?
+        .query_row([], |row| row.get(0))
+        .optional()?
+        .unwrap_or_default())
+}
+
+pub fn get_sync_activity(rt: &mut VaultRuntime) -> AppResult<SyncActivity> {
+    load_sync_activity(&rt.db()?.conn)
+}
+
+fn load_sync_activity(conn: &Connection) -> AppResult<SyncActivity> {
+    let Some(mut activity) = conn
+        .prepare_cached(
+            "SELECT sync_vault_id_hex, current_key_epoch, recovery_epoch,
+                    last_verified_head_seq, quarantined_reason, worker_endpoint, writer_ord
+             FROM sync_vault_state WHERE id = 1",
+        )?
+        .query_row([], |row| {
+            let last_verified_head_seq = row.get::<_, i64>(3)? as u64;
+            Ok(SyncActivity {
+                sync_vault_id_hex: Some(row.get(0)?),
+                current_key_epoch: row.get::<_, i64>(1)? as u64,
+                recovery_epoch: row.get::<_, i64>(2)? as u64,
+                last_verified_head_seq,
+                quarantined_reason: row.get(4)?,
+                worker_endpoint: row.get(5)?,
+                initialized: row.get::<_, i64>(6)? != 0 || last_verified_head_seq != 0,
+                ..Default::default()
+            })
+        })
+        .optional()?
+    else {
+        return Ok(SyncActivity::default());
+    };
+
+    // Initial replay can advance the writer order and head before a later commit fails.
+    if !activity.initialized || join_replay_started(conn)? {
+        activity.initialized = false;
+        return Ok(activity);
+    }
+    let harvested = read_kv_i64(conn, KV_LAST_HARVESTED_SEQ)?;
+    activity.pending_outbox_ops = conn
+        .prepare_cached(
+            "SELECT (SELECT COUNT(*) FROM sync_outbox WHERE published_commit_seq IS NULL)
+                  + (SELECT COUNT(*) FROM sync_change_log WHERE seq > ?1)",
+        )?
+        .query_row([harvested], |row| row.get(0))?;
+    activity.quota_paused_reason = crate::cf_analytics::get_last_hard_brake_reason(conn)?;
+    Ok(activity)
+}
 
 pub fn get_sync_status(rt: &mut VaultRuntime) -> AppResult<SyncStatusSummary> {
     let local_device_id = rt.envelope.device_id.clone();
@@ -9374,95 +8326,41 @@ pub fn get_sync_status(rt: &mut VaultRuntime) -> AppResult<SyncStatusSummary> {
         pending_join_sas = Some(st.sas_code);
     }
 
-    let state_opt = db
-        .conn
-        .prepare_cached(
-            "SELECT sync_vault_id_hex, current_key_epoch, recovery_epoch,
-                    last_verified_head_seq, quarantined_reason, worker_endpoint, writer_ord
-             FROM sync_vault_state WHERE id = 1",
-        )?
-        .query_row([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)? as u64,
-                r.get::<_, i64>(2)? as u64,
-                r.get::<_, i64>(3)? as u64,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, i64>(6)?,
-            ))
-        })
-        .optional()?;
-
-    let Some((vid, kep, rep, hseq, quar, ep, writer_ord)) = state_opt else {
-        return Ok(SyncStatusSummary {
-            initialized: false,
-            sync_vault_id_hex: None,
-            local_device_id,
-            current_key_epoch: 0,
-            recovery_epoch: 0,
-            last_verified_head_seq: 0,
-            pending_outbox_ops: 0,
-            pending_confidential_inbox_packs: 0,
-            remote_only_blob_count: 0,
-            quarantined_reason: None,
-            worker_endpoint: String::new(),
-            members: Vec::new(),
-            has_pending_invite: false,
-            has_pending_join,
-            pending_join_sas,
-            quota_paused_reason: None,
-        });
+    let activity = load_sync_activity(&db.conn)?;
+    let mut status = SyncStatusSummary {
+        initialized: activity.initialized,
+        sync_vault_id_hex: activity.sync_vault_id_hex,
+        local_device_id,
+        current_key_epoch: activity.current_key_epoch,
+        recovery_epoch: activity.recovery_epoch,
+        last_verified_head_seq: activity.last_verified_head_seq,
+        pending_outbox_ops: activity.pending_outbox_ops,
+        pending_confidential_inbox_packs: 0,
+        remote_only_blob_count: 0,
+        quarantined_reason: activity.quarantined_reason,
+        worker_endpoint: activity.worker_endpoint,
+        members: Vec::new(),
+        has_pending_invite: false,
+        has_pending_join,
+        pending_join_sas,
+        quota_paused_reason: activity.quota_paused_reason,
     };
-
-    // The first replay can update the writer order and advance the head before a later commit fails.
-    if (writer_ord == 0 && hseq == 0) || join_replay_started(&db.conn)? {
-        return Ok(SyncStatusSummary {
-            initialized: false,
-            sync_vault_id_hex: Some(vid),
-            local_device_id,
-            current_key_epoch: kep,
-            recovery_epoch: rep,
-            last_verified_head_seq: hseq,
-            pending_outbox_ops: 0,
-            pending_confidential_inbox_packs: 0,
-            remote_only_blob_count: 0,
-            quarantined_reason: quar,
-            worker_endpoint: ep,
-            members: Vec::new(),
-            has_pending_invite: false,
-            has_pending_join,
-            pending_join_sas,
-            quota_paused_reason: None,
-        });
+    if !status.initialized {
+        return Ok(status);
     }
 
-    let unpushed_outbox: i64 = db.conn.query_row(
-        "SELECT COUNT(*) FROM sync_outbox WHERE published_commit_seq IS NULL",
-        [],
-        |r| r.get(0),
-    )?;
-    let last_harvested = read_kv_i64(&db.conn, KV_LAST_HARVESTED_SEQ)?;
-    let unharvested_changes: i64 = db.conn.query_row(
-        "SELECT COUNT(*) FROM sync_change_log WHERE seq > ?1",
-        params![last_harvested],
-        |r| r.get(0),
-    )?;
-    let pending_outbox_ops = unpushed_outbox + unharvested_changes;
-
-    let pending_confidential_inbox_packs: i64 = db.conn.query_row(
+    status.pending_confidential_inbox_packs = db.conn.query_row(
         "SELECT COUNT(*) FROM sync_inbox WHERE state = 'pending' AND protection = 1",
         [],
         |r| r.get(0),
     )?;
-    let remote_only_blob_count: i64 = db.conn.query_row(
+    status.remote_only_blob_count = db.conn.query_row(
         "SELECT COUNT(*) FROM blobs WHERE local_state = 'remote_only'",
         [],
         |r| r.get(0),
     )?;
-    let members = load_all_members(&db.conn)?;
+    status.members = load_all_members(&db.conn)?;
 
-    let mut has_pending_invite = false;
     if let Some(ref vmk) = vmk_opt
         && let Some(enc) = db
             .conn
@@ -9476,29 +8374,9 @@ pub fn get_sync_status(rt: &mut VaultRuntime) -> AppResult<SyncStatusSummary> {
         )
         && let Ok(st) = serde_json::from_slice::<StoredPendingInvite>(&raw)
     {
-        has_pending_invite = chrono::Utc::now().timestamp() <= st.expires_at_epoch;
+        status.has_pending_invite = chrono::Utc::now().timestamp() <= st.expires_at_epoch;
     }
-
-    let quota_paused_reason = crate::cf_analytics::get_last_hard_brake_reason(&db.conn)?;
-
-    Ok(SyncStatusSummary {
-        initialized: true,
-        sync_vault_id_hex: Some(vid),
-        local_device_id,
-        current_key_epoch: kep,
-        recovery_epoch: rep,
-        last_verified_head_seq: hseq,
-        pending_outbox_ops,
-        pending_confidential_inbox_packs,
-        remote_only_blob_count,
-        quarantined_reason: quar,
-        worker_endpoint: ep,
-        members,
-        has_pending_invite,
-        has_pending_join,
-        pending_join_sas,
-        quota_paused_reason,
-    })
+    Ok(status)
 }
 
 pub fn verify_device_receipt_against_member(
@@ -9793,6 +8671,26 @@ mod tests {
         assert!(
             and_rep.conflict_backups_created >= 1,
             "Same-block concurrent edit on blk_1 must create an automatic conflict backup revision!"
+        );
+        // The server accepted the CAS but the response was lost. Confirming that
+        // head must persist the same receipt as a direct success.
+        let recorded: bool = and_rt
+            .db()
+            .unwrap()
+            .conn
+            .query_row(
+                "SELECT EXISTS (
+                SELECT 1 FROM sync_receipts r
+                JOIN sync_vault_state s ON s.local_device_id = r.device_id
+                WHERE r.normal_applied_seq = ?1 AND r.head_hash = s.last_verified_head_hash
+            )",
+                [and_rep.pushed_commit_seq.unwrap() as i64],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            recorded,
+            "missing receipt after recovering the lost response"
         );
 
         sync_now(&mut win_rt, r2.as_ref(), BlobSyncPolicy::EagerAll).unwrap();
@@ -10555,6 +9453,335 @@ mod tests {
     }
 
     #[test]
+    fn invalid_local_operation_nonce_does_not_publish_or_drop_pending_edits() {
+        let remote = InMemoryR2Transport::new();
+        let (_, mut rt) = open_test_vault("invalid_nonce");
+        init_vault_sync_genesis(
+            &mut rt,
+            remote.as_ref(),
+            "Windows",
+            "windows",
+            "https://sync.example.com",
+        )
+        .unwrap();
+        create_sync_test_page(&mut rt, "Unsynced note");
+        harvest_local_changes_to_outbox(&mut rt).unwrap();
+        let old_head = remote.get_head(None).unwrap();
+        let before = get_sync_activity(&mut rt).unwrap().pending_outbox_ops;
+        assert!(before > 0);
+        for malformed in ["AA", "!!"] {
+            rt.db_mut().unwrap().conn.execute(
+                "UPDATE sync_outbox SET op_secret_nonce_b64 = ?1 WHERE published_commit_seq IS NULL",
+                [malformed],
+            ).unwrap();
+            let result = sync_now(&mut rt, remote.as_ref(), BlobSyncPolicy::EagerAll);
+            assert!(matches!(result, Err(AppError::Integrity(_))));
+            assert_eq!(remote.get_head(None).unwrap(), old_head);
+            assert_eq!(
+                get_sync_activity(&mut rt).unwrap().pending_outbox_ops,
+                before
+            );
+        }
+    }
+
+    #[test]
+    fn block_deltas_include_moves_and_legacy_clocks_but_skip_the_previous_watermark() {
+        let (_, mut rt) = open_test_vault("block_delta_clocks");
+        let id = create_sync_test_page(&mut rt, "Changed blocks");
+        let db = rt.db_mut().unwrap();
+        let clocks = [
+            ("unchanged", "02", "01", "09"),
+            ("moved", "03", "01", "01"),
+            ("edited", "01", "04", "01"),
+            ("legacy", "", "", "05"),
+            ("no_clocks", "", "", ""),
+        ];
+        let blocks = clocks
+            .iter()
+            .map(|(id, ..)| blk(id, "paragraph", id, json!({})))
+            .collect();
+        db.save_object_blocks(&id, blocks, None, None).unwrap();
+        db.conn
+            .execute("UPDATE objects SET hlc = '06' WHERE id = ?1", [&id])
+            .unwrap();
+        for (block_id, placed, edited, base) in clocks {
+            db.conn.execute(
+                "UPDATE blocks SET placement_hlc = ?1, content_hlc = ?2, hlc = ?3 WHERE id = ?4",
+                [placed, edited, base, block_id],
+            ).unwrap();
+        }
+
+        let delta = build_object_changes(&db.conn, &id, None, "07", Some("02")).unwrap();
+        let ids: Vec<_> = delta.blocks.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, ["moved", "edited", "legacy", "no_clocks"]);
+        assert_eq!(delta.max_block_hlc, "06");
+        let next = build_object_changes(&db.conn, &id, None, "07", Some("06")).unwrap();
+        assert!(next.blocks.is_empty());
+        let full = build_object_changes(&db.conn, &id, None, "07", None).unwrap();
+        assert_eq!(full.blocks.len(), clocks.len());
+    }
+
+    fn queue_test_image(rt: &mut VaultRuntime) -> (String, String) {
+        let object_id = create_sync_test_page(rt, "送信前の画像");
+        let db = rt.db_mut().unwrap();
+        let space = db
+            .get_object_detail(&object_id, None)
+            .unwrap()
+            .object
+            .space_id;
+        let image = db
+            .store_image_asset(&space, "sync.png", &make_png(12, 34, 56))
+            .unwrap();
+        db.save_object_blocks(
+            &object_id,
+            vec![blk("photo", "image", "", json!({"mediaId": image.id}))],
+            None,
+            None,
+        )
+        .unwrap();
+        let blob_id = db
+            .conn
+            .query_row(
+                "SELECT blob_id FROM file_assets WHERE id = ?1",
+                [&image.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        harvest_local_changes_to_outbox(rt).unwrap();
+        (object_id, blob_id)
+    }
+
+    #[test]
+    fn missing_attachments_block_publication_until_restored_locally_or_remotely() {
+        for restored_on_server in [false, true] {
+            let remote = InMemoryR2Transport::new();
+            let (dir, mut rt) = open_test_vault("missing_attachment");
+            init_vault_sync_genesis(
+                &mut rt,
+                remote.as_ref(),
+                "Windows",
+                "windows",
+                "https://sync.example.com",
+            )
+            .unwrap();
+            sync_now(&mut rt, remote.as_ref(), BlobSyncPolicy::EagerAll).unwrap();
+            let (_, blob_id) = queue_test_image(&mut rt);
+            let path = blob_store::gblob_path(&dir, &blob_id).unwrap();
+            let backup = dir.join("temporary-image-backup");
+            fs::rename(&path, &backup).unwrap();
+            let before = get_sync_status(&mut rt).unwrap();
+            let old_head = remote.get_head(None).unwrap();
+            assert!(before.pending_outbox_ops > 0);
+            let shared = Mutex::new(Some(rt));
+            let err = sync_now_shared(&shared, remote.as_ref(), BlobSyncPolicy::EagerAll)
+                .expect_err("missing attachment should prevent publishing this batch");
+            assert_eq!(err.code(), "MISSING_SYNC_ATTACHMENT");
+            assert!(err.to_string().contains(&blob_id));
+            assert_eq!(
+                serde_json::to_value(&err).unwrap()["missingAttachment"],
+                format!("{blob_id}.gblob")
+            );
+            assert_eq!(remote.get_head(None).unwrap(), old_head);
+            let mut rt = shared.into_inner().unwrap().unwrap();
+            let after = get_sync_status(&mut rt).unwrap();
+            assert_eq!(after.pending_outbox_ops, before.pending_outbox_ops);
+            assert_eq!(after.last_verified_head_seq, before.last_verified_head_seq);
+            assert!(
+                !load_uploaded_blob_set(&rt.db().unwrap().conn)
+                    .unwrap()
+                    .contains(&blob_id)
+            );
+
+            let bytes = fs::read(&backup).unwrap();
+            if restored_on_server {
+                remote
+                    .put_immutable(&blob_r2_key(&blob_id), &bytes, None)
+                    .unwrap();
+            } else {
+                fs::rename(&backup, &path).unwrap();
+            }
+            let report = sync_now(&mut rt, remote.as_ref(), BlobSyncPolicy::EagerAll).unwrap();
+            assert_eq!(
+                report.pushed_commit_seq,
+                Some(before.last_verified_head_seq + 1)
+            );
+            assert_eq!(get_sync_status(&mut rt).unwrap().pending_outbox_ops, 0);
+            assert_eq!(remote.raw_object(&blob_r2_key(&blob_id)), Some(bytes));
+        }
+    }
+
+    #[test]
+    fn queued_attachments_survive_cleanup_only_until_their_batch_is_published() {
+        for delete_space in [false, true] {
+            let remote = InMemoryR2Transport::new();
+            let (dir, mut rt) = open_test_vault("queued_image_gc");
+            init_vault_sync_genesis(
+                &mut rt,
+                remote.as_ref(),
+                "Windows",
+                "windows",
+                "https://sync.example.com",
+            )
+            .unwrap();
+            let (object_id, blob_id) = queue_test_image(&mut rt);
+            let path = blob_store::gblob_path(&dir, &blob_id).unwrap();
+            let empty = HashSet::new();
+            let db = rt.db_mut().unwrap();
+            if delete_space {
+                let original = db.get_bootstrap(None, None).unwrap().active_space;
+                db.create_space(crate::models::CreateSpaceInput {
+                    name: "Other".into(),
+                    icon: "home".into(),
+                    color: "#9333EA".into(),
+                    description: String::new(),
+                })
+                .unwrap();
+                db.delete_space(
+                    crate::models::DeleteSpaceInput {
+                        space_id: original.id,
+                        confirm_name: original.name,
+                    },
+                    Some(&empty),
+                    &empty,
+                )
+                .unwrap();
+            } else {
+                db.purge_object(&object_id, None).unwrap();
+            }
+            db.run_gc_sweep(&empty, &empty).unwrap();
+            db.reclaim_orphaned_gblob_files(&empty, &empty).unwrap();
+            assert!(path.is_file(), "pending blob removed by cleanup");
+
+            sync_now(&mut rt, remote.as_ref(), BlobSyncPolicy::EagerAll).unwrap();
+            assert!(remote.raw_object(&blob_r2_key(&blob_id)).is_some());
+            let db = rt.db_mut().unwrap();
+            db.run_gc_sweep(&empty, &empty).unwrap();
+            db.reclaim_orphaned_gblob_files(&empty, &empty).unwrap();
+            assert!(!path.exists(), "published orphan kept indefinitely");
+        }
+    }
+
+    #[test]
+    fn metadata_changes_keep_block_links_and_file_slots_without_reinserting_them() {
+        let (_dir, mut rt) = open_test_vault("metadata_slots");
+        let id = create_sync_test_page(&mut rt, "本文の参照");
+        let linked = create_sync_test_page(&mut rt, "リンク先");
+        let source = create_sync_test_page(&mut rt, "参照元");
+        let db = rt.db_mut().unwrap();
+        let sid = db.get_object_detail(&id, None).unwrap().object.space_id;
+        let photo = db
+            .store_image_asset(&sid, "test.png", &make_png(1, 2, 3))
+            .unwrap();
+        db.save_object_blocks(
+            &id,
+            vec![
+                blk("embed", "image", "", json!({"mediaId": photo.id})),
+                blk(
+                    "link",
+                    "paragraph",
+                    &format!("@[[{linked}|リンク先]]"),
+                    json!({}),
+                ),
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+        let link_id = |conn: &Connection| -> String {
+            conn.query_row(
+                "SELECT id FROM object_links WHERE source_object_id = ?1 AND source_block_id = 'link'",
+                [&id], |row| row.get(0),
+            ).unwrap()
+        };
+        let original_link = link_id(&db.conn);
+        let changes = [
+            json!({"id": id, "pinned": true, "coverMediaId": photo.id, "properties": {"sourceObjectId": source}}),
+            json!({"id": id, "coverMediaId": null, "properties": {"readStatus": "Read"}}),
+        ];
+        for (step, change) in changes.into_iter().enumerate() {
+            let updated = db
+                .update_object_meta(serde_json::from_value(change).unwrap(), None)
+                .unwrap();
+            assert_eq!(updated.asset_refs["block:embed"].id, photo.id);
+            assert_eq!(updated.asset_refs.contains_key("cover"), step == 0);
+            assert_eq!(
+                updated.outgoing_links.iter().any(|link| link.id == source),
+                step == 0
+            );
+            assert_eq!(link_id(&db.conn), original_link);
+        }
+    }
+
+    #[test]
+    fn synced_indexes_match_local_saves_for_tables_embeds_and_short_queries() {
+        let (_dir, mut rt) = open_test_vault("derived_indexes");
+        let other = create_sync_test_page(&mut rt, "参照先");
+        let id = create_sync_test_page(&mut rt, "観測記録");
+        let db = rt.db_mut().unwrap();
+        let sid = db.get_object_detail(&id, None).unwrap().object.space_id;
+        let photo = db
+            .store_image_asset(&sid, "test.png", &make_png(32, 64, 96))
+            .unwrap();
+        let before = db
+            .save_object_blocks_detail(
+                &id,
+                vec![
+                    blk(
+                        "table_day",
+                        "table",
+                        "",
+                        json!({"headers": ["地域"], "rows": [["**金沢**"]]}),
+                    ),
+                    blk(
+                        "toggle_day",
+                        "toggle",
+                        "内訳",
+                        json!({"details": "観測ABC"}),
+                    ),
+                    blk(
+                        "preview_day",
+                        "image",
+                        "",
+                        json!({
+                            "caption":"写真説明", "refObjectId": other, "mediaId": photo.id,
+                        }),
+                    ),
+                ],
+                None,
+                None,
+            )
+            .unwrap();
+        let sid = &before.object.space_id;
+        let assert_search = |query: &str| {
+            let hits = db.search_objects(sid, query, 10, None).unwrap();
+            assert!(
+                hits.iter().any(|hit| hit.object_id == id),
+                "not found: {query}"
+            );
+        };
+        assert_search("測記");
+        for _ in 0..2 {
+            reconcile_object_derived_indexes(&db.conn, &id, None).unwrap();
+            for query in ["測記", "金沢", "地域 ＡＢＣ", "写真説明"] {
+                assert_search(query);
+            }
+            let after = db.get_object_detail(&id, None).unwrap();
+            assert_eq!(after.object.word_count, before.object.word_count);
+            assert_eq!(after.object.excerpt, before.object.excerpt);
+            assert_eq!(after.outgoing_links.len(), 1);
+            assert_eq!(after.outgoing_links[0].id, other);
+            assert!(after.asset_refs.contains_key(&photo.id));
+            assert!(
+                !db.conn
+                    .prepare("SELECT 1 FROM gc_candidates WHERE asset_id = ?1")
+                    .unwrap()
+                    .exists([&photo.id])
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn interrupted_initial_pairing_resumes_from_applied_commits() {
         let r2 = InMemoryR2Transport::new();
         let (_win_dir, mut win) = open_test_vault("windows_pairing_retry");
@@ -10617,6 +9844,11 @@ mod tests {
         let status = get_sync_status(&mut android).unwrap();
         assert!(!status.initialized);
         assert!(status.has_pending_join);
+        assert!(!get_sync_activity(&mut android).unwrap().initialized);
+        assert_eq!(
+            get_worker_endpoint(&mut android).unwrap(),
+            status.worker_endpoint
+        );
         assert_eq!(status.last_verified_head_seq, peer_approved_seq);
         assert!(
             android
@@ -10646,6 +9878,9 @@ mod tests {
         let status = get_sync_status(&mut android).unwrap();
         assert!(status.initialized);
         assert!(!status.has_pending_join);
+        let activity = get_sync_activity(&mut android).unwrap();
+        assert!(activity.initialized);
+        assert_eq!(activity.pending_outbox_ops, status.pending_outbox_ops);
         for id in [&first_page, &second_page] {
             assert!(android.db().unwrap().get_object_detail(id, None).is_ok());
         }

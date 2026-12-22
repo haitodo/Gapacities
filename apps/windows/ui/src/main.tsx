@@ -29,6 +29,8 @@ if (savedSidePanelW >= 260 && savedSidePanelW <= 540) {
 
 // Kick off single-roundtrip workspace boot immediately in parallel with React mount
 const initialBootPromise = api.bootWorkspace(null);
+// App handles the same rejection when it mounts, even if IPC fails before its first effect.
+void initialBootPromise.catch(() => {});
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

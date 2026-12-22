@@ -145,6 +145,246 @@ fn type_pages_are_stable_across_identical_timestamps_and_exclude_other_types_and
 }
 
 #[test]
+fn title_pages_sort_displayed_titles_before_applying_the_offset() {
+    with_vault(|runtime, _| {
+        let sid = create_space(runtime, "Title order");
+        let tid = workspace_type(runtime, &sid, "page");
+        rpc(runtime, "unlockConfidentialSession", json!({}));
+        let mut ids = Vec::new();
+        for (title, confidential) in [
+            ("Alpha", true),
+            ("bravo", false),
+            ("Delta", true),
+            ("Zulu", false),
+        ] {
+            let detail = rpc(
+                runtime,
+                "createObject",
+                json!({ "spaceId": sid, "typeId": tid, "title": title }),
+            );
+            let id = detail["object"]["id"].as_str().unwrap().to_owned();
+            if confidential {
+                rpc(
+                    runtime,
+                    "setObjectConfidential",
+                    json!({ "objectId": id, "isConfidential": true }),
+                );
+            }
+            ids.push(id);
+        }
+        for direction in ["asc", "desc"] {
+            let mut expected = ids.clone();
+            if direction == "desc" {
+                expected.reverse();
+            }
+            for offset in 0..=expected.len() {
+                let rows = rpc(
+                    runtime,
+                    "listObjects",
+                    json!({
+                        "spaceId": sid, "typeId": tid, "sortBy": "title", "sortDir": direction,
+                        "limit": 1, "offset": offset,
+                    }),
+                );
+                assert_eq!(
+                    object_ids(&rows, "id"),
+                    expected[offset..].iter().take(1).collect::<Vec<_>>()
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn unlocked_search_can_reach_confidential_notes_older_than_the_newest_500() {
+    with_vault(|runtime, _| {
+        let sid = create_space(runtime, "Search history");
+        let tid = workspace_type(runtime, &sid, "page");
+        rpc(runtime, "unlockConfidentialSession", json!({}));
+        let dek = runtime.crypto.dek().copied().unwrap();
+        let db = runtime.db_mut().unwrap();
+        db.conn.execute_batch("BEGIN").unwrap();
+        for n in 0..=500 {
+            let title = if n == 0 {
+                "古い記録"
+            } else {
+                "新しい記録"
+            };
+            let when = if n == 0 {
+                "2023-01-01T00:00:00Z"
+            } else {
+                "2024-01-01T00:00:00Z"
+            };
+            let input = serde_json::from_value(json!({
+                "spaceId": sid, "typeId": tid, "title": title,
+                "initialBlocks": [{ "blockType": "paragraph", "content": "本文" }]
+            }))
+            .unwrap();
+            db.create_object_id_with_timestamps(
+                Some(format!("history-{n:03}")),
+                input,
+                true,
+                true,
+                false,
+                Some(&dek),
+                Some(when),
+                Some(when),
+            )
+            .unwrap();
+        }
+        db.conn.execute_batch("COMMIT").unwrap();
+        let search = |rt: &mut VaultRuntime, query: &str| {
+            rpc(
+                rt,
+                "searchObjects",
+                json!({ "spaceId": sid, "query": query, "limit": 2 }),
+            )
+        };
+        assert_eq!(
+            object_ids(&search(runtime, "古い 本文"), "objectId"),
+            ["history-000"]
+        );
+        // Leave an unreadable field beyond the requested page. Eagerly loading every
+        // candidate before checking the result limit would fail to decode this row.
+        runtime
+            .db_mut()
+            .unwrap()
+            .conn
+            .execute(
+                "UPDATE objects SET title = X'FF' WHERE id = 'history-000'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            object_ids(&search(runtime, "新しい"), "objectId"),
+            ["history-001", "history-002"]
+        );
+        rpc(runtime, "lockConfidentialSession", json!({}));
+        assert_eq!(search(runtime, "古い"), json!([]));
+    });
+}
+
+#[test]
+fn search_uses_the_same_visible_text_across_rebuilds_and_confidentiality_changes() {
+    with_vault(|runtime, _| {
+        let sid = create_space(runtime, "Search consistency");
+        let tid = workspace_type(runtime, &sid, "page");
+        let detail = rpc(
+            runtime,
+            "createObject",
+            json!({
+                "spaceId": sid, "typeId": tid, "title": "季節の記録", "subtitle": "資料",
+                "initialBlocks": [
+                    { "blockType": "table", "content": "", "props": { "headers": ["地域"], "rows": [["**金沢**"]] } },
+                    { "blockType": "toggle", "content": "内訳", "props": { "details": "観測ABC" } },
+                    { "blockType": "attachment", "content": "privatepreview", "props": {
+                        "caption": "写真説明", "details": "hiddenpreview"
+                    } },
+                ],
+            }),
+        );
+        let id = detail["object"]["id"].as_str().unwrap();
+        let check = |rt: &mut VaultRuntime, visible: bool| {
+            for query in [
+                "金沢",
+                "季節 資料",
+                "季節 ＡＢＣ",
+                "金沢 写真説明",
+                "privatepreview",
+                "hiddenpreview",
+            ] {
+                let should_match = visible && !query.ends_with("preview");
+                let hits = rpc(
+                    rt,
+                    "searchObjects",
+                    json!({ "spaceId": sid, "query": query }),
+                );
+                let list = rpc(
+                    rt,
+                    "listObjects",
+                    json!({ "spaceId": sid, "search": query }),
+                );
+                let expected = if should_match { vec![id] } else { Vec::new() };
+                assert_eq!(object_ids(&hits, "objectId"), expected, "search: {query}");
+                assert_eq!(object_ids(&list, "id"), expected, "list: {query}");
+            }
+        };
+        check(runtime, true);
+        rpc(runtime, "softDeleteObject", json!({ "objectId": id }));
+        check(runtime, false);
+        rpc(
+            runtime,
+            "restoreObject",
+            json!({ "objectId": id, "spaceId": sid }),
+        );
+        check(runtime, true);
+        rpc(runtime, "unlockConfidentialSession", json!({}));
+        let secret = rpc(
+            runtime,
+            "setObjectConfidential",
+            json!({ "objectId": id, "isConfidential": true }),
+        );
+        assert_eq!(secret["object"]["wordCount"], detail["object"]["wordCount"]);
+        for index in [
+            "objects_fts_trigram",
+            "objects_fts_unicode",
+            "objects_fts_unigram",
+        ] {
+            let sql = format!(
+                "SELECT 1 FROM {index} WHERE rowid = (SELECT rowid FROM objects WHERE id = ?1)"
+            );
+            let indexed = runtime
+                .db_mut()
+                .unwrap()
+                .conn
+                .prepare(&sql)
+                .unwrap()
+                .exists([id])
+                .unwrap();
+            assert!(!indexed, "confidential row in {index}");
+        }
+        check(runtime, true);
+        rpc(runtime, "lockConfidentialSession", json!({}));
+        check(runtime, false);
+        rpc(runtime, "unlockConfidentialSession", json!({}));
+        let public = rpc(
+            runtime,
+            "setObjectConfidential",
+            json!({ "objectId": id, "isConfidential": false }),
+        );
+        assert_eq!(public["object"]["excerpt"], detail["object"]["excerpt"]);
+        check(runtime, true);
+    });
+}
+
+#[test]
+fn trash_search_treats_backslashes_and_like_wildcards_literally() {
+    with_vault(|runtime, sid| {
+        let tid = workspace_type(runtime, sid, "page");
+        for title in [r"Folder\100%_done", "Folder100%_done", r"Folder\1000_done"] {
+            let detail = rpc(
+                runtime,
+                "createObject",
+                json!({ "spaceId": sid, "typeId": tid, "title": title }),
+            );
+            rpc(
+                runtime,
+                "softDeleteObject",
+                json!({ "objectId": detail["object"]["id"] }),
+            );
+        }
+        let rows = rpc(
+            runtime,
+            "listObjects",
+            json!({
+                "spaceId": sid, "includeDeleted": true, "search": r"\100%_"
+            }),
+        );
+        assert_eq!(object_ids(&rows, "title"), [r"Folder\100%_done"]);
+    });
+}
+
+#[test]
 fn collection_pages_and_pins_use_the_active_space_and_exclude_deleted_objects() {
     with_vault(|runtime, _| {
         let space = create_space(runtime, "Collection workspace");

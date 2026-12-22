@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  AlertTriangle,
   CircleDashed,
   Globe,
   Languages,
@@ -10,12 +11,14 @@ import {
   Network,
   PanelRight,
   Paperclip,
+  RotateCcw,
   Search,
   X,
 } from "lucide-react";
 import { api, extractErrorCode, extractErrorMessage } from "./api/client";
 import { localizeTypeName, localizeTypePlural, translate, useI18n, type Language } from "./i18n";
 import {
+  createWindowCloseHandler,
   enqueueObjectSave,
   flushAllPendingSaves,
   notifyObjectUpdated,
@@ -272,7 +275,11 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   const [securityStatus, setSecurityStatus] = useState<SecurityStatus | null>(null);
   const [bootstrap, setBootstrap] = useState<SpaceBootstrap | null>(null);
   const [bootObjectDetail, setBootObjectDetail] = useState<ObjectDetail | null>(null);
-  const [bootFailed, setBootFailed] = useState(false);
+  const [bootError, setBootError] = useState<{
+    message: string;
+    spaceId: string | null;
+    retrying: boolean;
+  } | null>(null);
   const [pendingInitialSync, setPendingInitialSync] = useState(false);
   const [activeSpaceId, setActiveSpaceId] = useState<string | null>(null);
   const presentedRef = useRef(false);
@@ -355,17 +362,31 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
 
   const initialRoutedRef = useRef(false);
   const dbSettingsReadyRef = useRef(false);
+  const missingAttachmentRef = useRef<string | null>(null);
+  const syncStatusReadRef = useRef(0);
   const lastDbValuesRef = useRef<Record<string, string>>({});
   const objectTypeReorderSeqRef = useRef(0);
 
-  const persistDbSetting = useCallback((key: string, value: unknown) => {
-    if (!dbSettingsReadyRef.current) return;
-    const serialized = JSON.stringify(value);
-    if (lastDbValuesRef.current[key] === serialized) return;
-    lastDbValuesRef.current[key] = serialized;
-    api.setAppSetting(key, value).catch(() => {});
-  }, []);
+  const activeSpaceIdRef = useRef(activeSpaceId);
+  activeSpaceIdRef.current = activeSpaceId;
+  const spaceSwitchSeqRef = useRef(0);
+  const refreshSeqRef = useRef(0);
 
+  const persistDbSetting = useCallback(async (key: string, value: unknown) => {
+    if (!dbSettingsReadyRef.current) return;
+    const values = lastDbValuesRef.current;
+    const serialized = JSON.stringify(value);
+    if (values[key] === serialized) return;
+    values[key] = serialized;
+    await enqueueObjectSave(`setting:${key}`, async () => {
+      if (lastDbValuesRef.current !== values || values[key] !== serialized) return;
+      try {
+        await api.setAppSetting(key, value);
+      } catch {
+        if (values[key] === serialized) delete values[key];
+      }
+    });
+  }, []);
   const pushToast = useCallback((message: string, kind: "info" | "success" | "error" = "info") => {
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setToasts((prev) => [...prev.slice(-3), { id, message, kind }]);
@@ -418,7 +439,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     persistDbSetting("syncAutoEnabled", autoSyncEnabled);
   }, [autoSyncEnabled, persistDbSetting]);
 
-  const workspaceSessionPersisterRef = useRef(
+  const [workspaceSessionPersister] = useState(() =>
     createWorkspaceSessionPersister({
       save: (payload) => api.setAppSetting("workspaceSession", payload),
       canPersist: () => dbSettingsReadyRef.current,
@@ -426,24 +447,24 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     }),
   );
 
-  // Ensure pending debounced workspaceSession writes are flushed before window close or vault lock
+  // Flush debounced workspace session writes before window close or vault lock.
   useEffect(() => {
-    const persister = workspaceSessionPersisterRef.current;
-    const unregister = registerFlushHandler("app:workspaceSession", () => persister.flush());
+    const persister = workspaceSessionPersister;
+    const unregister = registerFlushHandler("app:workspaceSession", persister.flush, persister.hasPending);
     return () => {
       unregister();
       persister.reset();
     };
-  }, []);
+  }, [workspaceSessionPersister]);
 
   // Persist open workspace tabs & sidebar visibility inside encrypted DB (never plaintext localStorage!)
   useEffect(() => {
     if (!dbSettingsReadyRef.current || !activeSpaceId || !bootstrap) return;
     if (bootstrap.activeSpace.id !== activeSpaceId) return;
-    workspaceSessionPersisterRef.current.schedule(
+    workspaceSessionPersister.schedule(
       buildWorkspaceSessionPayload(activeSpaceId, activeTabId, sidebarOpen, tabs),
     );
-  }, [tabs, activeTabId, sidebarOpen, activeSpaceId, bootstrap]);
+  }, [tabs, activeTabId, sidebarOpen, activeSpaceId, bootstrap, workspaceSessionPersister]);
 
   // Refresh localized titles & colors on open non-object tabs whenever display language or metadata changes
   useEffect(() => {
@@ -500,6 +521,23 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     clearMentionTypeMetaCache();
   }, []);
 
+  const resetVaultState = useCallback(() => {
+    // Ignore late reads and space switches from the previous vault session.
+    spaceSwitchSeqRef.current++;
+    refreshSeqRef.current++;
+    clearSensitiveCaches();
+    workspaceSessionPersister.reset();
+    missingAttachmentRef.current = null;
+    syncStatusReadRef.current++;
+    dbSettingsReadyRef.current = false;
+    lastDbValuesRef.current = {};
+    setBootstrap(null);
+    setBootError(null);
+    setBootObjectDetail(null);
+    setActiveObjectDetail(null);
+    setWeblinkEnrichProgress(null);
+  }, [clearSensitiveCaches, workspaceSessionPersister]);
+
   const handleFocusComplete = useCallback(() => {
     pushToast(translate(lang, "app.toast.focusComplete"), "success");
   }, [pushToast, lang]);
@@ -509,13 +547,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
       setSecurityStatus(payload.security);
       setPendingInitialSync(shouldResumeInitialSync(payload));
       if (payload.security.isLocked || payload.security.recoveryMode || !payload.bootstrap) {
-        clearSensitiveCaches();
-        workspaceSessionPersisterRef.current.reset();
-        dbSettingsReadyRef.current = false;
-        lastDbValuesRef.current = {};
-        setBootstrap(null);
-        setBootObjectDetail(null);
-        setActiveObjectDetail(null);
+        resetVaultState();
         return;
       }
       const boot = payload.bootstrap;
@@ -573,7 +605,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         if (typeof s.activeSpaceId === "string" && s.activeSpaceId.trim()) {
           lastDbValuesRef.current.activeSpaceId = JSON.stringify(s.activeSpaceId.trim());
         }
-        workspaceSessionPersisterRef.current.seedPersisted(s.workspaceSession);
+        workspaceSessionPersister.seedPersisted(s.workspaceSession);
         dbSettingsReadyRef.current = true;
       }
 
@@ -640,23 +672,33 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         }
       }
     },
-    [clearSensitiveCaches, setLang],
+    [resetVaultState, setLang, workspaceSessionPersister],
   );
 
   const loadBootstrap = useCallback(
-    async (spaceId?: string | null) => {
+    async (spaceId?: string | null, started?: Promise<WorkspaceBootPayload>) => {
+      const seq = ++spaceSwitchSeqRef.current;
+      refreshSeqRef.current++;
+      const target = spaceId === undefined ? activeSpaceIdRef.current : spaceId;
+      setBootError((prev) => prev && { ...prev, retrying: true });
       try {
-        const targetSpaceId = spaceId === undefined ? activeSpaceId : spaceId;
-        const payload = await api.bootWorkspace(targetSpaceId);
+        const payload = await (started ?? api.bootWorkspace(target));
+        if (seq !== spaceSwitchSeqRef.current) return;
+        refreshSeqRef.current++;
         applyBootPayload(payload);
-      } catch (e) {
-        setBootFailed(true);
-        pushToast(extractErrorMessage(e), "error");
+        setBootError(null);
+      } catch (error) {
+        if (seq !== spaceSwitchSeqRef.current) return;
+        const message = extractErrorMessage(error);
+        if (dbSettingsReadyRef.current) {
+          pushToast(message, "error");
+        } else {
+          setBootError({ message, spaceId: target, retrying: false });
+        }
       }
     },
-    [activeSpaceId, applyBootPayload, pushToast],
+    [applyBootPayload, pushToast],
   );
-
   const loadSyncedWorkspace = useCallback(() => {
     void loadBootstrap(null);
   }, [loadBootstrap]);
@@ -664,42 +706,37 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   // Lightweight workspace refresh without redundant security_status + initialObject queries
   const refreshBootstrap = useCallback(
     async (spaceId?: string | null) => {
+      const target = spaceId ?? activeSpaceIdRef.current;
+      if (!dbSettingsReadyRef.current || target !== activeSpaceIdRef.current) return;
+      const seq = ++refreshSeqRef.current;
       try {
-        const targetSpaceId = spaceId === undefined ? activeSpaceId : spaceId;
-        const boot = await api.getBootstrap(targetSpaceId);
+        const boot = await api.getBootstrap(target);
+        if (seq !== refreshSeqRef.current) return;
         setBootstrap(boot);
         setActiveSpaceId(boot.activeSpace.id);
       } catch (e) {
+        if (seq !== refreshSeqRef.current) return;
         if (extractErrorCode(e) === "VAULT_LOCKED") {
-          void loadBootstrap(spaceId);
+          void loadBootstrap(target);
           return;
         }
         pushToast(extractErrorMessage(e), "error");
       }
     },
-    [activeSpaceId, loadBootstrap, pushToast],
+    [loadBootstrap, pushToast],
   );
+  const refreshCurrentSpace = useCallback(() => refreshBootstrap(), [refreshBootstrap]);
 
   useEffect(() => {
-    let alive = true;
-    const p = initialBootPromise ?? api.bootWorkspace(null);
-    p.then((payload) => {
-      if (alive) applyBootPayload(payload);
-    }).catch((e) => {
-      if (alive) {
-        setBootFailed(true);
-        pushToast(extractErrorMessage(e), "error");
-      }
-    });
+    void loadBootstrap(null, initialBootPromise);
     return () => {
-      alive = false;
+      spaceSwitchSeqRef.current++;
     };
-  }, []);
-
+  }, [initialBootPromise, loadBootstrap]);
   // Uncloak the native window once the first frame of real content is committed & painted.
   // Combine Paint Timing observation with rAF and a short fallback timer for occluded/cloaked WebViews.
   const firstFrameReady =
-    bootFailed ||
+    bootError !== null ||
     pendingInitialSync ||
     Boolean(
       securityStatus && (securityStatus.isLocked || securityStatus.recoveryMode || bootstrap),
@@ -746,22 +783,21 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   // Safe window-close guard: flush all pending debounced editor/title saves before destroying the window!
   useEffect(() => {
     let unlisten: (() => void) | null = null;
-    let closing = false;
+    let disposed = false;
     try {
       const win = getCurrentWindow();
+      const close = createWindowCloseHandler(
+        () => win.destroy(),
+        () => pushToast(translate(langLiveRef.current, "app.toast.closeUnsaved"), "error"),
+      );
       win
-        .onCloseRequested(async (event) => {
-          if (closing) return;
-          closing = true;
-          event.preventDefault();
-          try {
-            await flushAllPendingSaves(3000);
-          } finally {
-            await win.destroy();
-          }
+        .onCloseRequested((event) => {
+          if (disposed) return event.preventDefault();
+          return close(event).catch((error) => pushToast(extractErrorMessage(error), "error"));
         })
         .then((fn) => {
-          unlisten = fn;
+          if (disposed) fn();
+          else unlisten = fn;
         })
         .catch(() => {});
     } catch {
@@ -772,10 +808,11 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => {
+      disposed = true;
       window.removeEventListener("beforeunload", onBeforeUnload);
       unlisten?.();
     };
-  }, []);
+  }, [pushToast]);
 
   // Listen for proactive Rust idle-lock watchdog event so UI & in-memory Blob caches clear immediately
   useEffect(() => {
@@ -784,18 +821,12 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     try {
       listen("vault:locked", () => {
         if (!alive) return;
-        clearSensitiveCaches();
-        workspaceSessionPersisterRef.current.reset();
-        dbSettingsReadyRef.current = false;
-        lastDbValuesRef.current = {};
-        setBootstrap(null);
-        setBootObjectDetail(null);
-        setActiveObjectDetail(null);
-        setWeblinkEnrichProgress(null);
+        resetVaultState();
+        const seq = spaceSwitchSeqRef.current;
         api
           .getSecurityStatus()
           .then((s) => {
-            if (alive) setSecurityStatus(s);
+            if (alive && seq === spaceSwitchSeqRef.current) setSecurityStatus(s);
           })
           .catch(() => {});
       })
@@ -811,19 +842,48 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
       alive = false;
       unlisten?.();
     };
-  }, [clearSensitiveCaches]);
+  }, [resetVaultState]);
 
   // Listen for local Browser Clipper extension saves & "Open in Gapacities" requests
   const openObjectRef = useRef<((objectId: string, opts?: { newTab?: boolean; sidePanel?: boolean }) => void) | null>(null);
   const handleSwitchSpaceRef = useRef<((spaceId: string) => Promise<void>) | null>(null);
-  const clipperSpaceIdRef = useRef<string | null>(activeSpaceId);
-  clipperSpaceIdRef.current = activeSpaceId;
   const activeObjectDetailRef = useRef<ObjectDetail | null>(activeObjectDetail);
   activeObjectDetailRef.current = activeObjectDetail;
+
+  const readSyncIndicator = useCallback(async (phase?: "offline" | "synced") => {
+    const request = ++syncStatusReadRef.current;
+    try {
+      const status = await api.getSyncStatus();
+      if (request !== syncStatusReadRef.current || !dbSettingsReadyRef.current) return;
+      setSyncIndicator((prev) => ({
+        initialized: status.initialized,
+        phase: !status.initialized
+          ? "idle"
+          : status.quarantinedReason
+            ? "quarantined"
+            : phase ?? (prev.phase === "syncing" || prev.phase === "offline" ? prev.phase : "synced"),
+        headSeq: status.lastVerifiedHeadSeq,
+        pendingOps: status.pendingOutboxOps,
+      }));
+    } catch {
+      // Preserve the last known counts when the vault becomes unavailable during a read.
+    }
+  }, []);
 
   useEffect(() => {
     let alive = true;
     const unlisteners: Array<() => void> = [];
+    const refreshActiveObject = () => {
+      const id = activeObjectDetailRef.current?.object.id;
+      if (!id) return;
+      const session = spaceSwitchSeqRef.current;
+      api.getObjectDetail(id).then((fresh) => {
+        const current = activeObjectDetailRef.current?.object;
+        if (alive && session === spaceSwitchSeqRef.current && current?.id === id && fresh.object.revision >= current.revision) {
+          notifyObjectUpdated(fresh);
+        }
+      }).catch(() => {});
+    };
     try {
       listen<{ spaceId?: string; objectId?: string; sourceObjectId?: string; kind?: string }>(
         "clipper:changed",
@@ -832,17 +892,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           const p = event.payload || {};
           void refreshBootstrap();
           const curId = activeObjectDetailRef.current?.object.id;
-          const refreshTargets = [p.objectId, p.sourceObjectId].filter(
-            (id): id is string => Boolean(id && id === curId),
-          );
-          for (const tid of refreshTargets) {
-            api
-              .getObjectDetail(tid)
-              .then((fresh) => {
-                if (alive) notifyObjectUpdated(fresh);
-              })
-              .catch(() => {});
-          }
+          if (curId && (p.objectId === curId || p.sourceObjectId === curId)) refreshActiveObject();
         },
       )
         .then((fn) => {
@@ -855,7 +905,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         if (!alive) return;
         const { spaceId, objectId } = event.payload || {};
         if (!objectId) return;
-        if (spaceId && spaceId !== clipperSpaceIdRef.current && handleSwitchSpaceRef.current) {
+        if (spaceId && spaceId !== activeSpaceIdRef.current && handleSwitchSpaceRef.current) {
           await handleSwitchSpaceRef.current(spaceId);
         }
         if (alive) {
@@ -869,74 +919,36 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         .catch(() => {});
 
       listen<SyncStateEventPayload>("vault:sync-state", (event) => {
-        if (!alive) return;
-        const p = event.payload || { phase: "idle" };
-        if (p.phase === "syncing") {
-          setSyncIndicator((prev) => ({
-            ...prev,
-            initialized: true,
-            phase: "syncing",
-          }));
+        if (!alive || !dbSettingsReadyRef.current || !event.payload) return;
+        const p = event.payload;
+        const { phase } = p;
+        syncStatusReadRef.current++;
+        if (phase === "syncing" || phase === "quarantined") {
+          setSyncIndicator((prev) => ({ ...prev, initialized: true, phase }));
           return;
         }
-        if (p.phase === "quarantined") {
-          setSyncIndicator((prev) => ({
-            ...prev,
-            initialized: true,
-            phase: "quarantined",
-          }));
-          return;
-        }
-        if (p.phase === "offline") {
-          api
-            .getSyncStatus()
-            .then((st) => {
-              if (!alive) return;
-              setSyncIndicator({
-                initialized: st.initialized,
-                phase: st.quarantinedReason ? "quarantined" : "offline",
-                headSeq: st.lastVerifiedHeadSeq,
-                pendingOps: st.pendingOutboxOps,
-              });
-            })
-            .catch(() => {});
-          return;
-        }
-        if (p.phase === "synced") {
-          api
-            .getSyncStatus()
-            .then((st) => {
-              if (!alive) return;
-              setSyncIndicator({
-                initialized: st.initialized,
-                phase: st.quarantinedReason ? "quarantined" : "synced",
-                headSeq: p.headSeq ?? st.lastVerifiedHeadSeq,
-                pendingOps: st.pendingOutboxOps,
-              });
-            })
-            .catch(() => {
-              if (!alive) return;
-              setSyncIndicator((prev) => ({
-                ...prev,
-                initialized: true,
-                phase: "synced",
-                headSeq: p.headSeq ?? prev.headSeq,
-                pendingOps: 0,
-              }));
-            });
-
-          if ((p.pulledCommits ?? 0) > 0) {
-            void refreshBootstrap();
-            const curId = activeObjectDetailRef.current?.object.id;
-            if (curId) {
-              api
-                .getObjectDetail(curId)
-                .then((fresh) => {
-                  if (alive) notifyObjectUpdated(fresh);
-                })
-                .catch(() => {});
-            }
+        if (phase === "offline") {
+          // Manual sync reports its own error. Warn once per missing file on automatic retries.
+          if (p.missingAttachment && p.missingAttachment !== missingAttachmentRef.current) {
+            missingAttachmentRef.current = p.missingAttachment;
+            pushToast(translate(langLiveRef.current, "settings.sync.missingAttachment", {
+              file: p.missingAttachment,
+            }), "error");
           }
+        } else {
+          missingAttachmentRef.current = null;
+        }
+        setSyncIndicator((prev) => ({
+          initialized: true,
+          phase,
+          headSeq: p.headSeq ?? prev.headSeq,
+          pendingOps: p.pendingOps ?? prev.pendingOps,
+        }));
+        // Pairing events and failed pushes may have only a partial snapshot.
+        if (p.pendingOps == null || p.headSeq == null) void readSyncIndicator(phase);
+        if (p.contentChanged || (p.pulledCommits ?? 0) > 0) {
+          void refreshBootstrap();
+          refreshActiveObject();
         }
       })
         .then((fn) => {
@@ -951,7 +963,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
       alive = false;
       for (const fn of unlisteners) fn();
     };
-  }, [refreshBootstrap]);
+  }, [pushToast, readSyncIndicator, refreshBootstrap]);
 
   // Hydrate & refresh Cloud Sync indicator when unlocked or when workspace / settings dialog updates
   const isUnlockedForSync = Boolean(
@@ -962,31 +974,11 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
       setSyncIndicator({ initialized: false, phase: "idle", headSeq: 0, pendingOps: 0 });
       return;
     }
-    let alive = true;
-    api
-      .getSyncStatus()
-      .then((st) => {
-        if (!alive) return;
-        setSyncIndicator((prev) => ({
-          initialized: st.initialized,
-          phase: !st.initialized
-            ? "idle"
-            : st.quarantinedReason
-              ? "quarantined"
-              : prev.phase === "syncing"
-                ? "syncing"
-                : prev.phase === "offline"
-                  ? "offline"
-                  : "synced",
-          headSeq: st.lastVerifiedHeadSeq,
-          pendingOps: st.pendingOutboxOps,
-        }));
-      })
-      .catch(() => {});
+    void readSyncIndicator();
     return () => {
-      alive = false;
+      syncStatusReadRef.current++;
     };
-  }, [isUnlockedForSync, bootstrap, settingsState.open]);
+  }, [isUnlockedForSync, bootstrap, settingsState.open, readSyncIndicator]);
 
   const handleManualSyncNow = useCallback(async () => {
     try {
@@ -1007,10 +999,13 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   );
   useEffect(() => {
     if (!needsIdlePoll) return;
+    let alive = true;
     const id = window.setInterval(() => {
+      const seq = spaceSwitchSeqRef.current;
       api
         .getSecurityStatus()
         .then((s) => {
+          if (!alive || seq !== spaceSwitchSeqRef.current) return;
           setSecurityStatus((prev) =>
             prev &&
             prev.isLocked === s.isLocked &&
@@ -1022,19 +1017,16 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               : s,
           );
           if (s.isLocked || s.recoveryMode) {
-            clearSensitiveCaches();
-            workspaceSessionPersisterRef.current.reset();
-            dbSettingsReadyRef.current = false;
-            lastDbValuesRef.current = {};
-            setBootstrap(null);
-            setBootObjectDetail(null);
-            setActiveObjectDetail(null);
+            resetVaultState();
           }
         })
         .catch(() => {});
     }, 60_000);
-    return () => window.clearInterval(id);
-  }, [needsIdlePoll, clearSensitiveCaches]);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, [needsIdlePoll, resetVaultState]);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) || tabs[0];
   const currentRoute: AppRoute = activeTab.history[activeTab.historyIndex] || { kind: "calendar" };
@@ -1357,19 +1349,13 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     try {
       await flushAllPendingSaves(2500);
       const sec = await api.lockVault();
-      clearSensitiveCaches();
-      workspaceSessionPersisterRef.current.reset();
-      dbSettingsReadyRef.current = false;
-      lastDbValuesRef.current = {};
+      resetVaultState();
       setSecurityStatus(sec);
-      setBootstrap(null);
-      setBootObjectDetail(null);
-      setActiveObjectDetail(null);
       pushToast(translate(lang, "app.toast.vaultLocked"), "info");
     } catch (e) {
       pushToast(extractErrorMessage(e), "error");
     }
-  }, [pushToast, lang, clearSensitiveCaches]);
+  }, [pushToast, lang, resetVaultState]);
 
   const handleToggleLanguage = useCallback(() => {
     const next: Language = lang === "en" ? "ja" : "en";
@@ -1451,8 +1437,6 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   // Native Tauri OS File Drag & Drop Coordinator:
   // - Inside active BlockEditor -> delegates one-time DropTicket to embed at caret/drop Y
   // - Anywhere else in workspace -> imports dropped file(s) as encrypted standalone File object(s)
-  const activeSpaceIdRef = useRef<string | null>(activeSpaceId);
-  activeSpaceIdRef.current = activeSpaceId;
   const langLiveRef = useRef<Language>(lang);
   langLiveRef.current = lang;
 
@@ -1646,7 +1630,44 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
   sidebarOpenRef.current = sidebarOpen;
   const sidePanelItemsRef = useRef(sidePanelItems);
   sidePanelItemsRef.current = sidePanelItems;
-  const spaceSwitchSeqRef = useRef(0);
+
+  const activateSpace = useCallback(
+    (sid: string, seq: number) =>
+      enqueueObjectSave("app:activeSpaceId", async () => {
+        if (seq !== spaceSwitchSeqRef.current) return;
+        const boot = await api.getBootstrap(sid);
+        if (seq !== spaceSwitchSeqRef.current) return;
+        refreshSeqRef.current++;
+        const nextSpaceId = boot.activeSpace.id;
+        const homeTab: WorkspaceTab = {
+          id: makeTabId(),
+          title: translate(langLiveRef.current, "app.route.home"),
+          icon: "home",
+          color: "#9333EA",
+          history: [{ kind: "home" }],
+          historyIndex: 0,
+        };
+        setBootstrap(boot);
+        setActiveSpaceId(nextSpaceId);
+        setBootObjectDetail(null);
+        setActiveObjectDetail(null);
+        const remainingSidePanel = sidePanelItemsRef.current.filter(
+          (item) => item.kind === "inspector",
+        );
+        setSidePanelItems(remainingSidePanel);
+        if (remainingSidePanel.length === 0) {
+          setSidePanelOpen(false);
+        }
+        setTabs([homeTab]);
+        setActiveTabId(homeTab.id);
+
+        workspaceSessionPersister.schedule(
+          buildWorkspaceSessionPayload(nextSpaceId, homeTab.id, sidebarOpenRef.current, [homeTab]),
+        );
+        await persistDbSetting("activeSpaceId", nextSpaceId);
+      }),
+    [persistDbSetting, workspaceSessionPersister],
+  );
 
   const handleSwitchSpace = useCallback(
     async (sid: string) => {
@@ -1655,51 +1676,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
       if (spaceSwitchSeqRef.current !== seq) return;
       clearSensitiveCaches();
       try {
-        await enqueueObjectSave("app:activeSpaceId", async () => {
-          if (spaceSwitchSeqRef.current !== seq) return;
-          const boot = await api.getBootstrap(sid);
-          if (spaceSwitchSeqRef.current !== seq) return;
-          const nextSpaceId = boot.activeSpace.id;
-          const homeTab: WorkspaceTab = {
-            id: makeTabId(),
-            title: translate(langLiveRef.current, "app.route.home"),
-            icon: "home",
-            color: "#9333EA",
-            history: [{ kind: "home" }],
-            historyIndex: 0,
-          };
-          setBootstrap(boot);
-          setActiveSpaceId(nextSpaceId);
-          setBootObjectDetail(null);
-          setActiveObjectDetail(null);
-          const remainingSidePanel = sidePanelItemsRef.current.filter(
-            (item) => item.kind === "inspector",
-          );
-          setSidePanelItems(remainingSidePanel);
-          if (remainingSidePanel.length === 0) {
-            setSidePanelOpen(false);
-          }
-          setTabs([homeTab]);
-          setActiveTabId(homeTab.id);
-
-          workspaceSessionPersisterRef.current.schedule(
-            buildWorkspaceSessionPayload(nextSpaceId, homeTab.id, sidebarOpenRef.current, [
-              homeTab,
-            ]),
-          );
-
-          const serialized = JSON.stringify(nextSpaceId);
-          if (lastDbValuesRef.current.activeSpaceId !== serialized) {
-            lastDbValuesRef.current.activeSpaceId = serialized;
-            try {
-              await api.setAppSetting("activeSpaceId", nextSpaceId);
-            } catch {
-              if (lastDbValuesRef.current.activeSpaceId === serialized) {
-                delete lastDbValuesRef.current.activeSpaceId;
-              }
-            }
-          }
-        });
+        await activateSpace(sid, seq);
       } catch (e) {
         if (spaceSwitchSeqRef.current !== seq) return;
         if (extractErrorCode(e) === "VAULT_LOCKED") {
@@ -1709,7 +1686,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         pushToast(extractErrorMessage(e), "error");
       }
     },
-    [clearSensitiveCaches, loadBootstrap, pushToast],
+    [activateSpace, clearSensitiveCaches, loadBootstrap, pushToast],
   );
   handleSwitchSpaceRef.current = handleSwitchSpace;
   const handleSpaceDeleted = useCallback(
@@ -1717,55 +1694,14 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
       const seq = ++spaceSwitchSeqRef.current;
       setSettingsState((s) => ({ ...s, open: false }));
       clearSensitiveCaches();
-      workspaceSessionPersisterRef.current.reset();
+      workspaceSessionPersister.reset();
       setWeblinkEnrichProgress((prev) =>
         prev && prev.spaceId === result.deletedSpaceId ? null : prev,
       );
       delete lastDbValuesRef.current.activeSpaceId;
       try {
-        await enqueueObjectSave("app:activeSpaceId", async () => {
-          if (spaceSwitchSeqRef.current !== seq) return;
-          const boot = await api.getBootstrap(result.nextSpaceId);
-          if (spaceSwitchSeqRef.current !== seq) return;
-          const nextSpaceId = boot.activeSpace.id;
-          const homeTab: WorkspaceTab = {
-            id: makeTabId(),
-            title: translate(langLiveRef.current, "app.route.home"),
-            icon: "home",
-            color: "#9333EA",
-            history: [{ kind: "home" }],
-            historyIndex: 0,
-          };
-          setBootstrap(boot);
-          setActiveSpaceId(nextSpaceId);
-          setBootObjectDetail(null);
-          setActiveObjectDetail(null);
-          const remainingSidePanel = sidePanelItemsRef.current.filter(
-            (item) => item.kind === "inspector",
-          );
-          setSidePanelItems(remainingSidePanel);
-          if (remainingSidePanel.length === 0) {
-            setSidePanelOpen(false);
-          }
-          setTabs([homeTab]);
-          setActiveTabId(homeTab.id);
-
-          workspaceSessionPersisterRef.current.schedule(
-            buildWorkspaceSessionPayload(nextSpaceId, homeTab.id, sidebarOpenRef.current, [
-              homeTab,
-            ]),
-          );
-
-          const serialized = JSON.stringify(nextSpaceId);
-          lastDbValuesRef.current.activeSpaceId = serialized;
-          try {
-            await api.setAppSetting("activeSpaceId", nextSpaceId);
-          } catch {
-            if (lastDbValuesRef.current.activeSpaceId === serialized) {
-              delete lastDbValuesRef.current.activeSpaceId;
-            }
-          }
-        });
+        await activateSpace(result.nextSpaceId, seq);
+        if (seq !== spaceSwitchSeqRef.current) return;
         pushToast(
           translate(langLiveRef.current, "settings.space.deletedToast", {
             name: deletedSpaceName,
@@ -1782,7 +1718,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
         void loadBootstrap(null);
       }
     },
-    [clearSensitiveCaches, loadBootstrap, pushToast],
+    [activateSpace, clearSensitiveCaches, loadBootstrap, pushToast, workspaceSessionPersister],
   );
   const handleOpenNewSpace = useCallback(() => setSimpleModal("space"), []);
   const handleOpenAddWeblink = useCallback(
@@ -1997,6 +1933,27 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
     );
   }
 
+  if (!bootstrap && bootError) {
+    return (
+      <main className="lock-screen">
+        <section className="lock-card boot-error-card" aria-labelledby="boot-error-title">
+          <AlertTriangle size={28} color="var(--danger)" aria-hidden="true" />
+          <h1 id="boot-error-title">{t("app.boot.loadFailed")}</h1>
+          <p role="alert">{bootError.message}</p>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={bootError.retrying}
+            onClick={() => void loadBootstrap(bootError.spaceId)}
+          >
+            <RotateCcw size={14} aria-hidden="true" />
+            {bootError.retrying ? t("common.loading") : t("app.boot.retry")}
+          </button>
+        </section>
+      </main>
+    );
+  }
+
   if (!bootstrap && pendingInitialSync) {
     return (
       <main className="lock-screen">
@@ -2137,7 +2094,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               onQuickCreate={() => setQuickCreateTypeId(null)}
               onQuickCreateType={handleInstantCreateType}
               onOpenTypeStudio={() => openSettings("object_types", "__new__")}
-              onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+              onBootstrapRefresh={refreshCurrentSpace}
               onToast={pushToast}
             />
           )}
@@ -2172,7 +2129,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               onDetailLoaded={syncActiveTabTitle}
               onMaterialized={handleDraftMaterialized}
               onDiscardDraft={handleDiscardDraft}
-              onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+              onBootstrapRefresh={refreshCurrentSpace}
               onOpenObject={openObject}
               onOpenType={(tid) => navigate({ kind: "object_type", typeId: tid })}
               onOpenTypeSettings={(tid) => openSettings("object_types", tid)}
@@ -2196,7 +2153,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               templateId={currentRoute.templateId}
               bootstrap={bootstrap}
               editorPrefs={editorPrefs}
-              onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+              onBootstrapRefresh={refreshCurrentSpace}
               onOpenObject={openObject}
               onCreateFromTemplate={(tid) => void handleCreateFromTemplateId(tid)}
               onOpenType={(tid) => navigate({ kind: "object_type", typeId: tid })}
@@ -2231,7 +2188,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
                 onOpenAddWeblink={() => setAddWeblinkState({ open: true })}
                 onCreateCollection={() => setSimpleModal("collection")}
                 onSaveAsQuery={() => navigate({ kind: "queries" })}
-                onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+                onBootstrapRefresh={refreshCurrentSpace}
                 onOpenObject={openObject}
                 onToast={pushToast}
               />
@@ -2273,7 +2230,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
                 onOpenAddWeblink={() => setAddWeblinkState({ open: true })}
                 onCreateCollection={() => setSimpleModal("collection")}
                 onSaveAsQuery={() => navigate({ kind: "queries" })}
-                onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+                onBootstrapRefresh={refreshCurrentSpace}
                 onOpenObject={openObject}
                 onToast={pushToast}
               />
@@ -2297,7 +2254,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
                 onOpenAddWeblink={() => setAddWeblinkState({ open: true })}
                 onCreateCollection={() => setSimpleModal("collection")}
                 onSaveAsQuery={() => navigate({ kind: "queries" })}
-                onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+                onBootstrapRefresh={refreshCurrentSpace}
                 onOpenObject={openObject}
                 onToast={pushToast}
               />
@@ -2314,9 +2271,9 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               editorPrefs={editorPrefs}
               onOpenObject={openObject}
               onOpenTypeSettings={(tid) => openSettings("object_types", tid)}
-              onDailyDetailLoaded={(d) => setActiveObjectDetail(d)}
+              onDailyDetailLoaded={setActiveObjectDetail}
               onOpenAddWeblink={(initialUrl) => setAddWeblinkState({ open: true, initialUrl })}
-              onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+              onBootstrapRefresh={refreshCurrentSpace}
               onToast={pushToast}
             />
           )}
@@ -2325,7 +2282,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
             <TasksView
               bootstrap={bootstrap}
               onOpenObject={openObject}
-              onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+              onBootstrapRefresh={refreshCurrentSpace}
               onToast={pushToast}
             />
           )}
@@ -2346,7 +2303,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
               bootstrap={bootstrap}
               initialQueryId={currentRoute.queryId}
               onOpenObject={openObject}
-              onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+              onBootstrapRefresh={refreshCurrentSpace}
               onToast={pushToast}
             />
           )}
@@ -2354,7 +2311,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           {currentRoute.kind === "trash" && (
             <TrashView
               bootstrap={bootstrap}
-              onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+              onBootstrapRefresh={refreshCurrentSpace}
               onToast={pushToast}
             />
           )}
@@ -2493,7 +2450,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
             }
           }}
           onOpenExisting={(oid) => openObject(oid)}
-          onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+          onBootstrapRefresh={refreshCurrentSpace}
           onToast={pushToast}
         />
       )}
@@ -2554,7 +2511,7 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           onChangeEditorPrefs={setEditorPrefs}
           onChangeHomePrefs={handleChangeHomePrefs}
           onTypeUiConfigChanged={() => setTypeUiConfigVersion((v) => v + 1)}
-          onBootstrapRefresh={() => refreshBootstrap(bootstrap.activeSpace.id)}
+          onBootstrapRefresh={refreshCurrentSpace}
           onSwitchSpace={(sid) => {
             void handleSwitchSpace(sid);
           }}
@@ -2563,25 +2520,12 @@ export const App: React.FC<AppProps> = ({ initialBootPromise }) => {
           }}
           onSecurityUpdated={(s) => {
             setSecurityStatus(s);
-            if (s.isLocked) {
-              clearSensitiveCaches();
-              workspaceSessionPersisterRef.current.reset();
-              dbSettingsReadyRef.current = false;
-              lastDbValuesRef.current = {};
-              setBootstrap(null);
-              setBootObjectDetail(null);
-              setActiveObjectDetail(null);
-              setWeblinkEnrichProgress(null);
-            }
+            if (s.isLocked || s.recoveryMode) resetVaultState();
           }}
           onVaultRestored={() => {
-            clearSensitiveCaches();
-            workspaceSessionPersisterRef.current.reset();
-            dbSettingsReadyRef.current = false;
-            lastDbValuesRef.current = {};
+            resetVaultState();
             initialRoutedRef.current = false;
             setActiveSpaceId(null);
-            setWeblinkEnrichProgress(null);
             void loadBootstrap(null);
           }}
           onOpenTagsView={() => navigate({ kind: "tags" })}

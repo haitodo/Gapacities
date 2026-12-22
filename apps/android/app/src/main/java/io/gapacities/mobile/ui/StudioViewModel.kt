@@ -2131,11 +2131,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                                 GapacitiesNative.rpcObject("getCachedCloudflareUsageReport")
                             )
                         }.getOrNull()
+                        val warning = update.missingAttachmentError?.takeIf {
+                            current.pendingOutboxOps > 0 &&
+                                current.syncVaultIdHex == update.status?.syncVaultIdHex &&
+                                current.localDeviceId == update.status?.localDeviceId &&
+                                it != displayedSyncUpdate?.missingAttachmentError
+                        }
                         _uiState.update {
                             it.copy(
                                 syncStatus = current,
                                 lastSyncReport = update.report ?: it.lastSyncReport,
                                 cfUsageReport = cfRep ?: it.cfUsageReport,
+                                bannerMessage = warning ?: it.bannerMessage,
                             )
                         }
                         displayedSyncUpdate = update

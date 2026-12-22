@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { GraphEdge, GraphNode, GraphPayload } from "../../types/models";
 import {
   DEFAULT_GRAPH_PHYSICS,
@@ -110,9 +110,10 @@ describe("graphLayout", () => {
     expect(minPairDist).toBeGreaterThan(25);
   });
 
-  it("settles a 500-node graph calmly before first paint with bounded velocity and no explosion", () => {
+  it("settles a 500-node graph within the tick limit with bounded velocity and no explosion", () => {
     const payload = makeRealisticSpaceGraph(460, 40);
-    const result = precomputeGraphLayout(payload, { timeBudgetMs: 400 });
+    // Exercise the full simulation independently of host load. The budget is tested below.
+    const result = precomputeGraphLayout(payload, { timeBudgetMs: Infinity });
 
     expect(result.nodes).toHaveLength(500);
     expect(result.remainingAlpha).toBeLessThanOrEqual(DEFAULT_GRAPH_PHYSICS.alphaMin);
@@ -146,7 +147,7 @@ describe("graphLayout", () => {
       edges.push({ source: "hub", target: `leaf-${i}`, kind: "mention" });
     }
 
-    const result = precomputeGraphLayout({ nodes, edges }, { timeBudgetMs: 400 });
+    const result = precomputeGraphLayout({ nodes, edges }, { timeBudgetMs: Infinity });
     expect(result.remainingAlpha).toBeLessThanOrEqual(DEFAULT_GRAPH_PHYSICS.alphaMin);
 
     const hub = result.nodes[0];
@@ -158,11 +159,17 @@ describe("graphLayout", () => {
 
   it("respects the wall-clock time budget on very large (1500-node) graphs and caps residual alpha", () => {
     const payload = makeRealisticSpaceGraph(1400, 100);
-    const result = precomputeGraphLayout(payload, { timeBudgetMs: 120 });
+    const clock = vi.spyOn(performance, "now").mockReturnValueOnce(0).mockReturnValue(121);
+    let result;
+    try {
+      result = precomputeGraphLayout(payload, { timeBudgetMs: 120 });
+    } finally {
+      clock.mockRestore();
+    }
 
     expect(result.nodes).toHaveLength(1500);
-    expect(result.ticksRun).toBeGreaterThan(0);
-    expect(result.remainingAlpha).toBeLessThanOrEqual(0.16);
+    expect(result.ticksRun).toBe(4);
+    expect(result.remainingAlpha).toBe(0.16);
     for (const n of result.nodes) {
       expect(Number.isFinite(n.x)).toBe(true);
       expect(Number.isFinite(n.y)).toBe(true);
@@ -201,13 +208,14 @@ describe("graphLayout", () => {
   });
 
   it("handles coincident nodes safely without NaN or infinite loops", () => {
-    const nodes = Array.from({ length: 100 }, (_, i) => ({
-      ...makeNode(i),
-      x: 10,
-      y: 10,
-      vx: 0,
-      vy: 0,
-    }));
+    const { nodes } = initializeSimNodes({
+      nodes: Array.from({ length: 100 }, (_, i) => makeNode(i)),
+      edges: [],
+    });
+    for (const node of nodes) {
+      node.x = 10;
+      node.y = 10;
+    }
     const degrees = new Int32Array(nodes.length);
 
     for (let step = 0; step < 15; step++) {
@@ -246,7 +254,7 @@ describe("graphLayout", () => {
 
   it("handles 500 completely isolated nodes cleanly without clumping or scattering", () => {
     const nodes = Array.from({ length: 500 }, (_, i) => makeNode(i));
-    const result = precomputeGraphLayout({ nodes, edges: [] }, { timeBudgetMs: 400 });
+    const result = precomputeGraphLayout({ nodes, edges: [] }, { timeBudgetMs: Infinity });
 
     expect(result.remainingAlpha).toBe(0);
     let maxR = 0;
